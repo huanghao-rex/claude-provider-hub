@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install.sh - Install clagy and universal provider aliases to ~/.local/bin
+# install.sh - Install clhub and universal provider aliases to ~/.local/bin
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -7,29 +7,33 @@ BIN_DIR="$HOME/.local/bin"
 
 mkdir -p "$BIN_DIR"
 
-chmod +x "$DIR/clagy" "$DIR/bridge.py" "$DIR/test_clagy.py"
+chmod +x "$DIR/clhub" "$DIR/bridge.py" "$DIR/test_hub.py" 2>/dev/null || chmod +x "$DIR/clhub" "$DIR/bridge.py"
 
 # Master launcher
-ln -sf "$DIR/clagy" "$BIN_DIR/clagy"
-echo "  [OK] Master CLI: $BIN_DIR/clagy -> $DIR/clagy"
+ln -sf "$DIR/clhub" "$BIN_DIR/clhub"
+echo "  [OK] Master Hub CLI: $BIN_DIR/clhub -> $DIR/clhub"
+
+# clagy alias (for Google Antigravity)
+ln -sf "$DIR/clhub" "$BIN_DIR/clagy"
+echo "  [OK] Alias: $BIN_DIR/clagy -> clhub"
 
 # Universal provider aliases
 ALIASES=(clds clza clki clqw clgr clmi clmm clol)
 for alias in "${ALIASES[@]}"; do
-  ln -sf "$DIR/clagy" "$BIN_DIR/$alias"
-  echo "  [OK] Alias: $BIN_DIR/$alias -> clagy"
+  ln -sf "$DIR/clhub" "$BIN_DIR/$alias"
+  echo "  [OK] Alias: $BIN_DIR/$alias -> clhub"
 done
 
 # clcd (Codex / ChatGPT subscription)
 if [ ! -f "$BIN_DIR/clcd" ]; then
-  ln -sf "$DIR/clagy" "$BIN_DIR/clcd"
-  echo "  [OK] Alias: $BIN_DIR/clcd -> clagy"
+  ln -sf "$DIR/clhub" "$BIN_DIR/clcd"
+  echo "  [OK] Alias: $BIN_DIR/clcd -> clhub"
 else
   echo "  [OK] Preserving existing Codex subscription bridge at $BIN_DIR/clcd"
 fi
 
 echo ""
-echo "=== clagy Universal AI Provider Hub installed successfully ==="
+echo "=== claude-provider-hub (clhub) installed successfully ==="
 echo ""
 echo "Checking prerequisites:"
 if command -v agy >/dev/null 2>&1; then
@@ -53,9 +57,10 @@ fi
 
 echo ""
 echo "Quick Commands:"
-echo "  clagy list                           # View all 10+ providers and key status"
-echo "  clagy check <provider>               # Test connectivity to provider"
-echo "  clagy key set <provider>             # Configure provider API key"
-echo "  clagy [provider] [claude args...]    # Run with provider (default: agy)"
+echo "  clhub list                           # View all 10+ providers and key status"
+echo "  clhub check <provider>               # Test connectivity to provider"
+echo "  clhub key set <provider>             # Configure provider API key"
+echo "  clhub [provider] [claude args...]    # Run with provider (default: agy)"
 echo "  clds -p 'Hello'                      # Direct run DeepSeek via alias"
 echo "  clcd                                 # Direct run Codex / ChatGPT subscription"
+echo "  clagy -p 'Hello'                     # Direct run Google Antigravity"
