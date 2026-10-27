@@ -1,0 +1,64 @@
+#!/bin/bash
+# clagy - Run Claude Code CLI powered by your Google Antigravity (AGY) quota.
+set -euo pipefail
+
+PORT=58488
+DIR="$(cd "$(dirname "$0")" && pwd)"
+BRIDGE_SCRIPT="$DIR/bridge.py"
+
+if [ ! -f "$BRIDGE_SCRIPT" ]; then
+  BRIDGE_SCRIPT="/Users/huanghao/Developer/clagy/bridge.py"
+fi
+
+PROFILE="$HOME/.claude-agy"
+mkdir -p "$PROFILE"
+chmod 700 "$PROFILE"
+
+# Ensure bridge server is running
+if ! /usr/bin/nc -z 127.0.0.1 "$PORT" 2>/dev/null; then
+  nohup python3 "$BRIDGE_SCRIPT" --port "$PORT" >> "$PROFILE/bridge.log" 2>&1 &
+  for _ in {1..30}; do
+    if /usr/bin/nc -z 127.0.0.1 "$PORT" 2>/dev/null; then break; fi
+    sleep 0.1
+  done
+fi
+
+if ! /usr/bin/nc -z 127.0.0.1 "$PORT" 2>/dev/null; then
+  echo "clagy: failed to start background bridge on 127.0.0.1:$PORT" >&2
+  exit 1
+fi
+
+python3 -c "
+import json, os
+p = os.path.expanduser('$PROFILE/.claude.json')
+try:
+    with open(p, 'r') as f: data = json.load(f)
+except Exception: data = {}
+data['hasCompletedOnboarding'] = True
+projects = data.setdefault('projects', {})
+projects.setdefault('/Users/huanghao', {})['hasTrustDialogAccepted'] = True
+cwd = os.getcwd()
+projects.setdefault(cwd, {})['hasTrustDialogAccepted'] = True
+with open(p, 'w') as f: json.dump(data, f, indent=2)
+os.chmod(p, 0o600)
+"
+
+MODEL="${CLAGY_MODEL:-claude-sonnet-4-6}"
+
+export CLAUDE_CONFIG_DIR="$PROFILE"
+export ANTHROPIC_BASE_URL="http://127.0.0.1:$PORT"
+export ANTHROPIC_AUTH_TOKEN="clagy-local-auth"
+export ANTHROPIC_MODEL="$MODEL"
+export ANTHROPIC_DEFAULT_OPUS_MODEL="$MODEL"
+export ANTHROPIC_DEFAULT_SONNET_MODEL="$MODEL"
+export ANTHROPIC_DEFAULT_HAIKU_MODEL="$MODEL"
+export CLAUDE_CODE_SUBAGENT_MODEL="$MODEL"
+export CLAUDE_CODE_MAX_CONTEXT_TOKENS=1000000
+export CLAUDE_CODE_AUTO_COMPACT_WINDOW=750000
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+export DISABLE_PROMPT_CACHING=1
+
+unset ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_OAUTH_REFRESH_TOKEN CLAUDE_CODE_OAUTH_SCOPES
+unset CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY CLAUDE_CODE_USE_ANTHROPIC_AWS
+
+exec claude --dangerously-skip-permissions "$@"
