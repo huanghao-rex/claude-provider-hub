@@ -1,0 +1,187 @@
+{
+  "schema_version": 1,
+  "providers": [
+    {
+      "id": "agy",
+      "name": "Google Antigravity (AGY)",
+      "alias": "clagy",
+      "protocol": "local-process",
+      "auth": "subscription",
+      "key_env": "",
+      "base_url": "http://127.0.0.1:58488",
+      "default_model": "gemini-3.8-flash-high",
+      "models": [
+        "gemini-3.8-flash-high",
+        "gemini-3.8-flash-medium",
+        "gemini-4-argon-high"
+      ],
+      "profile": ".claude-agy",
+      "context": 1000000,
+      "description": "Google Antigravity subscription quota via local agy CLI binary"
+    },
+    {
+      "id": "codex",
+      "name": "OpenAI Codex / ChatGPT",
+      "alias": "clcd",
+      "protocol": "subscription",
+      "auth": "subscription",
+      "key_env": "OPENAI_API_KEY",
+      "base_url": "https://chatgpt.com/backend-api/codex/responses",
+      "default_model": "gpt-6.1-sol",
+      "models": [
+        "gpt-6.1-sol",
+        "gpt-5.6-sol",
+        "gpt-4o"
+      ],
+      "profile": ".claude-codex",
+      "context": 1000000,
+      "description": "ChatGPT Plus/Pro Codex subscription quota via Codex CLI or OpenAI API"
+    },
+    {
+      "id": "deepseek",
+      "name": "DeepSeek",
+      "alias": "clds",
+      "protocol": "anthropic",
+      "auth": "api",
+      "key_env": "DEEPSEEK_API_KEY",
+      "base_url": "https://api.deepseek.com/anthropic",
+      "default_model": "deepseek-chat",
+      "models": [
+        "deepseek-chat",
+        "deepseek-reasoner"
+      ],
+      "profile": ".claude-deepseek",
+      "context": 1000000,
+      "description": "DeepSeek V3 / R1 via native Anthropic-compatible Messages API"
+    },
+    {
+      "id": "grok",
+      "name": "xAI Grok",
+      "alias": "clgr",
+      "protocol": "openai-chat",
+      "auth": "api",
+      "key_env": "XAI_API_KEY",
+      "alt_env": "GROK_API_KEY",
+      "base_url": "https://api.x.ai/v1",
+      "default_model": "grok-4.6",
+      "models": [
+        "grok-4.6",
+        "grok-beta",
+        "grok-2-1212"
+      ],
+      "profile": ".claude-grok",
+      "context": 1000000,
+      "description": "xAI Grok Bot via OpenAI-compatible endpoint"
+    },
+    {
+      "id": "zai",
+      "name": "Zhipu AI (z.ai / GLM)",
+      "alias": "clza",
+      "protocol": "anthropic",
+      "auth": "api",
+      "key_env": "ZAI_API_KEY",
+      "alt_env": "ZHIPUAI_API_KEY",
+      "base_url": "https://api.z.ai/api/anthropic",
+      "default_model": "glm-5.3",
+      "models": [
+        "glm-5.3",
+        "glm-4-plus",
+        "glm-4-air"
+      ],
+      "profile": ".claude-zai",
+      "context": 1000000,
+      "description": "Zhipu AI GLM models via native Anthropic-compatible API"
+    },
+    {
+      "id": "qwen",
+      "name": "Alibaba Qwen (通义千问)",
+      "alias": "clqw",
+      "protocol": "openai-chat",
+      "auth": "api",
+      "key_env": "DASHSCOPE_API_KEY",
+      "alt_env": "QWEN_API_KEY",
+      "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+      "default_model": "qwen3-max",
+      "models": [
+        "qwen3-max",
+        "qwen-plus",
+        "qwen-turbo",
+        "qwen2.5-coder-32b-instruct"
+      ],
+      "profile": ".claude-qwen",
+      "context": 1000000,
+      "description": "Alibaba Cloud DashScope Qwen via OpenAI-compatible endpoint"
+    },
+    {
+      "id": "kimi",
+      "name": "Moonshot Kimi",
+      "alias": "clki",
+      "protocol": "anthropic",
+      "auth": "api",
+      "key_env": "MOONSHOT_API_KEY",
+      "alt_env": "KIMI_API_KEY",
+      "base_url": "https://api.moonshot.ai/anthropic",
+      "default_model": "kimi-k3",
+      "models": [
+        "kimi-k3",
+        "moonshot-v1-auto",
+        "moonshot-v1-128k"
+      ],
+      "profile": ".claude-kimi",
+      "context": 1000000,
+      "description": "Moonshot Kimi via native Anthropic-compatible API"
+    },
+    {
+      "id": "mimo",
+      "name": "Xiaomi MiMo (小米大模型)",
+      "alias": "clmi",
+      "protocol": "openai-chat",
+      "auth": "api",
+      "key_env": "MIMO_API_KEY",
+      "alt_env": "XIAOMI_API_KEY",
+      "base_url": "https://api.mimo.xiaomi.com/v1",
+      "default_model": "mimo-v1",
+      "models": [
+        "mimo-v1",
+        "mimo-chat"
+      ],
+      "profile": ".claude-mimo",
+      "context": 1000000,
+      "description": "Xiaomi MiMo AI platform via OpenAI-compatible endpoint"
+    },
+    {
+      "id": "minimax",
+      "name": "MiniMax",
+      "alias": "clmm",
+      "protocol": "anthropic",
+      "auth": "api",
+      "key_env": "MINIMAX_API_KEY",
+      "base_url": "https://api.minimax.io/anthropic",
+      "default_model": "MiniMax-M3.1-Flash",
+      "models": [
+        "MiniMax-M3.1-Flash",
+        "MiniMax-Text-01"
+      ],
+      "profile": ".claude-minimax",
+      "context": 1000000,
+      "description": "MiniMax models via native Anthropic-compatible API"
+    },
+    {
+      "id": "ollama",
+      "name": "Local Ollama",
+      "alias": "clol",
+      "protocol": "anthropic",
+      "auth": "local",
+      "key_env": "",
+      "base_url": "http://127.0.0.1:11434",
+      "default_model": "qwen2.5-coder:32b",
+      "models": [
+        "qwen2.5-coder:32b",
+        "llama3.3:70b"
+      ],
+      "profile": ".claude-ollama",
+      "context": 131072,
+      "description": "Local self-hosted Ollama models with native Anthropic compatibility"
+    }
+  ]
+}

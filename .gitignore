@@ -33,4 +33,7 @@ temp_images/
 .LSOverride
 
 # Isolated user profile artifacts
-.claude-agy/
+.claude-*/
+keys/
+*.key
+.env
