@@ -11,10 +11,10 @@
 
 `claude-provider-hub` (CLI: `clhub`) is a unified, zero-dependency, local-first provider hub and multi-model router for **Claude Code CLI (`claude`)**.
 
-Instead of being restricted to Anthropic's credit card billing or risking account suspensions via unofficial reverse proxies, `clhub` allows you to seamlessly channel Claude Code requests through whatever AI engine or subscription you already own:
-1. **Google Antigravity (`agy` / `clagy`)**: Bridges directly to the official local `agy` binary via standard process stdio (no reverse-engineered tokens, no OAuth extraction, no account ban risk).
-2. **OpenAI Codex / ChatGPT (`clcd`)**: Reuses your ChatGPT Team/Pro subscription quota via local CLI bridge.
-3. **Native Anthropic Providers (`clds`, `clza`, `clki`, `clmm`, `clol`)**: Direct zero-latency HTTPS routing to providers natively supporting Anthropic Messages format.
+Instead of being restricted to Anthropic's credit card billing, `clhub` allows you to channel Claude Code requests through whatever AI engine or subscription you already own:
+1. **Google Antigravity (`agy` / `clagy`)**: Bridges directly to the official local `agy` binary via standard process stdio (avoids reverse-engineered private endpoints and OAuth token extraction). *(See compliance notice below).*
+2. **OpenAI Codex / ChatGPT (`clcd`)**: Reuses your ChatGPT Team/Pro subscription quota via independent local CLI bridge.
+3. **Native Anthropic Providers (`clds`, `clza`, `clki`, `clmm`, `clol`)**: Direct HTTPS routing to providers natively supporting Anthropic Messages format.
 4. **OpenAI Chat Protocol Adapter (`clqw`, `clgr`, `clmi`)**: Local high-performance streaming adapter translating Anthropic SSE events to standard OpenAI `/chat/completions` chunks.
 
 ### Architecture
@@ -24,7 +24,7 @@ flowchart TD
     CC["Claude Code CLI\n(`claude`)"]
 
     CC -->|"clds / clza / clki / clmm / clol\n(Native Anthropic HTTPS)"| Direct["Direct Native Endpoints\n(DeepSeek, Zhipu, Kimi, MiniMax, Ollama)"]
-    CC -->|"clcd\n(Subscription)"| Codex["Codex / ChatGPT Subscription Bridge"]
+    CC -->|"clcd\n(Subscription)"| Codex["Independent Codex / ChatGPT Subscription Bridge"]
     CC -->|"clhub / clagy / clqw / clgr / clmi\n(Local Bridge 127.0.0.1:58488)"| Bridge["Local clhub Bridge Daemon\n(bridge.py)"]
 
     Bridge -->|"Process stdio\n(stream-json)"| AGY["Official agy Binary\n(`~/.local/bin/agy`)"]
@@ -54,14 +54,22 @@ All providers support direct execution via dedicated command aliases or via `clh
 
 ## ✨ Core Highlights
 
-- **Complete Profile Isolation**: Each provider gets its own isolated configuration directory (`~/.claude-<provider_id>/`), ensuring your original `~/.claude.json` is **never modified or polluted**.
-- **Automated Trust Dialog Acceptance**: Eliminates annoying first-run workspace confirmation prompts on every session startup.
+- **Profile Configuration Isolation**: Each provider gets its own isolated configuration directory (`~/.claude-<provider_id>/`), preventing modification or pollution of your main `~/.claude.json`.
+- **Explicit Permission Control**: Standard interactive tool confirmations are preserved by default. Automated permission bypass (`--dangerously-skip-permissions`) is strictly an opt-in via `CLHUB_SKIP_PERMISSIONS=1`.
+- **Session Authentication & Origin Validation**: Local bridge daemon requires local session token authentication (`~/.claude-agy/bridge_token`) and validates `Host` and `Origin` headers to prevent unauthorized local calls or DNS rebinding.
 - **Hierarchical Key Resolution**:
   1. Standard environment variable (e.g. `$DEEPSEEK_API_KEY`, `$DASHSCOPE_API_KEY`, `$XAI_API_KEY`, etc.)
   2. Local secure key file in `~/.config/clhub/keys/<provider>` (enforced `chmod 0600`)
   3. Interactive prompt via `clhub key set <provider>`
-- **Direct Native Anthropic Routing**: Zero-hop network connection for DeepSeek, Zhipu, Kimi, and MiniMax, preserving full tool-use specs and minimum round-trip latency.
-- **Built-in Diagnostic & Doctor Tools**: One command to inspect provider configuration status and probe live endpoint health (`clhub list`, `clhub check <provider>`).
+- **Direct Native Anthropic Routing**: Zero-hop network connection for DeepSeek, Zhipu, Kimi, and MiniMax, preserving full tool-use specs and low round-trip latency.
+- **Built-in Diagnostic Tools**: Inspect provider configuration status and probe live endpoint health (`clhub list`, `clhub check <provider>`).
+
+---
+
+## ⚠️ Service Terms & Compliance Notice
+
+- **Google Antigravity Consumer Terms**: According to the official [Google Antigravity FAQ](https://antigravity.google/docs/faq/) and [Terms](https://antigravity.google/terms), Google's consumer subscription plans do not officially support packaging `agy` into third-party coding agents (such as Claude Code). While `clhub` interacts strictly via standard process stdio with the signed binary without credential theft, users on personal Google accounts should be aware that automated, high-frequency usage may carry service-restriction risks under Google's consumer Terms of Service. For commercial or enterprise workflows, Google recommends Gemini Enterprise or Google AI Studio API Keys.
+- **Official API Key Providers**: Providers using direct API keys (DeepSeek, 阿里通义千问, 智谱 AI, 月之暗面 Kimi, xAI, 小米 MiMo) operate over officially documented and supported commercial API endpoints with no third-party wrapper ambiguities.
 
 ---
 
@@ -79,7 +87,7 @@ The installer:
 - Symlinks `clhub` to `~/.local/bin/clhub`
 - Symlinks `clagy` to `~/.local/bin/clagy`
 - Creates dedicated provider aliases: `clds`, `clza`, `clki`, `clqw`, `clgr`, `clmi`, `clmm`, `clol`
-- Preserves existing Codex subscription bridge `clcd`
+- Preserves independent Codex subscription bridge `clcd` if installed
 
 ---
 
@@ -137,10 +145,11 @@ python3 /path/to/claude-provider-hub/bridge.py --stop
 
 ## 🔒 Security & Independent Audit
 
-In accordance with independent verification policy (`GOV-AI-001`), this project underwent independent white-box review by **OpenAI Codex (`gpt-5.6-sol`)**:
-- **Official Binary Integrity**: Verified `agy.real` is signed by Google LLC (`TeamIdentifier=EQHXZ8M8AV`) and invoked solely via standard stdio pipes.
+In accordance with independent verification policy (`GOV-AI-001`), this project undergoes regular independent adversarial code audits and verification by **OpenAI Codex (`gpt-5.6-sol`)**:
+- **Official Binary Integrity**: Verified `agy.real` is signed by Google LLC (`TeamIdentifier=EQHXZ8M8AV`).
 - **Host Profile Protection**: Verified host `~/.claude.json` maintains identical SHA-256 hashes before and after test executions.
-- **Zero Key Leakage**: Keys stored locally under `~/.config/clhub/keys/` are restricted to `0600` permissions and never printed or committed.
+- **Fail-Closed Security**: Unauthenticated requests or mismatched provider routing are rejected with HTTP 401/400.
+- **Key Protection**: Key files stored under `~/.config/clhub/keys/` are restricted to `0600` permissions and excluded from git.
 
 See full audit documentation in [`artifacts/REPORT.md`](artifacts/REPORT.md).
 
@@ -148,7 +157,7 @@ See full audit documentation in [`artifacts/REPORT.md`](artifacts/REPORT.md).
 
 ## 🧪 Automated Test Suite
 
-Run the full end-to-end integration test suite:
+Run the end-to-end integration test suite:
 
 ```bash
 python3 test_hub.py
@@ -158,9 +167,9 @@ Runs 7 automated verification tests:
 1. `providers.json` registry schema and provider integrity
 2. Local bridge `/health` endpoint and provider reporting
 3. Local bridge `/v1/messages/count_tokens` token estimator
-4. AGY `/v1/messages` live SSE streaming event delivery
-5. `clhub list` command output and provider table
-6. `clhub check` live connectivity diagnostics
+4. AGY `/v1/messages` live SSE streaming event delivery with text content verification
+5. Fail-closed security & authentication checks
+6. `clhub list` command output and provider table
 7. Live Claude Code CLI round-trip execution
 
 ---

@@ -1,0 +1,13 @@
+{
+  "argv": [
+    "clhub",
+    "list"
+  ],
+  "cwd": "/Users/huanghao/Developer/claude-provider-hub",
+  "start_utc": "2026-10-28T04:08:31.959424+00:00",
+  "duration_seconds": 0.07,
+  "timeout_seconds": 15,
+  "timed_out": false,
+  "returncode": 0,
+  "output": "\n=== CLAUDE PROVIDER HUB (CLHUB) ===\nALIAS    ID         PROTOCOL       AUTH         DEFAULT MODEL            KEY STATUS\n------------------------------------------------------------------------------------\nclagy    agy        local-process  subscription gemini-3.8-flash-high    [SUBSCRIPTION/LOCAL]\nclcd     codex      subscription   subscription gpt-6.1-sol              [SUBSCRIPTION/LOCAL]\nclds     deepseek   anthropic      api          deepseek-chat            [ENV: $DEEPSEEK_API_KEY]\nclgr     grok       openai-chat    api          grok-4.6                 [MISSING KEY]\nclza     zai        anthropic      api          glm-5.3                  [MISSING KEY]\nclqw     qwen       openai-chat    api          qwen3-max                [MISSING KEY]\nclki     kimi       anthropic      api          kimi-k3                  [MISSING KEY]\nclmi     mimo       openai-chat    api          mimo-v1                  [MISSING KEY]\nclmm     minimax    anthropic      api          MiniMax-M3.1-Flash       [MISSING KEY]\nclol     ollama     anthropic      local        qwen2.5-coder:32b        [SUBSCRIPTION/LOCAL]\n\nUsage:\n  clhub <provider> [claude args...]    # Run with specific provider\n  <alias> [claude args...]             # Run directly via alias (e.g. clds, clcd, clqw, clagy)\n  clhub key set <provider>             # Configure API key for provider\n  clhub check <provider>               # Run connectivity probe on provider\n\n"
+}

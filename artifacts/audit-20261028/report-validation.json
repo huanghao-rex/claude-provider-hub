@@ -1,0 +1,21 @@
+{
+  "timestamp": "2026-10-28T04:19:20.417682+00:00",
+  "report_sections": [
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8"
+  ],
+  "required_command_outputs_embedded": 6,
+  "objections": 15,
+  "relative_evidence_links_valid": 15,
+  "source_hashes_unchanged": true,
+  "host_hash_size_mtime_unchanged_at_delivery": true,
+  "common_key_pattern_scan": "no matches in newly authored audit artifacts; not a proof of zero leakage",
+  "fixture_temp_directories_removed": true,
+  "git_status": " M artifacts/REPORT.md\n?? artifacts/audit-20261028/\n"
+}

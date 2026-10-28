@@ -1,0 +1,32 @@
+[
+  {
+    "check": "S01_suite_false_positive",
+    "fake_agy_exit": 42,
+    "original_test_stream_message": "PASS",
+    "expected_marker_checked": false
+  },
+  {
+    "check": "S02_port_only_health",
+    "listener": "bare TCP socket, not bridge",
+    "returncode": 0,
+    "stdout": "clagy bridge is RUNNING on port 54807.\n",
+    "profile_mode": "0o755"
+  },
+  {
+    "check": "S03_shared_pid_stops_wrong_port",
+    "first_pid": 36765,
+    "second_pid": 36859,
+    "stored_pid": 36859,
+    "requested_stop_port": 54812,
+    "first_still_running": true,
+    "second_returncode": -15,
+    "stdout": "Stopped clagy daemon (PID 36859).\n"
+  },
+  {
+    "check": "S04_portable_gitignore",
+    "path": ".env.production",
+    "global_ignore_disabled": true,
+    "returncode": 1,
+    "stdout": ""
+  }
+]

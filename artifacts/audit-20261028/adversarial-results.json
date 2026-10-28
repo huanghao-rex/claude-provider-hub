@@ -1,0 +1,384 @@
+{
+  "timestamp": "2026-10-28T04:10:29.570869+00:00",
+  "source": "freshly imported checked-in bridge.py; fake upstream/process and isolated HOME",
+  "checks": [
+    {
+      "check": "A01_unauthenticated_process_spawn",
+      "defect_reproduced": true,
+      "observed": {
+        "http": 200,
+        "body": {
+          "id": "msg_36c7ab1ff66547638e43e1c0",
+          "type": "message",
+          "role": "assistant",
+          "model": "gemini-3.8-flash-high",
+          "content": [
+            {
+              "type": "text",
+              "text": "FIXTURE_OK"
+            }
+          ],
+          "stop_reason": "end_turn",
+          "usage": {
+            "input_tokens": 16,
+            "output_tokens": 2
+          }
+        },
+        "spawn": {
+          "argv": [
+            "/var/folders/7l/k0mjls_s191_2f35151z3nj40000gn/T/clhub-audit-22xr3obj/fake_agy.py",
+            "--model",
+            "gemini-3.8-flash-high",
+            "--input-format",
+            "text",
+            "--output-format",
+            "stream-json",
+            "--disable-slash-commands",
+            "--dangerously-skip-permissions"
+          ],
+          "cwd": "/Users/huanghao/Developer/claude-provider-hub"
+        },
+        "credentials_supplied": false,
+        "untrusted_host_origin": true
+      }
+    },
+    {
+      "check": "A02_agy_failure_becomes_success",
+      "defect_reproduced": true,
+      "observed": {
+        "fake_agy_exit": 42,
+        "http": 200,
+        "events": [
+          {
+            "type": "message_start",
+            "message": {
+              "id": "msg_766d9274060340929d75e563",
+              "type": "message",
+              "role": "assistant",
+              "model": "gemini-3.8-flash-high",
+              "content": [],
+              "stop_reason": null,
+              "stop_sequence": null,
+              "usage": {
+                "input_tokens": 16,
+                "output_tokens": 0
+              }
+            }
+          },
+          {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {
+              "type": "text",
+              "text": ""
+            }
+          },
+          {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {
+              "type": "text_delta",
+              "text": " "
+            }
+          },
+          {
+            "type": "content_block_stop",
+            "index": 0
+          },
+          {
+            "type": "message_delta",
+            "delta": {
+              "stop_reason": "end_turn",
+              "stop_sequence": null
+            },
+            "usage": {
+              "output_tokens": 1
+            }
+          },
+          {
+            "type": "message_stop"
+          }
+        ]
+      }
+    },
+    {
+      "check": "A03_agy_buffers_text_until_exit",
+      "defect_reproduced": true,
+      "observed": {
+        "stub_sleep_seconds": 0.35,
+        "first_text_delta_seconds": 0.455
+      }
+    },
+    {
+      "check": "A04_native_provider_misroutes_to_agy",
+      "defect_reproduced": true,
+      "observed": {
+        "requested_provider": "deepseek",
+        "http": 200,
+        "model": "gemini-3.8-flash-high",
+        "response": [
+          {
+            "type": "text",
+            "text": "FIXTURE_OK"
+          }
+        ]
+      }
+    },
+    {
+      "check": "A05_tool_history_and_controls_lost",
+      "defect_reproduced": true,
+      "observed": {
+        "input": {
+          "stream": true,
+          "max_tokens": 17,
+          "temperature": 0.2,
+          "stop_sequences": [
+            "STOP"
+          ],
+          "tool_choice": {
+            "type": "tool",
+            "name": "read_file"
+          },
+          "messages": [
+            {
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "tool_use",
+                  "id": "call_1",
+                  "name": "read_file",
+                  "input": {
+                    "path": "a"
+                  }
+                }
+              ]
+            },
+            {
+              "role": "user",
+              "content": [
+                {
+                  "type": "tool_result",
+                  "tool_use_id": "call_1",
+                  "content": "done"
+                }
+              ]
+            }
+          ]
+        },
+        "output": {
+          "model": "fixture-model",
+          "messages": [
+            {
+              "role": "assistant",
+              "content": ""
+            },
+            {
+              "role": "user",
+              "content": "[Tool Result for call_1]: done"
+            }
+          ],
+          "stream": true
+        }
+      }
+    },
+    {
+      "check": "A06_parallel_tools_corrupt_sse_indices",
+      "defect_reproduced": true,
+      "observed": {
+        "http": 200,
+        "start_indices": [
+          0,
+          0
+        ],
+        "stop_indices": [
+          0
+        ],
+        "events": [
+          {
+            "type": "message_start",
+            "message": {
+              "id": "msg_a5342f0c3b3b4fd1bb0391cd",
+              "type": "message",
+              "role": "assistant",
+              "model": "qwen3-max",
+              "content": [],
+              "stop_reason": null,
+              "usage": {
+                "input_tokens": 26,
+                "output_tokens": 0
+              }
+            }
+          },
+          {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {
+              "type": "tool_use",
+              "id": "call_a",
+              "name": "tool_a",
+              "input": {}
+            }
+          },
+          {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {
+              "type": "tool_use",
+              "id": "call_b",
+              "name": "tool_b",
+              "input": {}
+            }
+          },
+          {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "{\"a\":1}"
+            }
+          },
+          {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {
+              "type": "input_json_delta",
+              "partial_json": "{\"b\":2}"
+            }
+          },
+          {
+            "type": "content_block_stop",
+            "index": 0
+          },
+          {
+            "type": "message_delta",
+            "delta": {
+              "stop_reason": "tool_use",
+              "stop_sequence": null
+            },
+            "usage": {
+              "output_tokens": 1
+            }
+          },
+          {
+            "type": "message_stop"
+          }
+        ]
+      }
+    },
+    {
+      "check": "A07_length_stop_reason_lost",
+      "defect_reproduced": true,
+      "observed": {
+        "upstream_finish_reason": "length",
+        "downstream_stop_reasons": [
+          "end_turn"
+        ]
+      }
+    },
+    {
+      "check": "A08_bridge_ignores_new_key_directory",
+      "defect_reproduced": true,
+      "observed": {
+        "new_key_file_exists": true,
+        "resolved_key_present": false
+      }
+    },
+    {
+      "check": "A09_token_estimate_counts_wire_padding",
+      "defect_reproduced": true,
+      "observed": {
+        "same_message": true,
+        "base": {
+          "input_tokens": 13
+        },
+        "padded": {
+          "input_tokens": 118
+        }
+      }
+    },
+    {
+      "check": "A10_clean_install",
+      "defect_reproduced": false,
+      "observed": {
+        "returncode": 0,
+        "stdout": "  [OK] Master Hub CLI: /var/folders/7l/k0mjls_s191_2f35151z3nj40000gn/T/clhub-audit-22xr3obj/.local/bin/clhub -> /Users/huanghao/Developer/claude-provider-hub/clhub\n  [OK] Alias: /var/folders/7l/k0mjls_s191_2f35151z3nj40000gn/T/clhub-audit-22xr3obj/.local/bin/clagy -> clhub\n  [OK] Alias: /var/folders/7l/k0mjls_s191_2f35151z3nj40000gn/T/clhub-audit-22xr3obj/.local/bin/clds -> clhub\n  [OK] Alias: /var/folders/7l/k0mjls_s191_2f35151z3nj40000gn/T/clhub-audit-22xr3obj/.local/bin/clza -> clhub\n  [OK] Alias: /var/folders/7l/k0mjls_s191_2f35151z3nj40000gn/T/clhub-audit-22xr3obj/.local/bin/clki -> clhub\n  [OK] Alias: /var/folders/7l/k0mjls_s191_2f35151z3nj40000gn/T/clhub-audit-22xr3obj/.local/bin/clqw -> clhub\n  [OK] Alias: /var/folders/7l/k0mjls_s191_2f35151z3nj40000gn/T/clhub-audit-22xr3obj/.local/bin/clgr -> clhub\n  [OK] Alias: /var/folders/7l/k0mjls_s191_2f35151z3nj40000gn/T/clhub-audit-22xr3obj/.local/bin/clmi -> clhub\n  [OK] Alias: /var/folders/7l/k0mjls_s191_2f35151z3nj40000gn/T/clhub-audit-22xr3obj/.local/bin/clmm -> clhub\n  [OK] Alias: /var/folders/7l/k0mjls_s191_2f35151z3nj40000gn/T/clhub-audit-22xr3obj/.local/bin/clol -> clhub\n  [OK] Alias: /var/folders/7l/k0mjls_s191_2f35151z3nj40000gn/T/clhub-audit-22xr3obj/.local/bin/clcd -> clhub\n\n=== claude-provider-hub (clhub) installed successfully ===\n\nChecking prerequisites:\n  [WARN] agy not found in PATH.\n  [OK] Anthropic Claude Code CLI (claude): /var/folders/7l/k0mjls_s191_2f35151z3nj40000gn/T/clhub-audit-22xr3obj/.local/bin/claude\n  [OK] Python 3: Python 3.9.6\n\nQuick Commands:\n  clhub list                           # View all 10+ providers and key status\n  clhub check <provider>               # Test connectivity to provider\n  clhub key set <provider>             # Configure provider API key\n  clhub [provider] [claude args...]    # Run with provider (default: agy)\n  clds -p 'Hello'                      # Direct run DeepSeek via alias\n  clcd                                 # Direct run Codex / ChatGPT subscription\n  clagy -p 'Hello'                     # Direct run Google Antigravity\n",
+        "stderr": ""
+      }
+    },
+    {
+      "check": "A11_trust_permissions_and_context",
+      "defect_reproduced": true,
+      "observed": {
+        "launcher": {
+          "argv": [
+            "--dangerously-skip-permissions",
+            "-p",
+            "fixture"
+          ],
+          "profile": "/var/folders/7l/k0mjls_s191_2f35151z3nj40000gn/T/clhub-audit-22xr3obj/.claude-ollama",
+          "context": "131072",
+          "compact": "750000",
+          "model": "qwen2.5-coder:32b"
+        },
+        "trust_config": {
+          "hasCompletedOnboarding": true,
+          "projects": {
+            "/Users/huanghao": {
+              "hasTrustDialogAccepted": true
+            },
+            "/private/var/folders/7l/k0mjls_s191_2f35151z3nj40000gn/T/clhub-audit-22xr3obj": {
+              "hasTrustDialogAccepted": true
+            }
+          }
+        },
+        "profile_mode": "0o700"
+      }
+    },
+    {
+      "check": "A12_key_set_directory_traversal",
+      "defect_reproduced": true,
+      "observed": {
+        "returncode": 0,
+        "outside_keys_file_created": true
+      }
+    },
+    {
+      "check": "A13_check_ignores_saved_key_and_exits_zero",
+      "defect_reproduced": true,
+      "observed": {
+        "returncode": 0,
+        "stdout": "Checking provider 'deepseek'...\nProvider: DeepSeek (deepseek)\nProtocol: anthropic, Auth: api, Default Model: deepseek-chat\n  [WARN] Missing API key. Set $DEEPSEEK_API_KEY or run \"clagy key set deepseek\"\n",
+        "new_key_mode": "0o600"
+      }
+    },
+    {
+      "check": "A14_migration_does_not_enforce_file_0600",
+      "defect_reproduced": true,
+      "observed": {
+        "old_mode": "0o644",
+        "copied_mode": "0o644"
+      }
+    },
+    {
+      "check": "A15_provider_selector_python_injection",
+      "defect_reproduced": true,
+      "observed": {
+        "returncode": 0,
+        "synthetic_marker_created": true,
+        "stderr": ""
+      }
+    },
+    {
+      "check": "A16_clean_install_codex_self_recursion",
+      "defect_reproduced": true,
+      "observed": {
+        "timeout_seconds": 3,
+        "timed_out": true,
+        "shell_entries": 3,
+        "stdout": "",
+        "stderr": "",
+        "clcd_resolves_to_hub": true
+      }
+    }
+  ]
+}

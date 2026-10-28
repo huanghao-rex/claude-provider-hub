@@ -1,0 +1,14 @@
+{
+  "argv": [
+    "clhub",
+    "check",
+    "deepseek"
+  ],
+  "cwd": "/Users/huanghao/Developer/claude-provider-hub",
+  "start_utc": "2026-10-28T04:08:32.143419+00:00",
+  "duration_seconds": 0.513,
+  "timeout_seconds": 20,
+  "timed_out": false,
+  "returncode": 0,
+  "output": "Checking provider 'deepseek'...\nProvider: DeepSeek (deepseek)\nProtocol: anthropic, Auth: api, Default Model: deepseek-chat\nProbing native Anthropic endpoint: https://api.deepseek.com/anthropic...\n  [OK] HTTP Status: 200\n"
+}

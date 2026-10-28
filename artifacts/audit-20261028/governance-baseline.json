@@ -1,0 +1,9 @@
+{
+  "timestamp": "2026-10-28T04:13:03.086522+00:00",
+  "governance_sha256": {
+    "/Users/huanghao/governance/constitutions/REX-PRODUCER-001.md": "b071f387d4953c65510adacb1aeef9c89e4b6f07e3ad3515ce8146dd08ebb1a6",
+    "/Users/huanghao/governance/policies/GOV-AI-001-independent-verification.md": "ef567750ccd09663d006ee295b026fa0fbaf8b8d77a0d45e777fb905efff5480",
+    "/Users/huanghao/governance/policies/GOV-AI-002-skill-exec-contract.md": "a78d8bafe0d9c6b3d52063e64dae9a7876e0d6a6842d20245472f3a71128617a"
+  },
+  "legacy_test_exists": true
+}

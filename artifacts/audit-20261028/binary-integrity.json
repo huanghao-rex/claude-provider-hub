@@ -1,0 +1,25 @@
+[
+  {
+    "argv": [
+      "codesign",
+      "-dv",
+      "--verbose=4",
+      "/Users/huanghao/.local/bin/agy.real"
+    ],
+    "returncode": 0,
+    "stdout": "",
+    "stderr": "Executable=/Users/huanghao/.local/bin/agy.real\nIdentifier=cli\nFormat=Mach-O thin (arm64)\nCodeDirectory v=20500 size=376079 flags=0x10000(runtime) hashes=11747+2 location=embedded\nVersionPlatform=1\nVersionMin=786432\nVersionSDK=1704960\nHash type=sha256 size=32\nCandidateCDHash sha256=36729488c395c0399323c09bb579b041aefe56cb\nCandidateCDHashFull sha256=36729488c395c0399323c09bb579b041aefe56cb93cf52277cbb41b589c3f685\nHash choices=sha256\nCMSDigest=36729488c395c0399323c09bb579b041aefe56cb93cf52277cbb41b589c3f685\nCMSDigestType=2\nExecutable Segment base=0\nExecutable Segment limit=136871936\nExecutable Segment flags=0x1\nPage size=16384\nCDHash=36729488c395c0399323c09bb579b041aefe56cb\nSignature size=8990\nAuthority=Developer ID Application: Google LLC (EQHXZ8M8AV)\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTimestamp=Oct 27, 2026 at 11:35:45\nInfo.plist=not bound\nTeamIdentifier=EQHXZ8M8AV\nRuntime Version=26.4.0\nSealed Resources=none\nInternal requirements count=1 size=164\n"
+  },
+  {
+    "argv": [
+      "codesign",
+      "--verify",
+      "--strict",
+      "--verbose=2",
+      "/Users/huanghao/.local/bin/agy.real"
+    ],
+    "returncode": 0,
+    "stdout": "",
+    "stderr": "/Users/huanghao/.local/bin/agy.real: valid on disk\n/Users/huanghao/.local/bin/agy.real: satisfies its Designated Requirement\n"
+  }
+]

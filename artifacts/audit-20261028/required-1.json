@@ -1,0 +1,13 @@
+{
+  "argv": [
+    "python3",
+    "test_hub.py"
+  ],
+  "cwd": "/Users/huanghao/Developer/claude-provider-hub",
+  "start_utc": "2026-10-28T04:08:11.399685+00:00",
+  "duration_seconds": 20.559,
+  "timeout_seconds": 150,
+  "timed_out": false,
+  "returncode": 0,
+  "output": "=== STARTING CLAUDE PROVIDER HUB INTEGRATION TEST SUITE ===\n\n[1/7] Testing providers.json registry integrity...\n  PASS: Registry contains all 10 required providers: ['agy', 'codex', 'deepseek', 'grok', 'zai', 'qwen', 'kimi', 'mimo', 'minimax', 'ollama']\n[2/7] Testing local bridge /health endpoint...\n  PASS: Health check OK {'status': 'clagy', 'version': '2.0', 'supported_providers': ['agy', 'codex', 'deepseek', 'grok', 'zai', 'qwen', 'kimi', 'mimo', 'minimax', 'ollama']}\n[3/7] Testing local bridge /v1/messages/count_tokens...\n  PASS: count_tokens OK {'input_tokens': 18}\n[4/7] Testing AGY /v1/messages streaming...\n  PASS: Streaming message events received: ['message_start', 'content_block_start', 'content_block_delta', 'content_block_stop', 'message_delta', 'message_stop']\n[5/7] Testing 'clhub list' command...\n  PASS: clhub list printed complete provider table successfully\n[6/7] Testing 'clhub check' diagnostics...\n  PASS: clhub check deepseek verified HTTP 200\n[7/7] Testing live CLI round-trip with DeepSeek (clds)...\n  PASS: Live Claude Code CLI execution with DeepSeek succeeded!\n\n🎉 ALL 7/7 CLAUDE PROVIDER HUB INTEGRATION TESTS PASSED PERFECTLY!\n"
+}

@@ -1,0 +1,15 @@
+{
+  "argv": [
+    "clhub",
+    "agy",
+    "-p",
+    "Reply with CODEX_AUDIT_AGY_OK"
+  ],
+  "cwd": "/Users/huanghao/Developer/claude-provider-hub",
+  "start_utc": "2026-10-28T04:08:35.077376+00:00",
+  "duration_seconds": 15.809,
+  "timeout_seconds": 90,
+  "timed_out": false,
+  "returncode": 0,
+  "output": "CODEX_AUDIT_AGY_OK\n"
+}

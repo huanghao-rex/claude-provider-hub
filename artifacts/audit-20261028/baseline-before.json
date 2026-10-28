@@ -1,0 +1,156 @@
+{
+  "timestamp": "2026-10-28T04:07:53.469318+00:00",
+  "cwd": "/Users/huanghao/Developer/claude-provider-hub",
+  "python": "3.9.6 (default, Aug 25 2026, 21:26:21) \n[Clang 21.0.0 (clang-2100.3.34.2)]",
+  "platform": "ProductName:\t\tmacOS\nProductVersion:\t\t26.6.2\nBuildVersion:\t\t25G83\n",
+  "host": {
+    "path": "/Users/huanghao/.claude.json",
+    "mode": "0o600",
+    "size": 118709,
+    "mtime_ns": 1793127772774993270,
+    "mtime_utc": "2026-10-27T19:02:52.774993+00:00",
+    "sha256": "6b86d08ad52c3241e6c6386b5d25b0f2fb5af6e4eedca8f332b08e2a82ca7c34"
+  },
+  "profiles": [
+    {
+      "path": "/Users/huanghao/.claude-agy",
+      "mode": "0o700",
+      "size": 352,
+      "mtime_ns": 1793142842668157221,
+      "mtime_utc": "2026-10-27T23:14:02.668157+00:00",
+      "config_metadata": {
+        "path": "/Users/huanghao/.claude-agy/.claude.json",
+        "mode": "0o600",
+        "size": 927,
+        "mtime_ns": 1793142031103597424,
+        "mtime_utc": "2026-10-27T23:00:31.103597+00:00"
+      },
+      "config_safe_fields": {
+        "hasCompletedOnboarding": true,
+        "trusted_project_count": 2,
+        "audit_cwd_trusted": null
+      }
+    },
+    {
+      "path": "/Users/huanghao/.claude-codex",
+      "mode": "0o700",
+      "size": 256,
+      "mtime_ns": 1793136080761285179,
+      "mtime_utc": "2026-10-27T21:21:20.761285+00:00",
+      "config_metadata": {
+        "path": "/Users/huanghao/.claude-codex/.claude.json",
+        "mode": "0o600",
+        "size": 719,
+        "mtime_ns": 1793136068498390172,
+        "mtime_utc": "2026-10-27T21:21:08.498390+00:00"
+      },
+      "config_safe_fields": {
+        "hasCompletedOnboarding": null,
+        "trusted_project_count": 0,
+        "audit_cwd_trusted": null
+      }
+    },
+    {
+      "path": "/Users/huanghao/.claude-deepseek",
+      "mode": "0o700",
+      "size": 288,
+      "mtime_ns": 1793141952514008436,
+      "mtime_utc": "2026-10-27T22:59:12.514009+00:00",
+      "config_metadata": {
+        "path": "/Users/huanghao/.claude-deepseek/.claude.json",
+        "mode": "0o600",
+        "size": 1026,
+        "mtime_ns": 1793142874539007224,
+        "mtime_utc": "2026-10-27T23:14:34.539007+00:00"
+      },
+      "config_safe_fields": {
+        "hasCompletedOnboarding": true,
+        "trusted_project_count": 3,
+        "audit_cwd_trusted": true
+      }
+    },
+    {
+      "path": "/Users/huanghao/.claude-grok",
+      "exists": false,
+      "config_metadata": {
+        "path": "/Users/huanghao/.claude-grok/.claude.json",
+        "exists": false
+      }
+    },
+    {
+      "path": "/Users/huanghao/.claude-zai",
+      "exists": false,
+      "config_metadata": {
+        "path": "/Users/huanghao/.claude-zai/.claude.json",
+        "exists": false
+      }
+    },
+    {
+      "path": "/Users/huanghao/.claude-qwen",
+      "exists": false,
+      "config_metadata": {
+        "path": "/Users/huanghao/.claude-qwen/.claude.json",
+        "exists": false
+      }
+    },
+    {
+      "path": "/Users/huanghao/.claude-kimi",
+      "exists": false,
+      "config_metadata": {
+        "path": "/Users/huanghao/.claude-kimi/.claude.json",
+        "exists": false
+      }
+    },
+    {
+      "path": "/Users/huanghao/.claude-mimo",
+      "exists": false,
+      "config_metadata": {
+        "path": "/Users/huanghao/.claude-mimo/.claude.json",
+        "exists": false
+      }
+    },
+    {
+      "path": "/Users/huanghao/.claude-minimax",
+      "exists": false,
+      "config_metadata": {
+        "path": "/Users/huanghao/.claude-minimax/.claude.json",
+        "exists": false
+      }
+    },
+    {
+      "path": "/Users/huanghao/.claude-ollama",
+      "exists": false,
+      "config_metadata": {
+        "path": "/Users/huanghao/.claude-ollama/.claude.json",
+        "exists": false
+      }
+    }
+  ],
+  "key_metadata_only": [
+    {
+      "path": "/Users/huanghao/.config/clhub/keys",
+      "mode": "0o700",
+      "size": 64,
+      "mtime_ns": 1793142720119200968,
+      "mtime_utc": "2026-10-27T23:12:00.119201+00:00"
+    }
+  ],
+  "source_sha256": {
+    "clhub": "be949633e7f8e09c762a8e7e55baef0ea6c26ba931e30e124ebbafa7e57d62a0",
+    "bridge.py": "f2e51d1a0f5dee976bd793e73543f655efdcc9ba9218dd62a0fb60d5c6037f3f",
+    "providers.json": "97b746df37345bd29584331c439f552c631bd10892794de92534db64134456bb",
+    "install.sh": "628af2d5dbd846caea1ec996c357ee30ae86b7d4d8045cbeb971f6bdd53b6301",
+    "test_hub.py": "ff45316df35f9f4de37bcccd2b6bde9ad5860863a87f9a9934c498f814baae89",
+    "README.md": "68883e980166a9a8b1b6ffecdcc1315f7b4461fd1926e904966ae91ad82a86b5",
+    ".gitignore": "6c4e0271b5510837d79db420f2a8e912480abeeac8fb58591309b48aa957a244",
+    "AGENTS.md": "9e843f8d3c6ca67e762fa9a831091a3918708417d2c65021dc06978a961f687f"
+  },
+  "executables": {
+    "clhub": "/Users/huanghao/.local/bin/clhub",
+    "clds": "/Users/huanghao/.local/bin/clds",
+    "clcd": "/Users/huanghao/.local/bin/clcd",
+    "claude": "/Users/huanghao/.local/bin/claude",
+    "agy": "/Users/huanghao/.local/bin/agy",
+    "python3": "/usr/bin/python3"
+  }
+}

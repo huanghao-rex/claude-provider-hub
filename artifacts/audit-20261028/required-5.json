@@ -1,0 +1,14 @@
+{
+  "argv": [
+    "clds",
+    "-p",
+    "Reply with CODEX_AUDIT_DEEPSEEK_OK"
+  ],
+  "cwd": "/Users/huanghao/Developer/claude-provider-hub",
+  "start_utc": "2026-10-28T04:08:32.657487+00:00",
+  "duration_seconds": 2.419,
+  "timeout_seconds": 90,
+  "timed_out": false,
+  "returncode": 0,
+  "output": "[claude-code:unrecognized_model] {\"model\":\"deepseek-chat\",\"query_source\":\"sdk\"}\nCODEX_AUDIT_DEEPSEEK_OK\n"
+}

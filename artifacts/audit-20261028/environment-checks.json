@@ -1,0 +1,74 @@
+[
+  {
+    "argv": [
+      "ps",
+      "-p",
+      "52660",
+      "-o",
+      "pid=,lstart=,comm="
+    ],
+    "returncode": 0,
+    "stdout": "52660 Wed Oct 28 07:14:20 2026     /Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "lsof",
+      "-a",
+      "-p",
+      "52660",
+      "-d",
+      "cwd",
+      "-Fn"
+    ],
+    "returncode": 0,
+    "stdout": "p52660\nfcwd\nn/Users/huanghao/Developer/claude-provider-hub\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "git",
+      "check-ignore",
+      "--no-index",
+      "-v",
+      "keys/fixture",
+      "fixture.key",
+      ".env",
+      ".env.production"
+    ],
+    "returncode": 0,
+    "stdout": ".gitignore:37:keys/\tkeys/fixture\n.gitignore:38:*.key\tfixture.key\n.gitignore:39:.env\t.env\n/Users/huanghao/.config/git/ignore:4:.env.*\t.env.production\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "git",
+      "ls-files",
+      "keys",
+      "*.key",
+      ".env",
+      "*.env"
+    ],
+    "returncode": 0,
+    "stdout": "",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "claude",
+      "--version"
+    ],
+    "returncode": 0,
+    "stdout": "2.1.287 (Claude Code)\n",
+    "stderr": ""
+  },
+  {
+    "argv": [
+      "/Users/huanghao/.local/bin/agy.real",
+      "--version"
+    ],
+    "returncode": 0,
+    "stdout": "1.4.8\n",
+    "stderr": ""
+  }
+]

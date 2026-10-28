@@ -1,0 +1,14 @@
+{
+  "argv": [
+    "clhub",
+    "check",
+    "agy"
+  ],
+  "cwd": "/Users/huanghao/Developer/claude-provider-hub",
+  "start_utc": "2026-10-28T04:08:32.030306+00:00",
+  "duration_seconds": 0.113,
+  "timeout_seconds": 15,
+  "timed_out": false,
+  "returncode": 0,
+  "output": "Checking provider 'agy'...\nProvider: Google Antigravity (AGY) (agy)\nProtocol: local-process, Auth: subscription, Default Model: gemini-3.8-flash-high\nTesting local AGY bridge...\n  [OK] Local bridge healthy: {'status': 'clagy', 'version': '2.0', 'supported_providers': ['agy', 'codex', 'deepseek', 'grok', 'zai', 'qwen', 'kimi', 'mimo', 'minimax', 'ollama']}\n"
+}

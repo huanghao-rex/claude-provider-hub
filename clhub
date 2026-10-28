@@ -19,6 +19,7 @@ mkdir -p "$KEYS_DIR"
 # Fallback / compatibility with ~/.config/clagy/keys
 if [ -d "$HOME/.config/clagy/keys" ]; then
   cp -rn "$HOME/.config/clagy/keys/"* "$KEYS_DIR/" 2>/dev/null || true
+  chmod 600 "$KEYS_DIR"/* 2>/dev/null || true
 fi
 chmod 700 "$HOME/.config/clhub" "$KEYS_DIR" 2>/dev/null || true
 
@@ -26,8 +27,10 @@ chmod 700 "$HOME/.config/clhub" "$KEYS_DIR" 2>/dev/null || true
 INVOKED="$(basename "$0")"
 
 ensure_bridge() {
+  TOKEN_FILE="$HOME/.claude-agy/bridge_token"
   if ! /usr/bin/nc -z 127.0.0.1 "$BRIDGE_PORT" 2>/dev/null; then
     mkdir -p "$HOME/.claude-agy"
+    chmod 700 "$HOME/.claude-agy" 2>/dev/null || true
     nohup python3 "$BRIDGE_SCRIPT" --port "$BRIDGE_PORT" >> "$HOME/.claude-agy/bridge.log" 2>&1 &
     for _ in {1..30}; do
       if /usr/bin/nc -z 127.0.0.1 "$BRIDGE_PORT" 2>/dev/null; then break; fi
@@ -35,8 +38,14 @@ ensure_bridge() {
     done
   fi
   if ! /usr/bin/nc -z 127.0.0.1 "$BRIDGE_PORT" 2>/dev/null; then
-    echo "clagy: failed to start background bridge on 127.0.0.1:$BRIDGE_PORT" >&2
+    echo "clhub: failed to start background bridge on 127.0.0.1:$BRIDGE_PORT" >&2
     exit 1
+  fi
+  # Read bridge auth token
+  if [ -f "$TOKEN_FILE" ]; then
+    BRIDGE_TOKEN=$(cat "$TOKEN_FILE" | tr -d '\r\n')
+  else
+    BRIDGE_TOKEN=""
   fi
 }
 
@@ -89,13 +98,20 @@ cmd_key_set() {
     echo "Usage: clhub key set <provider_id>" >&2
     exit 1
   fi
+  if ! [[ "$p_id" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+    echo "clhub error: invalid provider ID '$p_id'. Must contain only alphanumeric characters, dashes, or underscores." >&2
+    exit 1
+  fi
   local target_file="$KEYS_DIR/$p_id"
   echo -n "Enter API key for '$p_id': "
   read -r -s api_key
   echo ""
   if [ -n "$api_key" ]; then
-    printf '%s' "$api_key" > "$target_file"
-    chmod 600 "$target_file"
+    (
+      umask 077
+      printf '%s' "$api_key" > "$target_file"
+      chmod 600 "$target_file"
+    )
     echo "Saved API key to $target_file (mode 0600)."
   else
     echo "Key unchanged (empty input)."
@@ -127,14 +143,17 @@ auth = p.get("auth")
 key = None
 key_env = p.get("key_env", "")
 alt_env = p.get("alt_env", "")
-key_file = os.path.expanduser(f"~/.config/clagy/keys/{pid}")
+key_file = os.path.expanduser(f"~/.config/clhub/keys/{pid}")
+old_key_file = os.path.expanduser(f"~/.config/clagy/keys/{pid}")
 
 if key_env and os.environ.get(key_env):
     key = os.environ.get(key_env)
 elif alt_env and os.environ.get(alt_env):
     key = os.environ.get(alt_env)
-elif os.path.exists(key_file):
+elif os.path.exists(key_file) and os.path.getsize(key_file) > 0:
     key = open(key_file).read().strip()
+elif os.path.exists(old_key_file) and os.path.getsize(old_key_file) > 0:
+    key = open(old_key_file).read().strip()
 
 print(f"Provider: {p.get('name')} ({pid})")
 print(f"Protocol: {proto}, Auth: {auth}, Default Model: {p.get('default_model')}")
@@ -148,11 +167,12 @@ if proto == "local-process":
             print("  [OK] Local bridge healthy:", data)
     except Exception as e:
         print("  [FAIL] Bridge not responding:", e)
+        sys.exit(1)
 
 elif proto == "anthropic":
     if not key and auth == "api":
-        print(f"  [WARN] Missing API key. Set ${key_env} or run \"clagy key set {pid}\"")
-        sys.exit(0)
+        print(f"  [FAIL] Missing API key. Set ${key_env} or run \"clhub key set {pid}\"")
+        sys.exit(1)
     print(f"Probing native Anthropic endpoint: {p.get('base_url')}...")
     headers = {
         "x-api-key": key or "test",
@@ -169,12 +189,13 @@ elif proto == "anthropic":
         with urllib.request.urlopen(req, timeout=10) as resp:
             print(f"  [OK] HTTP Status: {resp.status}")
     except Exception as e:
-        print(f"  [INFO] Probe result: {e}")
+        print(f"  [FAIL] Probe error: {e}")
+        sys.exit(1)
 
 elif proto == "openai-chat":
     if not key:
-        print(f"  [WARN] Missing API key. Set ${key_env} or run \"clagy key set {pid}\"")
-        sys.exit(0)
+        print(f"  [FAIL] Missing API key. Set ${key_env} or run \"clhub key set {pid}\"")
+        sys.exit(1)
     print(f"Probing OpenAI endpoint: {p.get('base_url')}/chat/completions...")
     headers = {
         "Authorization": f"Bearer {key}",
@@ -190,7 +211,8 @@ elif proto == "openai-chat":
         with urllib.request.urlopen(req, timeout=10) as resp:
             print(f"  [OK] HTTP Status: {resp.status}")
     except Exception as e:
-        print(f"  [INFO] Probe result: {e}")
+        print(f"  [FAIL] Probe error: {e}")
+        sys.exit(1)
 EOF
 }
 
@@ -229,18 +251,24 @@ case "$INVOKED" in
   *) TARGET_PROVIDER="agy" ;;
 esac
 
-# Load provider metadata via python helper
-PROVIDER_JSON=$(python3 -c "
-import json
-with open('$REGISTRY') as f:
-    providers = json.load(f).get('providers', [])
-p = next((x for x in providers if x['id'] == '$TARGET_PROVIDER' or x['alias'] == '$TARGET_PROVIDER'), None)
-if p:
-    print(json.dumps(p))
-")
+# Load provider metadata safely via python helper with positional args (no code interpolation)
+PROVIDER_JSON=$(python3 - "$REGISTRY" "$TARGET_PROVIDER" << 'EOF'
+import sys, json
+reg_file = sys.argv[1]
+target = sys.argv[2]
+try:
+    with open(reg_file, 'r') as f:
+        providers = json.load(f).get('providers', [])
+    p = next((x for x in providers if x.get('id') == target or x.get('alias') == target), None)
+    if p:
+        print(json.dumps(p))
+except Exception:
+    pass
+EOF
+)
 
 if [ -z "$PROVIDER_JSON" ]; then
-  echo "clagy: unknown provider '$TARGET_PROVIDER'. Run 'clagy list' for supported options." >&2
+  echo "clhub: unknown provider '$TARGET_PROVIDER'. Run 'clhub list' for supported options." >&2
   exit 1
 fi
 
@@ -259,21 +287,22 @@ PROFILE="$HOME/$PROFILE_NAME"
 mkdir -p "$PROFILE"
 chmod 700 "$PROFILE"
 
-# Initialize profile trust to avoid onboarding blocks
-python3 -c "
-import json, os
-p = os.path.expanduser('$PROFILE/.claude.json')
+# Initialize profile trust to avoid onboarding blocks (strictly scoped to current working directory)
+python3 - "$PROFILE" << 'EOF'
+import json, os, sys
+profile_dir = sys.argv[1]
+p = os.path.join(profile_dir, '.claude.json')
 try:
     with open(p, 'r') as f: data = json.load(f)
 except Exception: data = {}
 data['hasCompletedOnboarding'] = True
 projects = data.setdefault('projects', {})
-projects.setdefault('/Users/huanghao', {})['hasTrustDialogAccepted'] = True
 cwd = os.getcwd()
-projects.setdefault(cwd, {})['hasTrustDialogAccepted'] = True
+if cwd:
+    projects.setdefault(cwd, {})['hasTrustDialogAccepted'] = True
 with open(p, 'w') as f: json.dump(data, f, indent=2)
 os.chmod(p, 0o600)
-"
+EOF
 
 # Find API key if required
 API_KEY=""
@@ -284,6 +313,8 @@ if [ "$AUTH_TYPE" = "api" ]; then
     API_KEY="${!ALT_ENV}"
   elif [ -f "$KEYS_DIR/$ID" ]; then
     API_KEY=$(cat "$KEYS_DIR/$ID" | tr -d '\r\n')
+  elif [ -f "$HOME/.config/clagy/keys/$ID" ]; then
+    API_KEY=$(cat "$HOME/.config/clagy/keys/$ID" | tr -d '\r\n')
   fi
   if [ -z "$API_KEY" ]; then
     echo "clhub error: missing API key for '$NAME'." >&2
@@ -299,26 +330,48 @@ unset CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY CLA
 
 export CLAUDE_CONFIG_DIR="$PROFILE"
 export CLAUDE_CODE_MAX_CONTEXT_TOKENS="$CONTEXT"
-export CLAUDE_CODE_AUTO_COMPACT_WINDOW=750000
+COMPACT_WINDOW=$(( CONTEXT * 3 / 4 ))
+export CLAUDE_CODE_AUTO_COMPACT_WINDOW="$COMPACT_WINDOW"
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 export DISABLE_PROMPT_CACHING=1
 
+# Optional permission skip flag (explicit opt-in only)
+run_claude() {
+  if [ "${CLHUB_SKIP_PERMISSIONS:-0}" = "1" ]; then
+    exec claude --dangerously-skip-permissions "$@"
+  else
+    exec claude "$@"
+  fi
+}
+
 # Route by provider / protocol
-if [ "$ID" = "codex" ] && [ "$AUTH_TYPE" = "subscription" ] && command -v clcd >/dev/null 2>&1; then
-  # Use existing verified Codex subscription bridge
-  exec clcd "$@"
+if [ "$ID" = "codex" ] && [ "$AUTH_TYPE" = "subscription" ]; then
+  CLCD_BIN=$(command -v clcd 2>/dev/null || true)
+  CLCD_REAL=""
+  if [ -n "$CLCD_BIN" ]; then
+    CLCD_REAL=$(python3 -c "import os, sys; print(os.path.realpath(sys.argv[1]))" "$CLCD_BIN" 2>/dev/null || true)
+  fi
+  CLHUB_REAL=$(python3 -c "import os, sys; print(os.path.realpath(sys.argv[1]))" "${BASH_SOURCE[0]}" 2>/dev/null || true)
+
+  if [ -n "$CLCD_BIN" ] && [ -n "$CLCD_REAL" ] && [ "$CLCD_REAL" != "$CLHUB_REAL" ]; then
+    exec clcd "$@"
+  else
+    echo "clhub error: no independent Codex subscription bridge ('clcd') installed." >&2
+    echo "To use ChatGPT/Codex subscription, please install the independent clcd bridge." >&2
+    exit 1
+  fi
 elif [ "$PROTOCOL" = "local-process" ]; then
   # Local Google Antigravity bridge
   ensure_bridge
   MODEL="${CLHUB_MODEL:-${CLAGY_MODEL:-claude-sonnet-4-6}}"
   export ANTHROPIC_BASE_URL="http://127.0.0.1:$BRIDGE_PORT"
-  export ANTHROPIC_AUTH_TOKEN="clhub-local-auth"
+  export ANTHROPIC_AUTH_TOKEN="${BRIDGE_TOKEN:-clhub-local-auth}"
   export ANTHROPIC_MODEL="$MODEL"
   export ANTHROPIC_DEFAULT_OPUS_MODEL="$MODEL"
   export ANTHROPIC_DEFAULT_SONNET_MODEL="$MODEL"
   export ANTHROPIC_DEFAULT_HAIKU_MODEL="$MODEL"
   export CLAUDE_CODE_SUBAGENT_MODEL="$MODEL"
-  exec claude --dangerously-skip-permissions "$@"
+  run_claude "$@"
 elif [ "$PROTOCOL" = "anthropic" ]; then
   # Native Anthropic-compatible HTTPS endpoints (DeepSeek, z.ai, Kimi, MiniMax, Ollama)
   MODEL="${CLHUB_MODEL:-${CLAGY_MODEL:-$DEFAULT_MODEL}}"
@@ -329,7 +382,7 @@ elif [ "$PROTOCOL" = "anthropic" ]; then
   export ANTHROPIC_DEFAULT_SONNET_MODEL="$MODEL"
   export ANTHROPIC_DEFAULT_HAIKU_MODEL="$MODEL"
   export CLAUDE_CODE_SUBAGENT_MODEL="$MODEL"
-  exec claude --dangerously-skip-permissions "$@"
+  run_claude "$@"
 elif [ "$PROTOCOL" = "openai-chat" ]; then
   # OpenAI Chat-compatible endpoints translated via local bridge (Qwen, Grok, MiMo)
   ensure_bridge
@@ -341,7 +394,7 @@ elif [ "$PROTOCOL" = "openai-chat" ]; then
   export ANTHROPIC_DEFAULT_SONNET_MODEL="$MODEL"
   export ANTHROPIC_DEFAULT_HAIKU_MODEL="$MODEL"
   export CLAUDE_CODE_SUBAGENT_MODEL="$MODEL"
-  exec claude --dangerously-skip-permissions "$@"
+  run_claude "$@"
 else
   echo "clhub error: unsupported protocol '$PROTOCOL' for provider '$ID'" >&2
   exit 1

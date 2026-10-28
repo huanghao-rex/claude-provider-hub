@@ -37,3 +37,6 @@ temp_images/
 keys/
 *.key
 .env
+.env.*
+*.token
+*bridge_token*

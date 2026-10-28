@@ -25,11 +25,18 @@ for alias in "${ALIASES[@]}"; do
 done
 
 # clcd (Codex / ChatGPT subscription)
-if [ ! -f "$BIN_DIR/clcd" ]; then
-  ln -sf "$DIR/clhub" "$BIN_DIR/clcd"
-  echo "  [OK] Alias: $BIN_DIR/clcd -> clhub"
+# Do NOT symlink clcd -> clhub because clhub delegates codex to clcd, which would cause an infinite loop!
+if [ -e "$BIN_DIR/clcd" ]; then
+  CLCD_REAL=$(python3 -c "import os, sys; print(os.path.realpath(sys.argv[1]))" "$BIN_DIR/clcd" 2>/dev/null || true)
+  CLHUB_REAL=$(python3 -c "import os, sys; print(os.path.realpath(sys.argv[1]))" "$DIR/clhub" 2>/dev/null || true)
+  if [ "$CLCD_REAL" = "$CLHUB_REAL" ]; then
+    rm -f "$BIN_DIR/clcd"
+    echo "  [CLEAN] Removed self-referential clcd -> clhub symlink"
+  else
+    echo "  [OK] Preserving independent Codex subscription bridge at $BIN_DIR/clcd"
+  fi
 else
-  echo "  [OK] Preserving existing Codex subscription bridge at $BIN_DIR/clcd"
+  echo "  [INFO] Independent clcd bridge not found. (Install separately if using ChatGPT subscription)"
 fi
 
 echo ""

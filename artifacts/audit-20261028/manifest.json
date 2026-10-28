@@ -1,0 +1,27 @@
+{
+  "created_utc": "2026-10-28T04:19:20.417682+00:00",
+  "sha256": {
+    "audit-20261028/REPORT.prior.md": "2c3d45403b4c5baef5500636aa0c9f7c8eee6b3f753bd224838928523fbd495f",
+    "audit-20261028/adversarial-results.json": "dcced78c9d1ba577bbfb1e6316b07e4e42ce0860a480b81209b1165657680795",
+    "audit-20261028/adversarial_checks.py": "f2765af05d25dfc2af915d7cedcda8c5d10b71e8a62977e6040a51aa8a0023cd",
+    "audit-20261028/baseline-after.json": "ab50874e1a61df4b48d67afd51d0336af3adda5b47d38647b5bb75f2868f3cbb",
+    "audit-20261028/baseline-before.json": "1c61ad0073c9ceb796ef74b3836ea96b0ddf39af22dd095e8d78393ff895b6cb",
+    "audit-20261028/binary-integrity.json": "0ab8d3823b070ce69c2351966acd28489c9a969c48951d21622666796034e231",
+    "audit-20261028/build_report.py": "0e22f36f9c48d32d724c6f63afa6c5136d4397b06ef7f72073ec30c417f43fcc",
+    "audit-20261028/capture_after.py": "a2b9f851e1dfb283bff1470eb37f9aa558d8defd6713b2d22307dd23b97c4802",
+    "audit-20261028/environment-checks.json": "a53cd4bb1d261bb164936fcede9f47f98e129417780b2ff7c178f7fd5e26aaa2",
+    "audit-20261028/governance-baseline.json": "3f079e856b2bb23490bb3f587638c2a5afe08b7fdd25abd63c14f5265af9c964",
+    "audit-20261028/precommitment.json": "38e22a91d503c0d7add56f01ede4fd8fa5ea6f51afc68e1719c191cb3d7f6565",
+    "audit-20261028/report-validation.json": "1aafe657d0c765717ee4932430841c40fb47adacadf15511a10b2f5d00a65788",
+    "audit-20261028/required-1.json": "3a89525ccf130fa537d1cadc91f4a989821b91f36481ca9e68bb9dff1a47fcb1",
+    "audit-20261028/required-2.json": "58b75acd568def7eba3384b79b605f03e8236920eb3e122236b44f547da3f0e8",
+    "audit-20261028/required-3.json": "f9a349f1a305c96636051357179f99eb7f99276dcb519e28f08ba0981f057bcd",
+    "audit-20261028/required-4.json": "1b06eac3311faba1d44ada50c3d43ef021e958dd97b2398b2fbc4b475acad3dd",
+    "audit-20261028/required-5.json": "378a1bc6a9d1dbd0ac6df0c6f7a1ce0cac6eea340cd2189d0cdd5ba1282310aa",
+    "audit-20261028/required-6.json": "5db5854fe81e43e95b43c48dd60e66c8d1acb37a670aa542ebed9632512c3ed2",
+    "audit-20261028/run_required.py": "51afca3c3483fea33e64f803738ff8b91eaaa1b808979267af7ab5230d136c31",
+    "audit-20261028/supplemental-results.json": "eebe1ce7f77df7d07297a8186e19d52f42d46244ee6d21d299a82b4211a17e93",
+    "audit-20261028/supplemental_checks.py": "b37d045d44e0f5d0cce1ae931d479e891a88d5468d949aabe267cc38cbdff35b",
+    "REPORT.md": "5c8556404d2174ca403f6a525843d7f60322ff653f0973af451fc6e481eae66e"
+  }
+}
