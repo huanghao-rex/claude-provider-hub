@@ -1,0 +1,86 @@
+test_concurrent_quota_updates_preserve_both_models (test_api_failures.ApiFailures) ... ok
+test_empty_exit_is_an_error (test_api_failures.ApiFailures) ... 127.0.0.1 - - [12/Nov/2026 12:10:27] AGY failure: model=gemini-4-argon-high status=502 hard_quota=False retry_after=None
+127.0.0.1 - - [12/Nov/2026 12:10:27] "POST /v1/messages HTTP/1.1" 502 -
+ok
+test_failed_result_with_zero_exit_is_an_error (test_api_failures.ApiFailures) ... 127.0.0.1 - - [12/Nov/2026 12:10:28] AGY failure: model=gemini-4-argon-high status=502 hard_quota=False retry_after=None
+127.0.0.1 - - [12/Nov/2026 12:10:28] "POST /v1/messages HTTP/1.1" 502 -
+ok
+test_hard_quota_is_cached_per_model_and_disables_retries (test_api_failures.ApiFailures) ... 127.0.0.1 - - [12/Nov/2026 12:10:28] AGY failure: model=gemini-4-argon-high status=429 hard_quota=True retry_after=247651
+127.0.0.1 - - [12/Nov/2026 12:10:28] "POST /v1/messages HTTP/1.1" 429 -
+127.0.0.1 - - [12/Nov/2026 12:10:28] AGY quota cooldown: model=gemini-4-argon-high remaining=247651s upstream=not_called
+127.0.0.1 - - [12/Nov/2026 12:10:28] "POST /v1/messages HTTP/1.1" 429 -
+127.0.0.1 - - [12/Nov/2026 12:10:28] AGY failure: model=gemini-3.8-flash-high status=429 hard_quota=True retry_after=247651
+127.0.0.1 - - [12/Nov/2026 12:10:28] "POST /v1/messages HTTP/1.1" 429 -
+ok
+test_nonstream_preserves_all_deltas_without_result_response (test_api_failures.ApiFailures) ... 127.0.0.1 - - [12/Nov/2026 12:10:29] "POST /v1/messages HTTP/1.1" 200 -
+ok
+test_partial_stdout_line_does_not_disable_timeout (test_api_failures.ApiFailures) ... 127.0.0.1 - - [12/Nov/2026 12:10:31] AGY timeout: model=gemini-4-argon-high reason=Subprocess inactive for more than 1s
+127.0.0.1 - - [12/Nov/2026 12:10:31] "POST /v1/messages HTTP/1.1" 504 -
+ok
+test_process_group_is_cleaned_after_leader_exits (test_api_failures.ApiFailures) ... ok
+test_quota_expiry_reopens_only_the_expired_model (test_api_failures.ApiFailures) ... 127.0.0.1 - - [12/Nov/2026 12:10:32] "POST /v1/messages HTTP/1.1" 200 -
+127.0.0.1 - - [12/Nov/2026 12:10:32] AGY quota cooldown: model=gemini-3.8-flash-high remaining=3600s upstream=not_called
+127.0.0.1 - - [12/Nov/2026 12:10:32] "POST /v1/messages HTTP/1.1" 429 -
+ok
+test_stderr_pipe_cannot_deadlock_generation (test_api_failures.ApiFailures) ... 127.0.0.1 - - [12/Nov/2026 12:10:33] "POST /v1/messages HTTP/1.1" 200 -
+ok
+test_stdin_backpressure_is_inside_timeout (test_api_failures.ApiFailures) ... 127.0.0.1 - - [12/Nov/2026 12:10:34] AGY timeout: model=gemini-4-argon-high reason=Subprocess inactive for more than 1s
+127.0.0.1 - - [12/Nov/2026 12:10:34] "POST /v1/messages HTTP/1.1" 504 -
+ok
+test_stream_failure_never_emits_message_stop (test_api_failures.ApiFailures) ... 127.0.0.1 - - [12/Nov/2026 12:10:35] "POST /v1/messages HTTP/1.1" 200 -
+127.0.0.1 - - [12/Nov/2026 12:10:35] AGY failure: model=gemini-4-argon-high status=429 hard_quota=True retry_after=7200
+127.0.0.1 - - [12/Nov/2026 12:10:35] AGY quota cooldown: model=gemini-4-argon-high remaining=7200s upstream=not_called
+127.0.0.1 - - [12/Nov/2026 12:10:35] "POST /v1/messages HTTP/1.1" 429 -
+ok
+test_stream_pings_and_success (test_api_failures.ApiFailures) ... 127.0.0.1 - - [12/Nov/2026 12:10:36] "POST /v1/messages HTTP/1.1" 200 -
+ok
+test_transient_rate_limit_is_not_a_long_quota_cooldown (test_api_failures.ApiFailures) ... 127.0.0.1 - - [12/Nov/2026 12:10:37] AGY failure: model=gemini-4-argon-high status=429 hard_quota=False retry_after=2
+127.0.0.1 - - [12/Nov/2026 12:10:37] "POST /v1/messages HTTP/1.1" 429 -
+ok
+test_installed_cli_stops_retrying_cached_hard_quota (test_cli_transport.CliTransport) ... 127.0.0.1 - - [12/Nov/2026 12:10:37] AGY quota cooldown: model=gemini-4-argon-high remaining=7200s upstream=not_called
+127.0.0.1 - - [12/Nov/2026 12:10:37] "POST /v1/messages?beta=true HTTP/1.1" 429 -
+ok
+test_installed_cli_accepts_successful_sse (test_cli_transport.CliTransport) ... 127.0.0.1 - - [12/Nov/2026 12:10:38] "POST /v1/messages?beta=true HTTP/1.1" 200 -
+ok
+test_installed_cli_first_quota_failure_calls_upstream_once (test_cli_transport.CliTransport) ... 127.0.0.1 - - [12/Nov/2026 12:10:39] "POST /v1/messages?beta=true HTTP/1.1" 200 -
+127.0.0.1 - - [12/Nov/2026 12:10:39] AGY failure: model=gemini-4-argon-high status=429 hard_quota=True retry_after=7200
+127.0.0.1 - - [12/Nov/2026 12:10:39] AGY quota cooldown: model=gemini-4-argon-high remaining=7200s upstream=not_called
+127.0.0.1 - - [12/Nov/2026 12:10:39] "POST /v1/messages?beta=true HTTP/1.1" 429 -
+ok
+test_bare_gets_explicit_local_api_auth (test_launcher.Launcher) ... ok
+test_daemon_validation_rejects_stale_code (test_launcher.Launcher) ... ok
+test_profile_trust_writes_valid_json_and_keeps_backup (test_launcher.Launcher) ... ok
+test_settings_preserve_chosen_model_and_hooks (test_launcher.Launcher) ... ok
+
+----------------------------------------------------------------------
+Ran 20 tests in 14.698s
+
+OK
+=== STARTING CLHUB BRIDGE DEFECT VERIFICATION SUITE ===
+127.0.0.1 - - [12/Nov/2026 12:10:41] "GET /health HTTP/1.1" 200 -
+
+--- Test 1: Streaming Tool Call Conversion ---
+127.0.0.1 - - [12/Nov/2026 12:10:41] "POST /v1/messages HTTP/1.1" 200 -
+  SSE Events: ['message_start', 'content_block_start', 'content_block_delta', 'content_block_stop', 'content_block_start', 'content_block_delta', 'content_block_stop', 'message_delta', 'message_stop']
+  Tool starts: 1, Tool deltas: 1
+  Stop reason: tool_use
+  Text delta: 'I will check Tokyo weather.\n'
+  PASS: Streaming tool call converted correctly to Anthropic tool_use SSE events.
+
+--- Test 2: Client Disconnect Child Process Cleanup ---
+127.0.0.1 - - [12/Nov/2026 12:10:41] "POST /v1/messages HTTP/1.1" 200 -
+  Child process spawned with PID 86854
+  Child process alive during request: True
+  Closed client socket abruptly. Waiting 2s for bridge cleanup...
+  Child PID 86854 alive after disconnect: False
+  PASS: Child process successfully terminated on client disconnect.
+
+--- Test 3: Subprocess Inactivity / Execution Timeout Handling ---
+127.0.0.1 - - [12/Nov/2026 12:10:44] "POST /v1/messages HTTP/1.1" 200 -
+127.0.0.1 - - [12/Nov/2026 12:10:47] AGY timeout: model=gemini-3.8-flash-high reason=Subprocess inactive for more than 2s
+  Request terminated in 2.53s
+  Error events in SSE stream: [{'type': 'error', 'error': {'type': 'api_error', 'message': 'Subprocess inactive for more than 2s'}}]
+  Child PID 87405 alive after timeout: False
+  PASS: Inactivity timeout terminated hanging subprocess and emitted error.
+
+🎉 ALL 3 DEFECT VERIFICATION TESTS PASSED PERFECTLY!

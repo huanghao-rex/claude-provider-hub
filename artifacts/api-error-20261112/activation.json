@@ -1,0 +1,22 @@
+{
+  "old_pid": 28073,
+  "new_pid": 68457,
+  "health": {
+    "status": "clhub",
+    "version": "2.2",
+    "fingerprint": "9aff79f0dc5340b599739d52d0e982f6008cf28a8cea51a332bc6a2c3fc4429e",
+    "pid": 68457,
+    "supported_providers": [
+      "agy",
+      "codex",
+      "deepseek",
+      "grok",
+      "zai",
+      "qwen",
+      "kimi",
+      "mimo",
+      "minimax",
+      "ollama"
+    ]
+  }
+}

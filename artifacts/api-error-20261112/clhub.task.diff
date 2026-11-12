@@ -1,0 +1,150 @@
+--- artifacts/api-error-20261112/clhub.before	2026-11-12 11:54:57
++++ clhub	2026-11-12 12:06:18
+@@ -41,6 +41,23 @@
+     echo "clhub: failed to start background bridge on 127.0.0.1:$BRIDGE_PORT" >&2
+     exit 1
+   fi
++  # An open port may belong to an old daemon. Never silently run stale code.
++  python3 - "$BRIDGE_SCRIPT" "$BRIDGE_PORT" << 'EOF'
++import hashlib, json, sys, urllib.request
++script, port = sys.argv[1:]
++try:
++    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
++    with opener.open(f"http://127.0.0.1:{port}/health", timeout=3) as resp:
++        health = json.load(resp)
++    with open(script, 'rb') as f:
++        expected = hashlib.sha256(f.read()).hexdigest()
++    if health.get('fingerprint') != expected:
++        raise RuntimeError('running bridge differs from bridge.py; finish active requests, then run '
++                           f'python3 {script} --stop and start clagy again')
++except Exception as err:
++    print(f'clhub: bridge validation failed: {err}', file=sys.stderr)
++    sys.exit(1)
++EOF
+   # Read bridge auth token
+   if [ -f "$TOKEN_FILE" ]; then
+     BRIDGE_TOKEN=$(cat "$TOKEN_FILE" | tr -d '\r\n')
+@@ -164,7 +181,8 @@
+         req = urllib.request.Request("http://127.0.0.1:58488/health")
+         with urllib.request.urlopen(req, timeout=3) as resp:
+             data = json.loads(resp.read().decode())
+-            print("  [OK] Local bridge healthy:", data)
++            print("  [OK] Local bridge responds:", data)
++            print("  Upstream inference and remaining subscription quota are NOT tested by /health.")
+     except Exception as e:
+         print("  [FAIL] Bridge not responding:", e)
+         sys.exit(1)
+@@ -287,34 +305,44 @@
+ mkdir -p "$PROFILE"
+ chmod 700 "$PROFILE"
+ 
+-# Initialize profile trust to avoid onboarding blocks (strictly scoped to current working directory)
++# Initialize profile trust atomically (strictly scoped to current working directory)
+ python3 - "$PROFILE" << 'EOF'
+-import json, os, sys
++import json, os, sys, tempfile, shutil, fcntl
+ profile_dir = sys.argv[1]
+ p = os.path.join(profile_dir, '.claude.json')
+-try:
+-    with open(p, 'r') as f: data = json.load(f)
+-except Exception: data = {}
+-data['hasCompletedOnboarding'] = True
+-projects = data.setdefault('projects', {})
+-cwd = os.getcwd()
+-if cwd:
+-    projects.setdefault(cwd, {})['hasTrustDialogAccepted'] = True
+-with open(p, 'w') as f: json.dump(data, f, indent=2)
+-os.chmod(p, 0o600)
++fd = os.open(p + '.lock', os.O_CREAT | os.O_RDWR, 0o600)
++with os.fdopen(fd, 'w') as lock:
++    fcntl.flock(lock, fcntl.LOCK_EX)
++    try:
++        with open(p, 'r') as f: data = json.load(f)
++    except FileNotFoundError:
++        data = {}
++    before = json.dumps(data, sort_keys=True)
++    data['hasCompletedOnboarding'] = True
++    projects = data.setdefault('projects', {})
++    cwd = os.getcwd()
++    if cwd:
++        projects.setdefault(cwd, {})['hasTrustDialogAccepted'] = True
++    if json.dumps(data, sort_keys=True) != before:
++        if os.path.exists(p):
++            shutil.copy2(p, p + '.bak')
++        fd, tmp = tempfile.mkstemp(prefix='.claude-json-', dir=profile_dir)
++        try:
++            with os.fdopen(fd, 'w') as f:
++                json.dump(data, f, indent=2)
++                f.flush()
++                os.fsync(f.fileno())
++            os.replace(tmp, p)
++        finally:
++            if os.path.exists(tmp): os.unlink(tmp)
+ EOF
+ 
+ # Initialize modelPicker for Google Antigravity (agy) profile in settings.json
+ if [ "$ID" = "agy" ]; then
+   python3 - "$PROFILE" << 'EOF'
+-import json, os, sys
++import json, os, sys, tempfile, shutil, fcntl
+ profile_dir = sys.argv[1]
+ settings_path = os.path.join(profile_dir, 'settings.json')
+-try:
+-    with open(settings_path, 'r', encoding='utf-8') as f:
+-        settings = json.load(f)
+-except Exception:
+-    settings = {}
+ 
+ model_picker = {
+     "replaceBuiltInOptions": True,
+@@ -334,15 +362,27 @@
+     ]
+ }
+ 
+-expected_model = "gemini-3.8-flash-high"
+-if settings.get("modelPicker") != model_picker or settings.get("model") != expected_model:
+-    settings["modelPicker"] = model_picker
+-    settings["model"] = expected_model
+-    tmp_path = os.path.join(profile_dir, '.settings.json.tmp')
+-    with open(tmp_path, 'w', encoding='utf-8') as f:
+-        json.dump(settings, f, indent=2)
+-    os.replace(tmp_path, settings_path)
+-    os.chmod(settings_path, 0o600)
++fd = os.open(settings_path + '.lock', os.O_CREAT | os.O_RDWR, 0o600)
++with os.fdopen(fd, 'w') as lock:
++    fcntl.flock(lock, fcntl.LOCK_EX)
++    try:
++        with open(settings_path, encoding='utf-8') as f: settings = json.load(f)
++    except FileNotFoundError:
++        settings = {}
++    if settings.get("modelPicker") != model_picker or not settings.get("model"):
++        settings["modelPicker"] = model_picker
++        settings["model"] = settings.get("model") or "gemini-3.8-flash-high"
++        if os.path.exists(settings_path):
++            shutil.copy2(settings_path, settings_path + '.bak')
++        fd, tmp_path = tempfile.mkstemp(prefix='.settings-', dir=profile_dir)
++        try:
++            with os.fdopen(fd, 'w', encoding='utf-8') as f:
++                json.dump(settings, f, indent=2)
++                f.flush()
++                os.fsync(f.fileno())
++            os.replace(tmp_path, settings_path)
++        finally:
++            if os.path.exists(tmp_path): os.unlink(tmp_path)
+ EOF
+ fi
+ 
+@@ -379,6 +419,13 @@
+ 
+ # Optional permission skip flag (explicit opt-in only)
+ run_claude() {
++  # Current Claude --bare deliberately ignores AUTH_TOKEN/keychain auth.
++  for arg in "$@"; do
++    if [ "$arg" = "--bare" ]; then
++      export ANTHROPIC_API_KEY="$ANTHROPIC_AUTH_TOKEN"
++      break
++    fi
++  done
+   if [ "${CLHUB_SKIP_PERMISSIONS:-0}" = "1" ]; then
+     exec claude --dangerously-skip-permissions "$@"
+   else

@@ -1,0 +1,88 @@
+test_stderr_pipe_cannot_deadlock_generation (test_api_failures.ApiFailures) ... 127.0.0.1 - - [12/Nov/2026 12:09:42] "POST /v1/messages HTTP/1.1" 504 -
+FAIL
+test_partial_stdout_line_does_not_disable_timeout (test_api_failures.ApiFailures) ... 127.0.0.1 - - [12/Nov/2026 12:09:46] "POST /v1/messages HTTP/1.1" 504 -
+FAIL
+test_stdin_backpressure_is_inside_timeout (test_api_failures.ApiFailures) ... 127.0.0.1 - - [12/Nov/2026 12:09:49] "POST /v1/messages HTTP/1.1" 502 -
+FAIL
+test_empty_exit_is_an_error (test_api_failures.ApiFailures) ... 127.0.0.1 - - [12/Nov/2026 12:09:50] "POST /v1/messages HTTP/1.1" 200 -
+FAIL
+test_failed_result_with_zero_exit_is_an_error (test_api_failures.ApiFailures) ... 127.0.0.1 - - [12/Nov/2026 12:09:50] "POST /v1/messages HTTP/1.1" 200 -
+FAIL
+test_nonstream_preserves_all_deltas_without_result_response (test_api_failures.ApiFailures) ... 127.0.0.1 - - [12/Nov/2026 12:09:51] "POST /v1/messages HTTP/1.1" 200 -
+FAIL
+test_hard_quota_is_cached_per_model_and_disables_retries (test_api_failures.ApiFailures) ... 127.0.0.1 - - [12/Nov/2026 12:09:52] "POST /v1/messages HTTP/1.1" 429 -
+FAIL
+test_stream_pings_and_success (test_api_failures.ApiFailures) ... 127.0.0.1 - - [12/Nov/2026 12:09:52] "POST /v1/messages HTTP/1.1" 200 -
+FAIL
+
+======================================================================
+FAIL: test_stderr_pipe_cannot_deadlock_generation (test_api_failures.ApiFailures)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/huanghao/Developer/claude-provider-hub/test_api_failures.py", line 66, in test_stderr_pipe_cannot_deadlock_generation
+    self.assertEqual(status, 200, body)
+AssertionError: 504 != 200 : {"type": "error", "error": {"type": "timeout_error", "message": "Subprocess inactive for more than 1s"}}
+
+======================================================================
+FAIL: test_partial_stdout_line_does_not_disable_timeout (test_api_failures.ApiFailures)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/huanghao/Developer/claude-provider-hub/test_api_failures.py", line 73, in test_partial_stdout_line_does_not_disable_timeout
+    self.assertLess(time.monotonic() - start, 1.8, body)
+AssertionError: 3.45122325 not less than 1.8 : {"type": "error", "error": {"type": "timeout_error", "message": "Subprocess exceeded execution timeout of 2s"}}
+
+======================================================================
+FAIL: test_stdin_backpressure_is_inside_timeout (test_api_failures.ApiFailures)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/huanghao/Developer/claude-provider-hub/test_api_failures.py", line 80, in test_stdin_backpressure_is_inside_timeout
+    self.assertLess(time.monotonic() - start, 1.8, body)
+AssertionError: 3.4512452919999994 not less than 1.8 : {"type": "error", "error": {"type": "api_error", "message": "Failed to spawn agy binary: [Errno 32] Broken pipe"}}
+
+======================================================================
+FAIL: test_empty_exit_is_an_error (test_api_failures.ApiFailures)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/huanghao/Developer/claude-provider-hub/test_api_failures.py", line 86, in test_empty_exit_is_an_error
+    self.assertEqual(status, 502, body)
+AssertionError: 200 != 502 : {"id": "msg_ea10d8adf2374cb4b42bda94", "type": "message", "role": "assistant", "model": "gemini-4-argon-high", "content": [{"type": "text", "text": " "}], "stop_reason": "end_turn", "usage": {"input_tokens": 6, "output_tokens": 1}}
+
+======================================================================
+FAIL: test_failed_result_with_zero_exit_is_an_error (test_api_failures.ApiFailures)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/huanghao/Developer/claude-provider-hub/test_api_failures.py", line 91, in test_failed_result_with_zero_exit_is_an_error
+    self.assertEqual(status, 502, body)
+AssertionError: 200 != 502 : {"id": "msg_e4fc9e7e68594a9ca2afee76", "type": "message", "role": "assistant", "model": "gemini-4-argon-high", "content": [{"type": "text", "text": " "}], "stop_reason": "end_turn", "usage": {"input_tokens": 6, "output_tokens": 1}}
+
+======================================================================
+FAIL: test_nonstream_preserves_all_deltas_without_result_response (test_api_failures.ApiFailures)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/huanghao/Developer/claude-provider-hub/test_api_failures.py", line 98, in test_nonstream_preserves_all_deltas_without_result_response
+    self.assertEqual(json.loads(body)["content"][0]["text"], "onetwothree")
+AssertionError: ' ' != 'onetwothree'
+-  
++ onetwothree
+
+
+======================================================================
+FAIL: test_hard_quota_is_cached_per_model_and_disables_retries (test_api_failures.ApiFailures)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/huanghao/Developer/claude-provider-hub/test_api_failures.py", line 106, in test_hard_quota_is_cached_per_model_and_disables_retries
+    self.assertEqual(headers.get("x-should-retry"), "false")
+AssertionError: None != 'false'
+
+======================================================================
+FAIL: test_stream_pings_and_success (test_api_failures.ApiFailures)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/huanghao/Developer/claude-provider-hub/test_api_failures.py", line 116, in test_stream_pings_and_success
+    self.assertIn('event: ping', body)
+AssertionError: 'event: ping' not found in 'event: message_start\ndata: {"type": "message_start", "message": {"id": "msg_7f3b254dc4bd4e1d8e049772", "type": "message", "role": "assistant", "model": "gemini-4-argon-high", "content": [], "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 6, "output_tokens": 0}}}\n\nevent: content_block_start\ndata: {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}\n\nevent: content_block_delta\ndata: {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "OK"}}\n\nevent: content_block_stop\ndata: {"type": "content_block_stop", "index": 0}\n\nevent: message_delta\ndata: {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": {"output_tokens": 1}}\n\nevent: message_stop\ndata: {"type": "message_stop"}\n\n'
+
+----------------------------------------------------------------------
+Ran 8 tests in 11.566s
+
+FAILED (failures=8)

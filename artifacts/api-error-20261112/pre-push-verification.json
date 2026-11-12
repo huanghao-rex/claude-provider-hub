@@ -1,0 +1,12 @@
+{
+  "staged_tree_tested": "8b3af9e5b6b0f736020b16a1de1b67a28c3071a3",
+  "method": "git archive extracted into fresh temporary directory; all imports from that directory",
+  "new_tests": 20,
+  "existing_behavior_tests": 3,
+  "failures": 0,
+  "errors": 0,
+  "accepted_source_hashes_match": true,
+  "original_snapshot_hashes_match": true,
+  "real_provider_requests": 0,
+  "elapsed_seconds": 21.407
+}

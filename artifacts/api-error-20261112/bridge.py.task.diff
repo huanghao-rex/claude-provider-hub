@@ -1,0 +1,508 @@
+--- artifacts/api-error-20261112/bridge.py.before	2026-11-12 11:54:57
++++ bridge.py	2026-11-12 12:07:30
+@@ -16,6 +16,11 @@
+ import socket
+ import signal
+ import select
++import selectors
++import tempfile
++import shutil
++import fcntl
++import hashlib
+ import urllib.request
+ import urllib.error
+ from http.server import HTTPServer, BaseHTTPRequestHandler
+@@ -26,6 +31,8 @@
+ AGY_BIN = os.path.expanduser("~/.local/bin/agy")
+ PROVIDERS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "providers.json")
+ TOKEN_FILE = os.path.expanduser("~/.claude-agy/bridge_token")
++with open(__file__, "rb") as _source:
++    BRIDGE_FINGERPRINT = hashlib.sha256(_source.read()).hexdigest()
+ 
+ # Map standard Claude models to AGY models
+ AGY_MODEL_MAP = {
+@@ -150,7 +157,7 @@
+     """
+     raw = (stderr_text or "").strip()
+     payload = {}
+-    m = re.search(r"AGY_ERROR:\s*(\{.*\})", raw, re.S)
++    m = re.search(r"AGY_ERROR:\s*(\{[^\n]*\})", raw)
+     if m:
+         try:
+             payload = json.loads(m.group(1))
+@@ -165,20 +172,170 @@
+ 
+     if status == 429 or "RESOURCE_EXHAUSTED" in raw or "quota reached" in raw.lower():
+         status = 429
+-        detail = payload.get("short_error") or raw.splitlines()[0] or "quota exceeded"
++        detail = payload.get("short_error") or next(iter(raw.splitlines()), "quota exceeded")
+         reset_seconds = parse_quota_reset_seconds(raw)
+         reset_at = ""
+         if reset_seconds is not None:
+             reset_at = time.strftime(" (~%Y-%m-%d %H:%M %Z)", time.localtime(time.time() + reset_seconds))
+         return status, (
+             f"Antigravity quota exhausted (HTTP 429) for model '{model}': {detail}{reset_at} "
+-            "This is a quota limit, not a bridge failure. Use /model to switch this session to "
+-            "Gemini 3.8 Flash (Sonnet), or upgrade the Antigravity subscription."
++            "Wait until the reset, or explicitly select another available model with /model. "
++            "The bridge will not silently change models."
+         )
+ 
+     if not raw:
+         raw = "Execution failed"
+     return status, f"Antigravity subprocess exited with code {returncode}: {raw[:1000]}"
++
++
++class AgyFailure(Exception):
++    def __init__(self, status, message, retry_after=None, hard_quota=False):
++        super().__init__(message)
++        self.status = status
++        self.retry_after = retry_after
++        self.hard_quota = hard_quota
++
++
++def quota_state_path():
++    return os.environ.get("CLHUB_AGY_STATE_FILE", os.path.expanduser("~/.claude-agy/quota.json"))
++
++
++def read_quota_state():
++    try:
++        with open(quota_state_path(), encoding="utf-8") as f:
++            data = json.load(f)
++    except FileNotFoundError:
++        return {}
++    if not isinstance(data, dict) or not isinstance(data.get("models"), dict):
++        raise ValueError("Invalid AGY quota state; restore quota.json.bak or inspect quota.json")
++    return data["models"]
++
++
++def cached_quota_failure(model):
++    entry = read_quota_state().get(model)
++    if entry:
++        remaining = int(entry["reset_at"] - time.time() + 0.999)
++        if remaining > 0:
++            reset = time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(entry["reset_at"]))
++            return AgyFailure(429, f"Antigravity quota exhausted for model '{model}'; resets at {reset}. "
++                              "No upstream request was sent. Wait for reset or explicitly choose another model with /model.",
++                              remaining, True)
++    return None
++
++
++def remember_quota_failure(model, seconds):
++    """Persist only model/reset time, with a lock, backup and atomic replacement."""
++    path = os.path.abspath(quota_state_path())
++    parent = os.path.dirname(path)
++    os.makedirs(parent, mode=0o700, exist_ok=True)
++    lock_fd = os.open(path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
++    with os.fdopen(lock_fd, "w") as lock:
++        fcntl.flock(lock, fcntl.LOCK_EX)
++        models = read_quota_state()
++        now = time.time()
++        models = {k: v for k, v in models.items() if v["reset_at"] > now}
++        models[model] = {"reset_at": now + seconds}
++        if os.path.exists(path):
++            shutil.copy2(path, path + ".bak")
++        fd, tmp = tempfile.mkstemp(prefix=".quota-", dir=parent)
++        try:
++            with os.fdopen(fd, "w") as f:
++                json.dump({"models": models}, f)
++                f.flush()
++                os.fsync(f.fileno())
++            os.replace(tmp, path)
++        finally:
++            if os.path.exists(tmp):
++                os.unlink(tmp)
++
++
++def agy_process_events(proc, prompt, connection, timeout_max, timeout_inactivity):
++    """Pump all three binary pipes without blocking the timeout/cancellation loop.
++
++    select() on TextIOWrapper misses prefetched lines, readline() blocks on partial
++    lines, and an undrained stderr pipe can stop the child. Use raw nonblocking IO
++    for stdin, stdout and stderr together; cap retained diagnostic output.
++    """
++    start = last_activity = last_ping = time.monotonic()
++    ping_interval = max(0.05, float(os.environ.get("CLHUB_AGY_PING_INTERVAL", "10")))
++    pending = memoryview(prompt.encode("utf-8"))
++    stdout = bytearray()
++    stderr = bytearray()
++    result_error = None
++    with selectors.DefaultSelector() as sel:
++        for pipe in (proc.stdin, proc.stdout, proc.stderr):
++            os.set_blocking(pipe.fileno(), False)
++        sel.register(proc.stdin, selectors.EVENT_WRITE, "stdin")
++        sel.register(proc.stdout, selectors.EVENT_READ, "stdout")
++        sel.register(proc.stderr, selectors.EVENT_READ, "stderr")
++        while sel.get_map() or proc.poll() is None:
++            now = time.monotonic()
++            if is_client_disconnected(connection):
++                raise BrokenPipeError("Client disconnected")
++            if now - start >= timeout_max:
++                raise TimeoutError(f"Subprocess exceeded execution timeout of {timeout_max}s")
++            if now - last_activity >= timeout_inactivity:
++                raise TimeoutError(f"Subprocess inactive for more than {timeout_inactivity}s")
++            if now - last_ping >= ping_interval:
++                yield None
++                last_ping = now
++            wait = max(0, min(0.1, timeout_max - (now - start),
++                              timeout_inactivity - (now - last_activity), ping_interval - (now - last_ping)))
++            for key, _ in sel.select(wait):
++                pipe = key.fileobj
++                if key.data == "stdin":
++                    try:
++                        if pending:
++                            pending = pending[os.write(pipe.fileno(), pending[:65536]):]
++                    except BrokenPipeError:
++                        pending = memoryview(b"")
++                    if not pending:
++                        sel.unregister(pipe)
++                        pipe.close()
++                    continue
++                try:
++                    chunk = os.read(pipe.fileno(), 65536)
++                except BlockingIOError:
++                    continue
++                if not chunk:
++                    sel.unregister(pipe)
++                    pipe.close()
++                if key.data == "stderr":
++                    stderr.extend(chunk)
++                    del stderr[:-16384]
++                    continue
++                if chunk:
++                    last_activity = time.monotonic()
++                    stdout.extend(chunk)
++                if len(stdout) > 8 * 1024 * 1024:
++                    raise AgyFailure(502, "AGY emitted a JSON line exceeding the 8 MiB limit")
++                while b"\n" in stdout or (not chunk and stdout):
++                    line, _, rest = stdout.partition(b"\n")
++                    stdout = bytearray(rest)
++                    try:
++                        event = json.loads(line)
++                    except (ValueError, UnicodeDecodeError):
++                        continue
++                    if not isinstance(event, dict):
++                        continue
++                    result = event.get("result", {})
++                    if event.get("event") == "error":
++                        result_error = str(event.get("error", event))
++                    elif event.get("event") == "result" and isinstance(result, dict):
++                        status = str(result.get("status", "SUCCESS")).upper()
++                        if status not in ("SUCCESS", "OK") or result.get("is_error"):
++                            result_error = str(result.get("error") or result.get("response") or status)
++                    yield event
++        proc.wait(timeout=0.1)
++    if proc.returncode != 0 or result_error:
++        raw = stderr.decode("utf-8", errors="replace") or result_error or "Execution failed"
++        status, message = describe_agy_failure(raw, "requested model", proc.returncode)
++        seconds = parse_quota_reset_seconds(raw)
++        # Long quota resets must not be retried as transient rate limits.
++        hard = status == 429 and seconds is not None and seconds > 60
++        failure = AgyFailure(status, message, seconds, hard)
++        failure.raw = raw
++        raise failure
+ 
+ def format_anthropic_to_prompt(system_prompt, messages, tools):
+     parts = []
+@@ -345,30 +502,27 @@
+     if proc is None:
+         return
+     try:
+-        if proc.poll() is None:
+-            try:
+-                pgid = os.getpgid(proc.pid)
+-                os.killpg(pgid, signal.SIGTERM)
+-            except Exception:
++        # Every caller spawns with start_new_session=True. The group can outlive
++        # its leader, so poll()/getpgid(leader) cannot gate descendant cleanup.
++        try:
++            os.killpg(proc.pid, signal.SIGTERM)
++        except ProcessLookupError:
++            pass
++        except OSError:
++            if proc.poll() is None:
+                 try:
+                     proc.terminate()
+-                except Exception:
+-                    pass
+-            try:
+-                proc.wait(timeout=1.0)
+-            except Exception:
+-                try:
+-                    pgid = os.getpgid(proc.pid)
+-                    os.killpg(pgid, signal.SIGKILL)
+                 except Exception:
+-                    try:
+-                        proc.kill()
+-                    except Exception:
+-                        pass
+-                try:
+-                    proc.wait(timeout=1.0)
+-                except Exception:
+                     pass
++        try:
++            proc.wait(timeout=0.3)
++        except subprocess.TimeoutExpired:
++            proc.kill()
++            proc.wait(timeout=1)
++        try:
++            os.killpg(proc.pid, signal.SIGKILL)
++        except ProcessLookupError:
++            pass
+     except Exception:
+         pass
+     finally:
+@@ -454,10 +608,14 @@
+                     return False
+         return True
+ 
+-    def send_error_json(self, status_code, err_type, message):
++    def send_error_json(self, status_code, err_type, message, retry_after=None, should_retry=None):
+         self.send_response(status_code)
+         self.send_header('Content-Type', 'application/json')
+         self.send_header('Connection', 'close')
++        if retry_after is not None:
++            self.send_header('Retry-After', str(max(1, int(retry_after))))
++        if should_retry is not None:
++            self.send_header('x-should-retry', 'true' if should_retry else 'false')
+         self.end_headers()
+         self.wfile.write(json.dumps({
+             "type": "error",
+@@ -477,7 +635,9 @@
+             providers = [p.get("id") for p in load_providers()]
+             self.wfile.write(json.dumps({
+                 "status": "clhub",
+-                "version": "2.1",
++                "version": "2.2",
++                "fingerprint": BRIDGE_FINGERPRINT,
++                "pid": os.getpid(),
+                 "supported_providers": providers
+             }).encode())
+             return
+@@ -796,6 +956,15 @@
+             agy_model = resolve_agy_model(requested_model)
+         except ValueError as err:
+             self.send_error_json(400, "invalid_request_error", str(err))
++            return
++        try:
++            blocked = cached_quota_failure(agy_model)
++        except (ValueError, OSError, KeyError, TypeError) as err:
++            self.send_error_json(503, "api_error", f"Cannot read AGY quota state: {err}", should_retry=False)
++            return
++        if blocked:
++            self.log_message("AGY quota cooldown: model=%s remaining=%ss upstream=not_called", agy_model, blocked.retry_after)
++            self.send_error_json(429, "rate_limit_error", str(blocked), blocked.retry_after, False)
+             return
+         stream = req_data.get("stream", True)
+         
+@@ -826,12 +995,9 @@
+                 stdin=subprocess.PIPE,
+                 stdout=subprocess.PIPE,
+                 stderr=subprocess.PIPE,
+-                text=True,
+-                bufsize=1,
++                bufsize=0,
+                 start_new_session=True
+             )
+-            proc.stdin.write(prompt)
+-            proc.stdin.close()
+         except Exception as e:
+             self.send_error_json(502, "api_error", f"Failed to spawn agy binary: {e}")
+             if proc is not None:
+@@ -866,50 +1032,21 @@
+ 
+                 full_text = ""
+                 total_output_tokens = 0
+-                
++
+                 # Streaming block tracking
+                 next_block_idx = 0
+                 text_block_idx = None
+                 text_block_open = False
+                 tool_calls_emitted = []
+                 pending_stream_text = ""
+-                
++
+                 tool_call_tag = "<tool_call>"
+ 
+-                start_time = time.time()
+-                last_activity = start_time
+-
+-                while True:
+-                    if is_client_disconnected(self.connection):
+-                        raise BrokenPipeError("Client disconnected")
+-                    now = time.time()
+-                    if now - start_time > timeout_max:
+-                        raise TimeoutError(f"Subprocess exceeded execution timeout of {timeout_max}s")
+-
+-                    time_to_inactive = max(1.0, timeout_inactivity - (now - last_activity))
+-                    rlist, _, _ = select.select([proc.stdout, self.connection], [], [], min(1.0, time_to_inactive))
+-                    if self.connection in rlist and is_client_disconnected(self.connection):
+-                        raise BrokenPipeError("Client disconnected")
+-                    if proc.stdout not in rlist:
+-                        if time.time() - last_activity > timeout_inactivity:
+-                            raise TimeoutError(f"Subprocess inactive for more than {timeout_inactivity}s")
+-                        if proc.poll() is not None:
+-                            break
++                for event in agy_process_events(proc, prompt, self.connection, timeout_max, timeout_inactivity):
++                    if event is None:
++                        self.send_sse_event('ping', {"type": "ping"})
+                         continue
+-
+-                    line = proc.stdout.readline()
+-                    if not line:
+-                        if proc.poll() is not None:
+-                            break
+-                        continue
+-
+-                    last_activity = time.time()
+-                    line = line.strip()
+-                    if not line:
+-                        continue
+-
+                     try:
+-                        event = json.loads(line)
+                         ev_type = event.get("event")
+                         new_delta = ""
+                         if ev_type == "step_update":
+@@ -1022,20 +1159,8 @@
+                     except Exception:
+                         pass
+ 
+-                proc.wait(timeout=5)
+-
+-                if proc.returncode != 0:
+-                    err_msg = proc.stderr.read().strip() if proc.stderr else ""
+-                    status, message = describe_agy_failure(err_msg, agy_model, proc.returncode)
+-                    self.send_sse_event('error', {
+-                        "type": "error",
+-                        "error": {
+-                            "type": "rate_limit_error" if status == 429 else "api_error",
+-                            "message": message
+-                        }
+-                    })
+-                    self.end_chunks()
+-                    return
++                if not full_text.strip():
++                    raise AgyFailure(502, "AGY exited without an assistant response")
+ 
+                 if pending_stream_text:
+                     tcs, clean_remainder = parse_tool_calls(pending_stream_text)
+@@ -1126,46 +1251,18 @@
+                 full_text = ""
+                 total_output_tokens = 0
+ 
+-                start_time = time.time()
+-                last_activity = start_time
+-
+-                while True:
+-                    if is_client_disconnected(self.connection):
+-                        raise BrokenPipeError("Client disconnected")
+-                    now = time.time()
+-                    if now - start_time > timeout_max:
+-                        raise TimeoutError(f"Subprocess exceeded execution timeout of {timeout_max}s")
+-
+-                    time_to_inactive = max(1.0, timeout_inactivity - (now - last_activity))
+-                    rlist, _, _ = select.select([proc.stdout, self.connection], [], [], min(1.0, time_to_inactive))
+-                    if self.connection in rlist and is_client_disconnected(self.connection):
+-                        raise BrokenPipeError("Client disconnected")
+-                    if proc.stdout not in rlist:
+-                        if time.time() - last_activity > timeout_inactivity:
+-                            raise TimeoutError(f"Subprocess inactive for more than {timeout_inactivity}s")
+-                        if proc.poll() is not None:
+-                            break
++                for event in agy_process_events(proc, prompt, self.connection, timeout_max, timeout_inactivity):
++                    if event is None:
+                         continue
+-
+-                    line = proc.stdout.readline()
+-                    if not line:
+-                        if proc.poll() is not None:
+-                            break
+-                        continue
+-
+-                    last_activity = time.time()
+-                    line = line.strip()
+-                    if not line:
+-                        continue
+                     try:
+-                        event = json.loads(line)
+                         ev_type = event.get("event")
+                         if ev_type == "result":
+                             res = event.get("result", {})
+-                            full_text = res.get("response", "")
++                            if res.get("response"):
++                                full_text = res["response"]
+                             usage = res.get("usage", {})
+                             total_output_tokens = usage.get("output_tokens", len(full_text)//4)
+-                        elif ev_type == "step_update" and not full_text:
++                        elif ev_type == "step_update":
+                             delta = event.get("step_update", {}).get("text_delta")
+                             if delta:
+                                 full_text += delta
+@@ -1174,14 +1271,9 @@
+                     except Exception:
+                         pass
+ 
+-                proc.wait(timeout=5)
++                if not full_text.strip():
++                    raise AgyFailure(502, "AGY exited without an assistant response")
+ 
+-                if proc.returncode != 0:
+-                    err_msg = proc.stderr.read().strip() if proc.stderr else ""
+-                    status, message = describe_agy_failure(err_msg, agy_model, proc.returncode)
+-                    self.send_error_json(status, "rate_limit_error" if status == 429 else "api_error", message)
+-                    return
+-
+                 tool_calls, clean_text = parse_tool_calls(full_text)
+                 content_blocks = []
+                 stop_reason = "end_turn"
+@@ -1216,7 +1308,28 @@
+                 self.send_header('Connection', 'close')
+                 self.end_headers()
+                 self.wfile.write(json.dumps(resp_body).encode())
++        except AgyFailure as failure:
++            self.log_message("AGY failure: model=%s status=%s hard_quota=%s retry_after=%s",
++                             agy_model, failure.status, failure.hard_quota, failure.retry_after)
++            if failure.hard_quota:
++                try:
++                    remember_quota_failure(agy_model, failure.retry_after)
++                except (OSError, ValueError, KeyError, TypeError) as err:
++                    failure = AgyFailure(503, f"Cannot persist AGY quota cooldown: {err}")
++            raw = getattr(failure, 'raw', None)
++            message = describe_agy_failure(raw, agy_model, proc.returncode)[1] if raw else str(failure)
++            err_type = "rate_limit_error" if failure.status == 429 else "api_error"
++            try:
++                if stream:
++                    self.send_sse_event('error', {"type": "error", "error": {"type": err_type, "message": message}})
++                    self.end_chunks()
++                else:
++                    self.send_error_json(failure.status, err_type, message, failure.retry_after,
++                                         False if failure.hard_quota else None)
++            except (BrokenPipeError, ConnectionResetError):
++                pass
+         except TimeoutError as te:
++            self.log_message("AGY timeout: model=%s reason=%s", agy_model, te)
+             if proc is not None:
+                 kill_process_tree(proc)
+             if stream:
+@@ -1290,13 +1403,14 @@
+         print(f"clhub bridge is already running and healthy on port {args.port}.")
+         sys.exit(0)
+ 
+-    # Initialize local bridge session auth token
++    server = ThreadedHTTPServer(('127.0.0.1', args.port), ClagyHandler)
++    # Claim the listener before publishing its PID; a losing parallel launcher
++    # must not replace the live daemon's PID file.
+     get_or_create_bridge_token()
+-
+-    with open(pid_file, "w") as f:
++    fd, tmp = tempfile.mkstemp(prefix=".bridge-pid-", dir=os.path.dirname(pid_file))
++    with os.fdopen(fd, "w") as f:
+         f.write(str(os.getpid()))
+-
+-    server = ThreadedHTTPServer(('127.0.0.1', args.port), ClagyHandler)
++    os.replace(tmp, pid_file)
+     print(f"clhub bridge listening on http://127.0.0.1:{args.port}...")
+     try:
+         server.serve_forever()

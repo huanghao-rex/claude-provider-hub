@@ -1,0 +1,18 @@
+[
+  {
+    "model": "gemini-3.8-flash-high",
+    "exit_code": 0,
+    "duration_seconds": 10.838,
+    "is_error": false,
+    "result": "CLAGY_LIVE_OK\n",
+    "subtype": "success"
+  },
+  {
+    "model": "gemini-4-argon-high",
+    "exit_code": 1,
+    "duration_seconds": 7.297,
+    "is_error": true,
+    "result": "API Error: Request rejected (429) · Antigravity quota exhausted for model 'gemini-4-argon-high'; resets at 2026-11-15 08:21 PST. No upstream request was sent. Wait for reset or explicitly choose another model with /model.",
+    "subtype": "success"
+  }
+]

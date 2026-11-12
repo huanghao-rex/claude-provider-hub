@@ -14,6 +14,13 @@ import time
 import argparse
 import subprocess
 import socket
+import signal
+import select
+import selectors
+import tempfile
+import shutil
+import fcntl
+import hashlib
 import urllib.request
 import urllib.error
 from http.server import HTTPServer, BaseHTTPRequestHandler
@@ -24,18 +31,29 @@ DEFAULT_MODEL = "gemini-3.8-flash-high"
 AGY_BIN = os.path.expanduser("~/.local/bin/agy")
 PROVIDERS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "providers.json")
 TOKEN_FILE = os.path.expanduser("~/.claude-agy/bridge_token")
+with open(__file__, "rb") as _source:
+    BRIDGE_FINGERPRINT = hashlib.sha256(_source.read()).hexdigest()
 
 # Map standard Claude models to AGY models
 AGY_MODEL_MAP = {
-    "claude-3-5-sonnet-20241022": "gemini-3.8-flash-high",
-    "claude-3-5-sonnet": "gemini-3.8-flash-high",
-    "claude-3-7-sonnet": "gemini-3.8-flash-high",
-    "claude-sonnet-4-6": "gemini-3.8-flash-high",
-    "claude-opus-4-6-thinking": "gemini-4-argon-high",
-    "claude-3-opus-20240229": "gemini-4-argon-high",
-    "claude-3-haiku-20240307": "gemini-3.8-flash-high",
+    # Direct Gemini models
     "gemini-3.8-flash": "gemini-3.8-flash-high",
+    "gemini-3.8-flash-high": "gemini-3.8-flash-high",
+    "gemini-3.8-flash-medium": "gemini-3.8-flash-medium",
     "gemini-4-argon": "gemini-4-argon-high",
+    "gemini-4-argon-high": "gemini-4-argon-high",
+    # Claude aliases & compatibility mapping
+    "claude-sonnet-4-6": "gemini-3.8-flash-high",
+    "claude-3-7-sonnet": "gemini-3.8-flash-high",
+    "claude-3-5-sonnet": "gemini-3.8-flash-high",
+    "claude-3-5-sonnet-20241022": "gemini-3.8-flash-high",
+    "claude-opus-4-6": "gemini-4-argon-high",
+    "claude-opus-4-6-thinking": "gemini-4-argon-high",
+    "claude-3-opus": "gemini-4-argon-high",
+    "claude-3-opus-20240229": "gemini-4-argon-high",
+    "claude-haiku-4-5": "gemini-3.8-flash-high",
+    "claude-haiku-4-5-20251001": "gemini-3.8-flash-high",
+    "claude-3-haiku-20240307": "gemini-3.8-flash-high",
 }
 
 def get_or_create_bridge_token():
@@ -106,11 +124,218 @@ def get_provider_key(provider, auth_header=None):
     return None
 
 def resolve_agy_model(requested_model):
-    if requested_model in AGY_MODEL_MAP:
-        return AGY_MODEL_MAP[requested_model]
-    if requested_model.startswith("gemini-") or requested_model.startswith("claude-"):
-        return requested_model
-    return DEFAULT_MODEL
+    if not requested_model or not isinstance(requested_model, str):
+        raise ValueError("Model name must be a non-empty string")
+    key = requested_model.strip()
+    if key in AGY_MODEL_MAP:
+        return AGY_MODEL_MAP[key]
+    base_key = re.sub(r'\[\w+\]$', '', key)
+    if base_key in AGY_MODEL_MAP:
+        return AGY_MODEL_MAP[base_key]
+    if base_key.endswith("-thinking") and base_key[:-9] in AGY_MODEL_MAP:
+        return AGY_MODEL_MAP[base_key[:-9]]
+    if key.startswith("gemini-"):
+        return key
+    raise ValueError(f"Unknown or unsupported model '{requested_model}' for Google Antigravity bridge")
+
+def parse_quota_reset_seconds(text):
+    """Extract the reset duration from an Antigravity quota error."""
+    m = re.search(r"Resets in\s+(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:(\d+)s)?", text or "")
+    if not m or not any(m.groups()):
+        return None
+    hours = int(m.group(1) or 0)
+    minutes = int(m.group(2) or 0)
+    seconds = int(m.group(3) or 0)
+    return hours * 3600 + minutes * 60 + seconds
+
+def describe_agy_failure(stderr_text, model, returncode):
+    """Translate agy subprocess failures into actionable HTTP errors.
+
+    Antigravity reports quota exhaustion as a 429 inside the CLI output; without
+    this translation the bridge surfaced it as a generic 502 subprocess error and
+    hid the reset time from the user.
+    """
+    raw = (stderr_text or "").strip()
+    payload = {}
+    m = re.search(r"AGY_ERROR:\s*(\{[^\n]*\})", raw)
+    if m:
+        try:
+            payload = json.loads(m.group(1))
+        except Exception:
+            payload = {}
+
+    code = payload.get("error_code")
+    try:
+        status = int(code)
+    except (TypeError, ValueError):
+        status = 502
+
+    if status == 429 or "RESOURCE_EXHAUSTED" in raw or "quota reached" in raw.lower():
+        status = 429
+        detail = payload.get("short_error") or next(iter(raw.splitlines()), "quota exceeded")
+        reset_seconds = parse_quota_reset_seconds(raw)
+        reset_at = ""
+        if reset_seconds is not None:
+            reset_at = time.strftime(" (~%Y-%m-%d %H:%M %Z)", time.localtime(time.time() + reset_seconds))
+        return status, (
+            f"Antigravity quota exhausted (HTTP 429) for model '{model}': {detail}{reset_at} "
+            "Wait until the reset, or explicitly select another available model with /model. "
+            "The bridge will not silently change models."
+        )
+
+    if not raw:
+        raw = "Execution failed"
+    return status, f"Antigravity subprocess exited with code {returncode}: {raw[:1000]}"
+
+
+class AgyFailure(Exception):
+    def __init__(self, status, message, retry_after=None, hard_quota=False):
+        super().__init__(message)
+        self.status = status
+        self.retry_after = retry_after
+        self.hard_quota = hard_quota
+
+
+def quota_state_path():
+    return os.environ.get("CLHUB_AGY_STATE_FILE", os.path.expanduser("~/.claude-agy/quota.json"))
+
+
+def read_quota_state():
+    try:
+        with open(quota_state_path(), encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict) or not isinstance(data.get("models"), dict):
+        raise ValueError("Invalid AGY quota state; restore quota.json.bak or inspect quota.json")
+    return data["models"]
+
+
+def cached_quota_failure(model):
+    entry = read_quota_state().get(model)
+    if entry:
+        remaining = int(entry["reset_at"] - time.time() + 0.999)
+        if remaining > 0:
+            reset = time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(entry["reset_at"]))
+            return AgyFailure(429, f"Antigravity quota exhausted for model '{model}'; resets at {reset}. "
+                              "No upstream request was sent. Wait for reset or explicitly choose another model with /model.",
+                              remaining, True)
+    return None
+
+
+def remember_quota_failure(model, seconds):
+    """Persist only model/reset time, with a lock, backup and atomic replacement."""
+    path = os.path.abspath(quota_state_path())
+    parent = os.path.dirname(path)
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    lock_fd = os.open(path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+    with os.fdopen(lock_fd, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        models = read_quota_state()
+        now = time.time()
+        models = {k: v for k, v in models.items() if v["reset_at"] > now}
+        models[model] = {"reset_at": now + seconds}
+        if os.path.exists(path):
+            shutil.copy2(path, path + ".bak")
+        fd, tmp = tempfile.mkstemp(prefix=".quota-", dir=parent)
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump({"models": models}, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+
+
+def agy_process_events(proc, prompt, connection, timeout_max, timeout_inactivity):
+    """Pump all three binary pipes without blocking the timeout/cancellation loop.
+
+    select() on TextIOWrapper misses prefetched lines, readline() blocks on partial
+    lines, and an undrained stderr pipe can stop the child. Use raw nonblocking IO
+    for stdin, stdout and stderr together; cap retained diagnostic output.
+    """
+    start = last_activity = last_ping = time.monotonic()
+    ping_interval = max(0.05, float(os.environ.get("CLHUB_AGY_PING_INTERVAL", "10")))
+    pending = memoryview(prompt.encode("utf-8"))
+    stdout = bytearray()
+    stderr = bytearray()
+    result_error = None
+    with selectors.DefaultSelector() as sel:
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            os.set_blocking(pipe.fileno(), False)
+        sel.register(proc.stdin, selectors.EVENT_WRITE, "stdin")
+        sel.register(proc.stdout, selectors.EVENT_READ, "stdout")
+        sel.register(proc.stderr, selectors.EVENT_READ, "stderr")
+        while sel.get_map() or proc.poll() is None:
+            now = time.monotonic()
+            if is_client_disconnected(connection):
+                raise BrokenPipeError("Client disconnected")
+            if now - start >= timeout_max:
+                raise TimeoutError(f"Subprocess exceeded execution timeout of {timeout_max}s")
+            if now - last_activity >= timeout_inactivity:
+                raise TimeoutError(f"Subprocess inactive for more than {timeout_inactivity}s")
+            if now - last_ping >= ping_interval:
+                yield None
+                last_ping = now
+            wait = max(0, min(0.1, timeout_max - (now - start),
+                              timeout_inactivity - (now - last_activity), ping_interval - (now - last_ping)))
+            for key, _ in sel.select(wait):
+                pipe = key.fileobj
+                if key.data == "stdin":
+                    try:
+                        if pending:
+                            pending = pending[os.write(pipe.fileno(), pending[:65536]):]
+                    except BrokenPipeError:
+                        pending = memoryview(b"")
+                    if not pending:
+                        sel.unregister(pipe)
+                        pipe.close()
+                    continue
+                try:
+                    chunk = os.read(pipe.fileno(), 65536)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    sel.unregister(pipe)
+                    pipe.close()
+                if key.data == "stderr":
+                    stderr.extend(chunk)
+                    del stderr[:-16384]
+                    continue
+                if chunk:
+                    last_activity = time.monotonic()
+                    stdout.extend(chunk)
+                if len(stdout) > 8 * 1024 * 1024:
+                    raise AgyFailure(502, "AGY emitted a JSON line exceeding the 8 MiB limit")
+                while b"\n" in stdout or (not chunk and stdout):
+                    line, _, rest = stdout.partition(b"\n")
+                    stdout = bytearray(rest)
+                    try:
+                        event = json.loads(line)
+                    except (ValueError, UnicodeDecodeError):
+                        continue
+                    if not isinstance(event, dict):
+                        continue
+                    result = event.get("result", {})
+                    if event.get("event") == "error":
+                        result_error = str(event.get("error", event))
+                    elif event.get("event") == "result" and isinstance(result, dict):
+                        status = str(result.get("status", "SUCCESS")).upper()
+                        if status not in ("SUCCESS", "OK") or result.get("is_error"):
+                            result_error = str(result.get("error") or result.get("response") or status)
+                    yield event
+        proc.wait(timeout=0.1)
+    if proc.returncode != 0 or result_error:
+        raw = stderr.decode("utf-8", errors="replace") or result_error or "Execution failed"
+        status, message = describe_agy_failure(raw, "requested model", proc.returncode)
+        seconds = parse_quota_reset_seconds(raw)
+        # Long quota resets must not be retried as transient rate limits.
+        hard = status == 429 and seconds is not None and seconds > 60
+        failure = AgyFailure(status, message, seconds, hard)
+        failure.raw = raw
+        raise failure
 
 def format_anthropic_to_prompt(system_prompt, messages, tools):
     parts = []
@@ -273,12 +498,72 @@ def anthropic_to_openai_chat(anthropic_body, default_model):
         
     return payload
 
+def kill_process_tree(proc):
+    if proc is None:
+        return
+    try:
+        # Every caller spawns with start_new_session=True. The group can outlive
+        # its leader, so poll()/getpgid(leader) cannot gate descendant cleanup.
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+        try:
+            proc.wait(timeout=0.3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=1)
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    except Exception:
+        pass
+    finally:
+        for stream_f in (getattr(proc, 'stdin', None), getattr(proc, 'stdout', None), getattr(proc, 'stderr', None)):
+            if stream_f and not getattr(stream_f, 'closed', True):
+                try:
+                    stream_f.close()
+                except Exception:
+                    pass
+
+def is_client_disconnected(sock):
+    if sock is None:
+        return True
+    try:
+        r, _, _ = select.select([sock], [], [], 0)
+        if r:
+            data = sock.recv(1, socket.MSG_PEEK)
+            if not data:
+                return True
+    except Exception:
+        return True
+    return False
+
 class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
+    def handle_error(self, request, client_address):
+        ex_type, ex_val, _ = sys.exc_info()
+        if ex_type in (BrokenPipeError, ConnectionResetError) or (isinstance(ex_val, socket.error) and getattr(ex_val, 'errno', None) == 32):
+            return
+        super().handle_error(request, client_address)
+
 class ClagyHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except (BrokenPipeError, ConnectionResetError, socket.error):
+            self.close_connection = True
 
     def send_chunk(self, data: bytes):
         length = hex(len(data))[2:].encode('ascii')
@@ -323,10 +608,14 @@ class ClagyHandler(BaseHTTPRequestHandler):
                     return False
         return True
 
-    def send_error_json(self, status_code, err_type, message):
+    def send_error_json(self, status_code, err_type, message, retry_after=None, should_retry=None):
         self.send_response(status_code)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Connection', 'close')
+        if retry_after is not None:
+            self.send_header('Retry-After', str(max(1, int(retry_after))))
+        if should_retry is not None:
+            self.send_header('x-should-retry', 'true' if should_retry else 'false')
         self.end_headers()
         self.wfile.write(json.dumps({
             "type": "error",
@@ -346,7 +635,9 @@ class ClagyHandler(BaseHTTPRequestHandler):
             providers = [p.get("id") for p in load_providers()]
             self.wfile.write(json.dumps({
                 "status": "clhub",
-                "version": "2.1",
+                "version": "2.2",
+                "fingerprint": BRIDGE_FINGERPRINT,
+                "pid": os.getpid(),
                 "supported_providers": providers
             }).encode())
             return
@@ -627,6 +918,8 @@ class ClagyHandler(BaseHTTPRequestHandler):
                     args_parsed = {}
                     try:
                         args_parsed = json.loads(fn.get("arguments", "{}"))
+                    except (BrokenPipeError, ConnectionResetError, socket.error):
+                        raise
                     except Exception:
                         pass
                     content_blocks.append({
@@ -655,8 +948,24 @@ class ClagyHandler(BaseHTTPRequestHandler):
             self.wfile.write(json.dumps(resp_body).encode())
 
     def handle_agy(self, req_data):
-        requested_model = req_data.get("model", DEFAULT_MODEL)
-        agy_model = resolve_agy_model(requested_model)
+        requested_model = req_data.get("model", "")
+        if not requested_model:
+            self.send_error_json(400, "invalid_request_error", "Missing required 'model' parameter")
+            return
+        try:
+            agy_model = resolve_agy_model(requested_model)
+        except ValueError as err:
+            self.send_error_json(400, "invalid_request_error", str(err))
+            return
+        try:
+            blocked = cached_quota_failure(agy_model)
+        except (ValueError, OSError, KeyError, TypeError) as err:
+            self.send_error_json(503, "api_error", f"Cannot read AGY quota state: {err}", should_retry=False)
+            return
+        if blocked:
+            self.log_message("AGY quota cooldown: model=%s remaining=%ss upstream=not_called", agy_model, blocked.retry_after)
+            self.send_error_json(429, "rate_limit_error", str(blocked), blocked.retry_after, False)
+            return
         stream = req_data.get("stream", True)
         
         prompt = format_anthropic_to_prompt(
@@ -679,190 +988,369 @@ class ClagyHandler(BaseHTTPRequestHandler):
         if not any(agy_model.endswith(s) for s in ("-high", "-medium", "-low")):
             cmd.extend(["--effort", "low"])
 
+        proc = None
         try:
             proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                text=True,
-                bufsize=1
+                bufsize=0,
+                start_new_session=True
             )
-            proc.stdin.write(prompt)
-            proc.stdin.close()
         except Exception as e:
             self.send_error_json(502, "api_error", f"Failed to spawn agy binary: {e}")
+            if proc is not None:
+                kill_process_tree(proc)
             return
 
-        if stream:
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/event-stream')
-            self.send_header('Transfer-Encoding', 'chunked')
-            self.send_header('Cache-Control', 'no-cache')
-            self.send_header('Connection', 'close')
-            self.end_headers()
+        timeout_max = int(os.environ.get("CLHUB_AGY_TIMEOUT", "300"))
+        timeout_inactivity = int(os.environ.get("CLHUB_AGY_INACTIVITY_TIMEOUT", "120"))
 
-            self.send_sse_event('message_start', {
-                "type": "message_start",
-                "message": {
+        try:
+            if stream:
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.send_header('Transfer-Encoding', 'chunked')
+                self.send_header('Cache-Control', 'no-cache')
+                self.send_header('Connection', 'close')
+                self.end_headers()
+
+                self.send_sse_event('message_start', {
+                    "type": "message_start",
+                    "message": {
+                        "id": msg_id,
+                        "type": "message",
+                        "role": "assistant",
+                        "model": requested_model,
+                        "content": [],
+                        "stop_reason": None,
+                        "stop_sequence": None,
+                        "usage": {"input_tokens": max(1, len(prompt)//4), "output_tokens": 0}
+                    }
+                })
+
+                full_text = ""
+                total_output_tokens = 0
+
+                # Streaming block tracking
+                next_block_idx = 0
+                text_block_idx = None
+                text_block_open = False
+                tool_calls_emitted = []
+                pending_stream_text = ""
+
+                tool_call_tag = "<tool_call>"
+
+                for event in agy_process_events(proc, prompt, self.connection, timeout_max, timeout_inactivity):
+                    if event is None:
+                        self.send_sse_event('ping', {"type": "ping"})
+                        continue
+                    try:
+                        ev_type = event.get("event")
+                        new_delta = ""
+                        if ev_type == "step_update":
+                            su = event.get("step_update", {})
+                            delta = su.get("text_delta")
+                            if delta:
+                                new_delta = delta
+                        elif ev_type == "result":
+                            res = event.get("result", {})
+                            if res.get("response") and not full_text:
+                                new_delta = res.get("response")
+                            usage = res.get("usage", {})
+                            total_output_tokens = usage.get("output_tokens", 0)
+
+                        if new_delta:
+                            full_text += new_delta
+                            pending_stream_text += new_delta
+
+                            # Process pending_stream_text for tool_call tags
+                            while True:
+                                if tool_call_tag in pending_stream_text:
+                                    pre_text, post_tag = pending_stream_text.split(tool_call_tag, 1)
+                                    if pre_text:
+                                        if not text_block_open and text_block_idx is None:
+                                            text_block_idx = next_block_idx
+                                            next_block_idx += 1
+                                            self.send_sse_event('content_block_start', {
+                                                "type": "content_block_start",
+                                                "index": text_block_idx,
+                                                "content_block": {"type": "text", "text": ""}
+                                            })
+                                            text_block_open = True
+                                        self.send_sse_event('content_block_delta', {
+                                            "type": "content_block_delta",
+                                            "index": text_block_idx,
+                                            "delta": {"type": "text_delta", "text": pre_text}
+                                        })
+                                    if text_block_open:
+                                        self.send_sse_event('content_block_stop', {
+                                            "type": "content_block_stop",
+                                            "index": text_block_idx
+                                        })
+                                        text_block_open = False
+                                        text_block_idx = None
+
+                                    close_tag = "</tool_call>"
+                                    if close_tag in post_tag:
+                                        tc_json_str, after_close = post_tag.split(close_tag, 1)
+                                        pending_stream_text = after_close
+                                        try:
+                                            tc_obj = json.loads(tc_json_str.strip())
+                                            tc_name = tc_obj.get("name")
+                                            tc_args = tc_obj.get("arguments", {})
+                                            if tc_name:
+                                                b_idx = next_block_idx
+                                                next_block_idx += 1
+                                                call_id = f"toolu_{uuid.uuid4().hex[:20]}"
+                                                self.send_sse_event('content_block_start', {
+                                                    "type": "content_block_start",
+                                                    "index": b_idx,
+                                                    "content_block": {"type": "tool_use", "id": call_id, "name": tc_name, "input": {}}
+                                                })
+                                                self.send_sse_event('content_block_delta', {
+                                                    "type": "content_block_delta",
+                                                    "index": b_idx,
+                                                    "delta": {"type": "input_json_delta", "partial_json": json.dumps(tc_args)}
+                                                })
+                                                self.send_sse_event('content_block_stop', {
+                                                    "type": "content_block_stop",
+                                                    "index": b_idx
+                                                })
+                                                tool_calls_emitted.append({"name": tc_name, "arguments": tc_args})
+                                        except Exception:
+                                            pass
+                                        continue
+                                    else:
+                                        pending_stream_text = tool_call_tag + post_tag
+                                        break
+                                else:
+                                    hold_back = 0
+                                    for i in range(len(tool_call_tag) - 1, 0, -1):
+                                        if pending_stream_text.endswith(tool_call_tag[:i]):
+                                            hold_back = i
+                                            break
+                                    if hold_back > 0:
+                                        emit_text = pending_stream_text[:-hold_back]
+                                        pending_stream_text = pending_stream_text[-hold_back:]
+                                    else:
+                                        emit_text = pending_stream_text
+                                        pending_stream_text = ""
+
+                                    if emit_text:
+                                        if not text_block_open and text_block_idx is None:
+                                            text_block_idx = next_block_idx
+                                            next_block_idx += 1
+                                            self.send_sse_event('content_block_start', {
+                                                "type": "content_block_start",
+                                                "index": text_block_idx,
+                                                "content_block": {"type": "text", "text": ""}
+                                            })
+                                            text_block_open = True
+                                        self.send_sse_event('content_block_delta', {
+                                            "type": "content_block_delta",
+                                            "index": text_block_idx,
+                                            "delta": {"type": "text_delta", "text": emit_text}
+                                        })
+                                    break
+                    except (BrokenPipeError, ConnectionResetError, socket.error):
+                        raise
+                    except Exception:
+                        pass
+
+                if not full_text.strip():
+                    raise AgyFailure(502, "AGY exited without an assistant response")
+
+                if pending_stream_text:
+                    tcs, clean_remainder = parse_tool_calls(pending_stream_text)
+                    if tcs:
+                        if text_block_open:
+                            self.send_sse_event('content_block_stop', {"type": "content_block_stop", "index": text_block_idx})
+                            text_block_open = False
+                            text_block_idx = None
+                        for tc in tcs:
+                            b_idx = next_block_idx
+                            next_block_idx += 1
+                            call_id = f"toolu_{uuid.uuid4().hex[:20]}"
+                            self.send_sse_event('content_block_start', {
+                                "type": "content_block_start",
+                                "index": b_idx,
+                                "content_block": {"type": "tool_use", "id": call_id, "name": tc["name"], "input": {}}
+                            })
+                            self.send_sse_event('content_block_delta', {
+                                "type": "content_block_delta",
+                                "index": b_idx,
+                                "delta": {"type": "input_json_delta", "partial_json": json.dumps(tc["arguments"])}
+                            })
+                            self.send_sse_event('content_block_stop', {"type": "content_block_stop", "index": b_idx})
+                            tool_calls_emitted.append(tc)
+                    elif clean_remainder:
+                        if not text_block_open and text_block_idx is None:
+                            text_block_idx = next_block_idx
+                            next_block_idx += 1
+                            self.send_sse_event('content_block_start', {
+                                "type": "content_block_start",
+                                "index": text_block_idx,
+                                "content_block": {"type": "text", "text": ""}
+                            })
+                            text_block_open = True
+                        self.send_sse_event('content_block_delta', {
+                            "type": "content_block_delta",
+                            "index": text_block_idx,
+                            "delta": {"type": "text_delta", "text": clean_remainder}
+                        })
+
+                if text_block_open:
+                    self.send_sse_event('content_block_stop', {"type": "content_block_stop", "index": text_block_idx})
+                    text_block_open = False
+                    text_block_idx = None
+
+                if not tool_calls_emitted:
+                    tcs, _ = parse_tool_calls(full_text)
+                    if tcs:
+                        for tc in tcs:
+                            b_idx = next_block_idx
+                            next_block_idx += 1
+                            call_id = f"toolu_{uuid.uuid4().hex[:20]}"
+                            self.send_sse_event('content_block_start', {
+                                "type": "content_block_start",
+                                "index": b_idx,
+                                "content_block": {"type": "tool_use", "id": call_id, "name": tc["name"], "input": {}}
+                            })
+                            self.send_sse_event('content_block_delta', {
+                                "type": "content_block_delta",
+                                "index": b_idx,
+                                "delta": {"type": "input_json_delta", "partial_json": json.dumps(tc["arguments"])}
+                            })
+                            self.send_sse_event('content_block_stop', {"type": "content_block_stop", "index": b_idx})
+                            tool_calls_emitted.append(tc)
+
+                if next_block_idx == 0:
+                    self.send_sse_event('content_block_start', {
+                        "type": "content_block_start",
+                        "index": 0,
+                        "content_block": {"type": "text", "text": ""}
+                    })
+                    self.send_sse_event('content_block_delta', {
+                        "type": "content_block_delta",
+                        "index": 0,
+                        "delta": {"type": "text_delta", "text": full_text or " "}
+                    })
+                    self.send_sse_event('content_block_stop', {"type": "content_block_stop", "index": 0})
+
+                stop_reason = "tool_use" if tool_calls_emitted else "end_turn"
+                self.send_sse_event('message_delta', {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+                    "usage": {"output_tokens": max(1, total_output_tokens or len(full_text)//4)}
+                })
+                self.send_sse_event('message_stop', {"type": "message_stop"})
+                self.end_chunks()
+            else:
+                full_text = ""
+                total_output_tokens = 0
+
+                for event in agy_process_events(proc, prompt, self.connection, timeout_max, timeout_inactivity):
+                    if event is None:
+                        continue
+                    try:
+                        ev_type = event.get("event")
+                        if ev_type == "result":
+                            res = event.get("result", {})
+                            if res.get("response"):
+                                full_text = res["response"]
+                            usage = res.get("usage", {})
+                            total_output_tokens = usage.get("output_tokens", len(full_text)//4)
+                        elif ev_type == "step_update":
+                            delta = event.get("step_update", {}).get("text_delta")
+                            if delta:
+                                full_text += delta
+                    except (BrokenPipeError, ConnectionResetError, socket.error):
+                        raise
+                    except Exception:
+                        pass
+
+                if not full_text.strip():
+                    raise AgyFailure(502, "AGY exited without an assistant response")
+
+                tool_calls, clean_text = parse_tool_calls(full_text)
+                content_blocks = []
+                stop_reason = "end_turn"
+
+                if clean_text or not tool_calls:
+                    content_blocks.append({"type": "text", "text": clean_text or " "})
+
+                if tool_calls:
+                    stop_reason = "tool_use"
+                    for tc in tool_calls:
+                        content_blocks.append({
+                            "type": "tool_use",
+                            "id": f"toolu_{uuid.uuid4().hex[:20]}",
+                            "name": tc["name"],
+                            "input": tc["arguments"]
+                        })
+
+                resp_body = {
                     "id": msg_id,
                     "type": "message",
                     "role": "assistant",
                     "model": requested_model,
-                    "content": [],
-                    "stop_reason": None,
-                    "stop_sequence": None,
-                    "usage": {"input_tokens": max(1, len(prompt)//4), "output_tokens": 0}
+                    "content": content_blocks,
+                    "stop_reason": stop_reason,
+                    "usage": {
+                        "input_tokens": max(1, len(prompt)//4),
+                        "output_tokens": max(1, total_output_tokens or len(full_text)//4)
+                    }
                 }
-            })
-
-            full_text = ""
-            total_output_tokens = 0
-            block_started = False
-            block_idx = 0
-
-            for line in proc.stdout:
-                line = line.strip()
-                if not line:
-                    continue
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Connection', 'close')
+                self.end_headers()
+                self.wfile.write(json.dumps(resp_body).encode())
+        except AgyFailure as failure:
+            self.log_message("AGY failure: model=%s status=%s hard_quota=%s retry_after=%s",
+                             agy_model, failure.status, failure.hard_quota, failure.retry_after)
+            if failure.hard_quota:
                 try:
-                    event = json.loads(line)
-                    ev_type = event.get("event")
-                    if ev_type == "step_update":
-                        su = event.get("step_update", {})
-                        delta = su.get("text_delta")
-                        if delta:
-                            full_text += delta
-                            if not block_started:
-                                self.send_sse_event('content_block_start', {
-                                    "type": "content_block_start",
-                                    "index": block_idx,
-                                    "content_block": {"type": "text", "text": ""}
-                                })
-                                block_started = True
-                            self.send_sse_event('content_block_delta', {
-                                "type": "content_block_delta",
-                                "index": block_idx,
-                                "delta": {"type": "text_delta", "text": delta}
-                            })
-                    elif ev_type == "result":
-                        res = event.get("result", {})
-                        if res.get("response") and not full_text:
-                            full_text = res.get("response")
-                            if not block_started:
-                                self.send_sse_event('content_block_start', {
-                                    "type": "content_block_start",
-                                    "index": block_idx,
-                                    "content_block": {"type": "text", "text": ""}
-                                })
-                                block_started = True
-                            self.send_sse_event('content_block_delta', {
-                                "type": "content_block_delta",
-                                "index": block_idx,
-                                "delta": {"type": "text_delta", "text": full_text}
-                            })
-                        usage = res.get("usage", {})
-                        total_output_tokens = usage.get("output_tokens", len(full_text)//4)
-                except Exception:
-                    pass
-
-            proc.wait()
-            
-            if proc.returncode != 0:
-                err_msg = proc.stderr.read().strip() if proc.stderr else ""
-                self.send_sse_event('error', {
-                    "type": "error",
-                    "error": {"type": "api_error", "message": f"Subprocess exited with code {proc.returncode}: {err_msg or 'Execution failed'}"}
-                })
-                self.end_chunks()
-                return
-
-            if block_started:
-                self.send_sse_event('content_block_stop', {
-                    "type": "content_block_stop",
-                    "index": block_idx
-                })
-            else:
-                self.send_sse_event('content_block_start', {
-                    "type": "content_block_start",
-                    "index": 0,
-                    "content_block": {"type": "text", "text": ""}
-                })
-                self.send_sse_event('content_block_delta', {
-                    "type": "content_block_delta",
-                    "index": 0,
-                    "delta": {"type": "text_delta", "text": full_text or " "}
-                })
-                self.send_sse_event('content_block_stop', {
-                    "type": "content_block_stop",
-                    "index": 0
-                })
-
-            self.send_sse_event('message_delta', {
-                "type": "message_delta",
-                "delta": {"stop_reason": "end_turn", "stop_sequence": None},
-                "usage": {"output_tokens": max(1, total_output_tokens or len(full_text)//4)}
-            })
-            self.send_sse_event('message_stop', {"type": "message_stop"})
-            self.end_chunks()
-        else:
-            full_text = ""
-            total_output_tokens = 0
-            for line in proc.stdout:
-                line = line.strip()
-                if not line:
-                    continue
+                    remember_quota_failure(agy_model, failure.retry_after)
+                except (OSError, ValueError, KeyError, TypeError) as err:
+                    failure = AgyFailure(503, f"Cannot persist AGY quota cooldown: {err}")
+            raw = getattr(failure, 'raw', None)
+            message = describe_agy_failure(raw, agy_model, proc.returncode)[1] if raw else str(failure)
+            err_type = "rate_limit_error" if failure.status == 429 else "api_error"
+            try:
+                if stream:
+                    self.send_sse_event('error', {"type": "error", "error": {"type": err_type, "message": message}})
+                    self.end_chunks()
+                else:
+                    self.send_error_json(failure.status, err_type, message, failure.retry_after,
+                                         False if failure.hard_quota else None)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+        except TimeoutError as te:
+            self.log_message("AGY timeout: model=%s reason=%s", agy_model, te)
+            if proc is not None:
+                kill_process_tree(proc)
+            if stream:
                 try:
-                    event = json.loads(line)
-                    ev_type = event.get("event")
-                    if ev_type == "result":
-                        res = event.get("result", {})
-                        full_text = res.get("response", "")
-                        usage = res.get("usage", {})
-                        total_output_tokens = usage.get("output_tokens", len(full_text)//4)
-                except Exception:
-                    pass
-            proc.wait()
-            
-            if proc.returncode != 0:
-                err_msg = proc.stderr.read().strip() if proc.stderr else ""
-                self.send_error_json(502, "api_error", f"Subprocess exited with code {proc.returncode}: {err_msg or 'Execution failed'}")
-                return
-
-            tool_calls, clean_text = parse_tool_calls(full_text)
-            content_blocks = []
-            stop_reason = "end_turn"
-            
-            if clean_text or not tool_calls:
-                content_blocks.append({"type": "text", "text": clean_text or " "})
-                
-            if tool_calls:
-                stop_reason = "tool_use"
-                for tc in tool_calls:
-                    content_blocks.append({
-                        "type": "tool_use",
-                        "id": f"toolu_{uuid.uuid4().hex[:20]}",
-                        "name": tc["name"],
-                        "input": tc["arguments"]
+                    self.send_sse_event('error', {
+                        "type": "error",
+                        "error": {"type": "api_error", "message": str(te)}
                     })
-                    
-            resp_body = {
-                "id": msg_id,
-                "type": "message",
-                "role": "assistant",
-                "model": requested_model,
-                "content": content_blocks,
-                "stop_reason": stop_reason,
-                "usage": {
-                    "input_tokens": max(1, len(prompt)//4),
-                    "output_tokens": max(1, total_output_tokens)
-                }
-            }
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.send_header('Connection', 'close')
-            self.end_headers()
-            self.wfile.write(json.dumps(resp_body).encode())
+                    self.end_chunks()
+                except Exception:
+                    pass
+            else:
+                try:
+                    self.send_error_json(504, "timeout_error", str(te))
+                except Exception:
+                    pass
+        except (BrokenPipeError, ConnectionResetError, socket.error):
+            return
+        finally:
+            if proc is not None:
+                kill_process_tree(proc)
 
 def check_server_health(port):
     try:
@@ -915,13 +1403,14 @@ def main():
         print(f"clhub bridge is already running and healthy on port {args.port}.")
         sys.exit(0)
 
-    # Initialize local bridge session auth token
-    get_or_create_bridge_token()
-
-    with open(pid_file, "w") as f:
-        f.write(str(os.getpid()))
-
     server = ThreadedHTTPServer(('127.0.0.1', args.port), ClagyHandler)
+    # Claim the listener before publishing its PID; a losing parallel launcher
+    # must not replace the live daemon's PID file.
+    get_or_create_bridge_token()
+    fd, tmp = tempfile.mkstemp(prefix=".bridge-pid-", dir=os.path.dirname(pid_file))
+    with os.fdopen(fd, "w") as f:
+        f.write(str(os.getpid()))
+    os.replace(tmp, pid_file)
     print(f"clhub bridge listening on http://127.0.0.1:{args.port}...")
     try:
         server.serve_forever()

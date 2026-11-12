@@ -1,0 +1,9 @@
+{
+  "timestamp": "2026-11-12T19:54:57.927423+00:00",
+  "base": "aa9c72bc41bcf4e3a89f57f9b448048123f377bd",
+  "files": {
+    "bridge.py": "6cca7db85d87bfed9a589b17d1e31d6ebd9ebda90a6dc85e4825b8297f7c8efe",
+    "clhub": "c4157f22dfe8dc7ab8ce2549af8cc3e1193585e1be2e1d9922309a504bd7650b"
+  },
+  "purpose": "Preserve pre-existing uncommitted changes before API-error repairs; no credentials or conversation material."
+}

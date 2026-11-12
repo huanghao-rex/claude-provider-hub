@@ -1,0 +1,7 @@
+{
+  "bridge.py": "9aff79f0dc5340b599739d52d0e982f6008cf28a8cea51a332bc6a2c3fc4429e",
+  "clhub": "ac9e2fabc7d018ae6f5fe6f1fb99f7006bc5a9ef2b9a91b7422939c1a089fea8",
+  "test_api_failures.py": "7ff091c49f8e1963eba8b491e240425d76df3da05380fddf9782126a3facbb03",
+  "test_cli_transport.py": "2f1052cf14005d3891ffa522a779610f5c5763bbb7a41d4bc7d2c8d42bb40a2f",
+  "test_launcher.py": "d98dc662becc266b64cabea92441d7486b6789caa8f293fad05e8d5865d45aee"
+}

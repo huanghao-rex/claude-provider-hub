@@ -1,0 +1,4 @@
+# Preserve original source snapshots, diffs and red-test receipts byte-for-byte.
+artifacts/api-error-20261112/*.before -whitespace
+artifacts/api-error-20261112/*.task.diff -whitespace
+artifacts/api-error-20261112/baseline-red.txt -whitespace
