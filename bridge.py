@@ -966,7 +966,10 @@ class ClagyHandler(BaseHTTPRequestHandler):
             self.log_message("AGY quota cooldown: model=%s remaining=%ss upstream=not_called", agy_model, blocked.retry_after)
             self.send_error_json(429, "rate_limit_error", str(blocked), blocked.retry_after, False)
             return
-        stream = req_data.get("stream", True)
+        # Anthropic Messages defaults to JSON. Auto-mode classifier calls omit
+        # stream; returning SSE makes the non-streaming SDK wait/retry instead
+        # of receiving the safety verdict. Main chat explicitly sends true.
+        stream = req_data.get("stream", False)
         
         prompt = format_anthropic_to_prompt(
             req_data.get("system"),
