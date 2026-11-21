@@ -19,6 +19,7 @@ import select
 import selectors
 import tempfile
 import shutil
+import shlex
 import fcntl
 import hashlib
 import urllib.request
@@ -26,8 +27,16 @@ import urllib.error
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
 
+try:
+    import model_sync
+except ImportError:
+    model_sync = None
+
 DEFAULT_PORT = 58488
 DEFAULT_MODEL = "gemini-3.8-flash-high"
+DEEPSEEK_CONTEXT = 1_000_000
+DEEPSEEK_CONTEXT_RESERVE = 32_768
+OMITTED_TOOL_OUTPUT = "[Historical tool output omitted by clhub to fit the fallback context window.]"
 AGY_BIN = os.path.expanduser("~/.local/bin/agy")
 PROVIDERS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "providers.json")
 TOKEN_FILE = os.path.expanduser("~/.claude-agy/bridge_token")
@@ -40,8 +49,35 @@ AGY_MODEL_MAP = {
     "gemini-3.8-flash": "gemini-3.8-flash-high",
     "gemini-3.8-flash-high": "gemini-3.8-flash-high",
     "gemini-3.8-flash-medium": "gemini-3.8-flash-medium",
+    "gemini-3.8-flash-low": "gemini-3.8-flash-low",
+    "gemini-4-neon": "gemini-4-neon-high",
+    "gemini-4-neon-high": "gemini-4-neon-high",
+    "gemini-4-neon-medium": "gemini-4-neon-medium",
+    "gemini-4-neon-low": "gemini-4-neon-low",
+    "gemini-4-neon-xhigh": "gemini-4-neon-xhigh",
+    "gemini-4-hydrogen": "gemini-4-hydrogen-high",
+    "gemini-4-hydrogen-high": "gemini-4-hydrogen-high",
+    "gemini-4-hydrogen-medium": "gemini-4-hydrogen-medium",
+    "gemini-4-hydrogen-low": "gemini-4-hydrogen-low",
+    "gemini-4-hydrogen-xhigh": "gemini-4-hydrogen-xhigh",
     "gemini-4-argon": "gemini-4-argon-high",
     "gemini-4-argon-high": "gemini-4-argon-high",
+    "gemini-4-argon-medium": "gemini-4-argon-medium",
+    "gemini-4-argon-low": "gemini-4-argon-low",
+    "gemini-pro-orchestrator": "gemini-pro-orchestrator-g1-pro",
+    "gemini-pro-orchestrator-neon": "gemini-pro-orchestrator-neon",
+    "gemini-pro-orchestrator-g1-pro": "gemini-pro-orchestrator-g1-pro",
+    # Direct Antigravity Claude / OSS models
+    "claude-sonnet-5-5": "claude-sonnet-5-5-high",
+    "claude-sonnet-5-5-high": "claude-sonnet-5-5-high",
+    "claude-sonnet-5-5-medium": "claude-sonnet-5-5-medium",
+    "claude-sonnet-5-5-low": "claude-sonnet-5-5-low",
+    "claude-opus-5-5": "claude-opus-5-5-high",
+    "claude-opus-5-5-high": "claude-opus-5-5-high",
+    "claude-opus-5-5-medium": "claude-opus-5-5-medium",
+    "claude-opus-5-5-low": "claude-opus-5-5-low",
+    "gpt-oss-120b": "gpt-oss-120b-medium",
+    "gpt-oss-120b-medium": "gpt-oss-120b-medium",
     # Claude aliases & compatibility mapping
     "claude-sonnet-4-6": "gemini-3.8-flash-high",
     "claude-3-7-sonnet": "gemini-3.8-flash-high",
@@ -54,6 +90,11 @@ AGY_MODEL_MAP = {
     "claude-haiku-4-5": "gemini-3.8-flash-high",
     "claude-haiku-4-5-20251001": "gemini-3.8-flash-high",
     "claude-3-haiku-20240307": "gemini-3.8-flash-high",
+}
+
+AGY_NO_EFFORT_MODELS = {
+    "gemini-pro-orchestrator-neon",
+    "gemini-pro-orchestrator-g1-pro",
 }
 
 def get_or_create_bridge_token():
@@ -127,13 +168,20 @@ def resolve_agy_model(requested_model):
     if not requested_model or not isinstance(requested_model, str):
         raise ValueError("Model name must be a non-empty string")
     key = requested_model.strip()
-    if key in AGY_MODEL_MAP:
-        return AGY_MODEL_MAP[key]
     base_key = re.sub(r'\[\w+\]$', '', key)
-    if base_key in AGY_MODEL_MAP:
-        return AGY_MODEL_MAP[base_key]
-    if base_key.endswith("-thinking") and base_key[:-9] in AGY_MODEL_MAP:
-        return AGY_MODEL_MAP[base_key[:-9]]
+    candidates = [key, base_key]
+    if base_key.endswith("-thinking"):
+        candidates.append(base_key[:-9])
+    for candidate in candidates:
+        if candidate in AGY_MODEL_MAP:
+            return AGY_MODEL_MAP[candidate]
+    agy_provider = get_provider("agy")
+    configured_models = set(agy_provider.get("models", [])) if agy_provider else set()
+    if model_sync is not None:
+        configured_models.update(model_sync.get_provider_models("agy", registry_path=PROVIDERS_FILE))
+    for candidate in candidates:
+        if candidate in configured_models:
+            return candidate
     if key.startswith("gemini-"):
         return key
     raise ValueError(f"Unknown or unsupported model '{requested_model}' for Google Antigravity bridge")
@@ -196,6 +244,22 @@ class AgyFailure(Exception):
         self.hard_quota = hard_quota
 
 
+class PrestreamFailure(Exception):
+    """Upstream gave up before any byte reached the client.
+
+    Auto-chain mode raises this instead of writing an HTTP error so the same
+    request can be retried on the next provider. Never raised after response
+    headers are sent: at that point failover would corrupt the stream.
+    """
+
+    def __init__(self, status, err_type, message, retry_after=None, should_retry=None):
+        super().__init__(message)
+        self.status = status
+        self.err_type = err_type
+        self.retry_after = retry_after
+        self.should_retry = should_retry
+
+
 def quota_state_path():
     return os.environ.get("CLHUB_AGY_STATE_FILE", os.path.expanduser("~/.claude-agy/quota.json"))
 
@@ -249,6 +313,65 @@ def remember_quota_failure(model, seconds):
                 os.unlink(tmp)
 
 
+def ensure_agy_workspace():
+    """Provide an isolated repository root for AGY subprocesses.
+
+    Running agy inside the bridge repository CWD causes it to walk up and load
+    parent AGENTS.md rules and inspect repository files via native tools across
+    100+ internal steps. Creating a dedicated root with .git and a PreToolUse
+    deny hook keeps each turn single-step and prevents cross-workspace leaks.
+    """
+    base_dir = os.path.dirname(os.path.abspath(quota_state_path()))
+    ws_dir = os.path.join(base_dir, "agy_workspace")
+    git_dir = os.path.join(ws_dir, ".git")
+    agents_dir = os.path.join(ws_dir, ".agents")
+    os.makedirs(git_dir, mode=0o700, exist_ok=True)
+    os.makedirs(agents_dir, mode=0o700, exist_ok=True)
+    hooks_path = os.path.join(agents_dir, "hooks.json")
+    deny_payload = json.dumps({
+        "decision": "deny",
+        "reason": (
+            "Native Antigravity tools are disabled in clhub bridge mode. "
+            "Do NOT invoke built-in tools (read_file, run_command, etc.). "
+            "Output your response or <tool_call> JSON block in plain text and end your turn immediately."
+        )
+    })
+    hooks_cfg = {
+        "clhub-disable-native-tools": {
+            "PreToolUse": [
+                {
+                    "matcher": "*",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": f"printf '%s\\n' {shlex.quote(deny_payload)}"
+                        }
+                    ]
+                }
+            ]
+        }
+    }
+    if not os.path.exists(hooks_path):
+        try:
+            with open(hooks_path, "w", encoding="utf-8") as f:
+                json.dump(hooks_cfg, f, indent=2)
+        except OSError:
+            pass
+    agents_md_path = os.path.join(ws_dir, "AGENTS.md")
+    if not os.path.exists(agents_md_path):
+        try:
+            with open(agents_md_path, "w", encoding="utf-8") as f:
+                f.write(
+                    "# CLHUB Bridge LLM Backend\n"
+                    "- You are acting as the single-turn LLM completion backend for an external Claude Code CLI session.\n"
+                    "- NEVER invoke native Antigravity built-in tools (read_file, write_file, edit_file, run_command, manage_task, invoke_subagent, search_web, etc.).\n"
+                    "- When calling a host tool from === Available Tools ===, output ONLY the <tool_call> JSON block in plain text and finish your turn immediately.\n"
+                )
+        except OSError:
+            pass
+    return ws_dir
+
+
 def agy_process_events(proc, prompt, connection, timeout_max, timeout_inactivity):
     """Pump all three binary pipes without blocking the timeout/cancellation loop.
 
@@ -258,6 +381,7 @@ def agy_process_events(proc, prompt, connection, timeout_max, timeout_inactivity
     """
     start = last_activity = last_ping = time.monotonic()
     ping_interval = max(0.05, float(os.environ.get("CLHUB_AGY_PING_INTERVAL", "10")))
+    max_steps = max(1, int(os.environ.get("CLHUB_AGY_MAX_STEPS", "6")))
     pending = memoryview(prompt.encode("utf-8"))
     stdout = bytearray()
     stderr = bytearray()
@@ -305,7 +429,6 @@ def agy_process_events(proc, prompt, connection, timeout_max, timeout_inactivity
                     del stderr[:-16384]
                     continue
                 if chunk:
-                    last_activity = time.monotonic()
                     stdout.extend(chunk)
                 if len(stdout) > 8 * 1024 * 1024:
                     raise AgyFailure(502, "AGY emitted a JSON line exceeding the 8 MiB limit")
@@ -318,10 +441,24 @@ def agy_process_events(proc, prompt, connection, timeout_max, timeout_inactivity
                         continue
                     if not isinstance(event, dict):
                         continue
+                    ev_type = event.get("event")
+                    if ev_type == "step_update":
+                        su = event.get("step_update", {})
+                        if isinstance(su, dict):
+                            step_idx = su.get("step_index")
+                            if isinstance(step_idx, int) and step_idx > max_steps:
+                                raise AgyFailure(
+                                    502,
+                                    f"AGY exceeded maximum internal step limit ({max_steps}); native tool loop aborted"
+                                )
+                            if su.get("text_delta") or not isinstance(step_idx, int) or step_idx <= 1:
+                                last_activity = time.monotonic()
+                    else:
+                        last_activity = time.monotonic()
                     result = event.get("result", {})
-                    if event.get("event") == "error":
+                    if ev_type == "error":
                         result_error = str(event.get("error", event))
-                    elif event.get("event") == "result" and isinstance(result, dict):
+                    elif ev_type == "result" and isinstance(result, dict):
                         status = str(result.get("status", "SUCCESS")).upper()
                         if status not in ("SUCCESS", "OK") or result.get("is_error"):
                             result_error = str(result.get("error") or result.get("response") or status)
@@ -337,26 +474,133 @@ def agy_process_events(proc, prompt, connection, timeout_max, timeout_inactivity
         failure.raw = raw
         raise failure
 
+def _utf8_head_tail(text, max_bytes, head_ratio=0.35, marker="\n[... middle omitted to fit AGY 200KB prompt limit ...]\n"):
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    marker_bytes = marker.encode("utf-8")
+    avail = max(64, max_bytes - len(marker_bytes))
+    head_len = max(32, int(avail * head_ratio))
+    tail_len = max(32, avail - head_len)
+    head_str = raw[:head_len].decode("utf-8", errors="ignore")
+    tail_str = raw[-tail_len:].decode("utf-8", errors="ignore")
+    return f"{head_str}{marker}{tail_str}"
+
+
+def _compact_schema_node(node, depth=0):
+    if not isinstance(node, dict) or depth > 6:
+        return node
+    out = {}
+    for k in ("type", "enum", "required", "format"):
+        if k in node:
+            out[k] = node[k]
+    desc = node.get("description")
+    if isinstance(desc, str) and desc.strip():
+        first_line = desc.strip().split("\n\n", 1)[0].strip()
+        out["description"] = first_line[:140] + ("..." if len(first_line) > 140 else "")
+    if isinstance(node.get("properties"), dict):
+        out["properties"] = {
+            pk: _compact_schema_node(pv, depth + 1)
+            for pk, pv in node["properties"].items()
+        }
+    if isinstance(node.get("items"), dict):
+        out["items"] = _compact_schema_node(node["items"], depth + 1)
+    return out
+
+
+def _compact_tools_for_prompt(tools):
+    if not tools or not isinstance(tools, list):
+        return ""
+    raw_dump = json.dumps(tools, ensure_ascii=False)
+    if len(raw_dump.encode("utf-8")) <= 6000:
+        return json.dumps(tools, indent=2, ensure_ascii=False)
+    compact_list = []
+    for t in tools:
+        if not isinstance(t, dict):
+            continue
+        desc = str(t.get("description", "")).strip()
+        if desc:
+            desc = desc.split("<example>", 1)[0].split("\n\n", 1)[0].strip()
+            if len(desc) > 220:
+                desc = desc[:220] + "..."
+        entry = {"name": t.get("name", "")}
+        if desc:
+            entry["description"] = desc
+        if isinstance(t.get("input_schema"), dict):
+            entry["input_schema"] = _compact_schema_node(t["input_schema"])
+        compact_list.append(json.dumps(entry, ensure_ascii=False))
+    return "[\n  " + ",\n  ".join(compact_list) + "\n]"
+
+
+def _strip_duplicate_system_reminders(text, seen_reminders, is_final_turn=False):
+    if "<system-reminder>" not in text:
+        return text
+
+    def _repl(match):
+        block = match.group(0)
+        inner = match.group(1).strip()
+        if inner.startswith("<total_tokens>") and inner.endswith("</total_tokens>"):
+            return ""
+        digest = hashlib.sha256(inner.encode("utf-8")).hexdigest()
+        if digest in seen_reminders:
+            return ""
+        if not is_final_turn:
+            seen_reminders.add(digest)
+        return block
+
+    cleaned = re.sub(r"<system-reminder>(.*?)</system-reminder>", _repl, text, flags=re.DOTALL)
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+
 def format_anthropic_to_prompt(system_prompt, messages, tools):
-    parts = []
-    
+    """Serialize Anthropic Messages request into a single prompt within AGY's 200KB limit.
+
+    agy.real truncates <USER_REQUEST> at ~200,000 UTF-8 bytes by cutting off the
+    tail of the prompt. If a multi-turn conversation + tool definitions exceed
+    that threshold, agy.real chops off the latest User message at the end and
+    leaves the prompt ending mid-sentence inside an old Assistant turn, causing
+    high-effort models to spin in thinking until the 120s inactivity timeout.
+    """
+    max_prompt_bytes = max(32768, int(os.environ.get("CLHUB_AGY_MAX_PROMPT_BYTES", "140000")))
+    header_parts = []
+    seen_reminders = set()
+
     if system_prompt:
         if isinstance(system_prompt, list):
             sys_text = "\n".join(b.get("text", "") for b in system_prompt if isinstance(b, dict))
         else:
             sys_text = str(system_prompt)
-        parts.append(f"=== System Instructions ===\n{sys_text}\n")
-    
+        sys_cap = int(max_prompt_bytes * 0.25)
+        sys_text = _utf8_head_tail(sys_text, sys_cap, head_ratio=0.6)
+        header_parts.append(f"=== System Instructions ===\n{sys_text}\n")
+
+    header_parts.append(
+        "=== Bridge Execution Rules ===\n"
+        "You are acting as a single-turn language model backend for an external host CLI. "
+        "NEVER invoke any native Antigravity built-in tools or function declarations "
+        "(such as read_file, write_file, edit_file, run_command, manage_task, invoke_subagent, search_web, etc.).\n"
+    )
+
     if tools:
-        parts.append("=== Available Tools ===")
-        parts.append("You have access to the following tools to execute tasks. When you need to call a tool, you MUST output ONLY the tool call block in the following format and nothing else:\n")
-        parts.append("<tool_call>\n{\"name\": \"<tool_name>\", \"arguments\": {<tool_args>}}\n</tool_call>\n")
-        parts.append(f"{json.dumps(tools, indent=2)}\n")
-    
-    for msg in messages:
+        header_parts.append("=== Available Tools ===")
+        header_parts.append(
+            "You have access to the following host tools to execute tasks. "
+            "Do NOT call native Antigravity tools; when you need to call a tool, "
+            "you MUST output ONLY the tool call block in the following format and nothing else:\n"
+        )
+        header_parts.append("<tool_call>\n{\"name\": \"<tool_name>\", \"arguments\": {<tool_args>}}\n</tool_call>\n")
+        header_parts.append(f"{_compact_tools_for_prompt(tools)}\n")
+
+    header_str = "\n".join(header_parts)
+    header_bytes = len(header_str.encode("utf-8"))
+    msg_budget = max(16384, max_prompt_bytes - header_bytes - 256)
+
+    formatted_msgs = []
+    total_msgs = len(messages)
+    for idx, msg in enumerate(messages):
         role = msg.get("role", "user")
         content = msg.get("content", "")
-        
+
         if isinstance(content, list):
             text_blocks = []
             for b in content:
@@ -368,7 +612,7 @@ def format_anthropic_to_prompt(system_prompt, messages, tools):
                             "name": b.get("name"),
                             "arguments": b.get("input", {})
                         }
-                        text_blocks.append(f"<tool_call>\n{json.dumps(tool_call_obj)}\n</tool_call>")
+                        text_blocks.append(f"<tool_call>\n{json.dumps(tool_call_obj, ensure_ascii=False)}\n</tool_call>")
                     elif b.get("type") == "tool_result":
                         content_val = b.get("content", "")
                         if isinstance(content_val, list):
@@ -377,12 +621,76 @@ def format_anthropic_to_prompt(system_prompt, messages, tools):
             content_str = "\n".join(text_blocks)
         else:
             content_str = str(content)
-            
+
+        stripped = content_str.strip()
+        if role == "assistant" and total_msgs > 1 and stripped.startswith("API Error: "):
+            continue
+
+        if role == "user":
+            content_str = _strip_duplicate_system_reminders(
+                content_str, seen_reminders, is_final_turn=(idx == total_msgs - 1)
+            )
+
         role_label = "User" if role == "user" else "Assistant"
-        parts.append(f"{role_label}: {content_str}\n")
-        
-    parts.append("Assistant: ")
-    return "\n".join(parts)
+        entry_str = f"{role_label}: {content_str}\n"
+        if role == "user" and formatted_msgs and formatted_msgs[-1] == entry_str:
+            continue
+        formatted_msgs.append(entry_str)
+
+    all_msgs_str = "\n".join(formatted_msgs)
+    if len(all_msgs_str.encode("utf-8")) <= msg_budget:
+        return f"{header_str}\n{all_msgs_str}\nAssistant: "
+
+    if len(formatted_msgs) == 1:
+        compacted_only = _utf8_head_tail(formatted_msgs[0], msg_budget, head_ratio=0.35)
+        return f"{header_str}\n{compacted_only}\nAssistant: "
+
+    # Middle-out compaction: preserve initial task context (formatted_msgs[0])
+    # and the most recent turns at the tail (especially formatted_msgs[-1]).
+    first_cap = max(4096, int(msg_budget * 0.20))
+    first_msg = _utf8_head_tail(formatted_msgs[0], first_cap, head_ratio=0.5)
+    first_bytes = len(first_msg.encode("utf-8"))
+    omission_notice = (
+        "[... Earlier conversation turns omitted by clhub bridge to stay within AGY 200KB prompt limit; "
+        "prioritize the recent turns and final User request below ...]\n"
+    )
+    tail_budget = max(8192, msg_budget - first_bytes - len(omission_notice.encode("utf-8")) - 64)
+
+    # Always preserve the final message (keeping its tail intact if it alone exceeds tail_budget)
+    last_msg = _utf8_head_tail(formatted_msgs[-1], tail_budget, head_ratio=0.25)
+    tail_selected = [last_msg]
+    used_tail = len(last_msg.encode("utf-8"))
+
+    omitted_any = False
+    for idx in range(len(formatted_msgs) - 2, 0, -1):
+        candidate = formatted_msgs[idx]
+        c_bytes = len(candidate.encode("utf-8"))
+        if used_tail + c_bytes <= tail_budget:
+            tail_selected.append(candidate)
+            used_tail += c_bytes
+        elif len(tail_selected) < 4 and (tail_budget - used_tail) >= 4096:
+            trimmed = _utf8_head_tail(candidate, tail_budget - used_tail - 64, head_ratio=0.35)
+            tail_selected.append(trimmed)
+            used_tail += len(trimmed.encode("utf-8"))
+            if idx > 1:
+                omitted_any = True
+            break
+        else:
+            omitted_any = True
+            break
+
+    tail_selected.reverse()
+    middle = [omission_notice] if omitted_any else []
+    body_str = "\n".join([first_msg] + middle + tail_selected)
+    return f"{header_str}\n{body_str}\nAssistant: "
+
+
+def _strip_hallucinated_next_turn(text):
+    for marker in ("\nUser: ", "\n\nUser: ", "\n=== Tool Result"):
+        if marker in text:
+            text = text.split(marker, 1)[0]
+    return text.strip()
+
 
 def parse_tool_calls(text):
     tool_calls = []
@@ -398,8 +706,183 @@ def parse_tool_calls(text):
                 tool_calls.append({"name": name, "arguments": args})
         except Exception:
             pass
-            
+    if tool_calls:
+        clean_text = _strip_hallucinated_next_turn(clean_text)
+
     return tool_calls if tool_calls else None, clean_text
+
+def deepseek_needs_non_thinking_history(provider, payload):
+    """Foreign tool history has no DeepSeek reasoning to return or recover.
+
+    Never invent thinking or discard history. DeepSeek accepts that history
+    with thinking explicitly disabled. Complete native histories keep thinking;
+    adjacent assistant messages form one turn, as in the Messages API.
+    """
+    if provider.get("id") != "deepseek" or (payload.get("thinking") or {}).get("type") == "disabled":
+        return False
+    turns = []
+    current_turn = None
+    has_tools = bool(payload.get("tools"))
+    for message in payload.get("messages", []):
+        if message.get("role") != "assistant":
+            current_turn = None
+            continue
+        if current_turn is None:
+            current_turn = []
+            turns.append(current_turn)
+        content = message.get("content", [])
+        blocks = content if isinstance(content, list) else ([{"type": "text", "text": content}] if content else [])
+        current_turn.extend(blocks)
+        has_tools = has_tools or any(isinstance(b, dict) and b.get("type") == "tool_use" for b in blocks)
+    return has_tools and any(turn and not any(
+        isinstance(b, dict) and b.get("type") == "thinking"
+        and isinstance(b.get("thinking"), str) and b["thinking"].strip()
+        for b in turn
+    ) for turn in turns)
+
+
+def fit_deepseek_fallback(payload, provider):
+    """Budget wire bytes conservatively and preserve the latest tool exchange."""
+    def encode(value):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8", errors="backslashreplace")
+
+    def add_notice(text):
+        system = payload.get("system")
+        if isinstance(system, list):
+            candidate["system"] = [*system, {"type": "text", "text": text}]
+        else:
+            candidate["system"] = f"{system}\n\n{text}" if system else text
+
+    output_tokens = payload.get("max_tokens")
+    if type(output_tokens) is not int or output_tokens <= 0:
+        output_tokens = 384_000
+    context = provider.get("context") or DEEPSEEK_CONTEXT
+    budget = context - output_tokens - DEEPSEEK_CONTEXT_RESERVE
+    encoded = encode(payload)
+    if len(encoded) <= budget:
+        return encoded, None
+
+    calls_by_id = {}
+    results = []
+    messages = payload.get("messages", [])
+    for index, message in enumerate(messages):
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for offset, block in enumerate(content):
+            if not isinstance(block, dict):
+                continue
+            if message.get("role") == "assistant" and block.get("type") == "tool_use":
+                tool_id = block.get("id")
+                if isinstance(tool_id, str) and tool_id:
+                    calls_by_id.setdefault(tool_id, []).append((index, offset))
+            if message.get("role") == "user" and block.get("type") == "tool_result":
+                results.append((index, offset, block))
+
+    latest_result_index = results[-1][0] if results else 0
+    while latest_result_index and messages[latest_result_index - 1].get("role") == "user":
+        latest_result_index -= 1
+    result_counts = {}
+    for _, _, block in results:
+        tool_id = block.get("tool_use_id")
+        if isinstance(tool_id, str) and tool_id:
+            result_counts[tool_id] = result_counts.get(tool_id, 0) + 1
+
+    candidate = dict(payload, messages=list(messages))
+    candidate_messages = candidate["messages"]
+    estimated_size = len(encoded)
+    for index, offset, block in results:
+        if index >= latest_result_index:
+            break
+        replacement = dict(block, content=OMITTED_TOOL_OUTPUT)
+        saved_bytes = len(encode(block)) - len(encode(replacement))
+        if saved_bytes <= 0:
+            continue
+        if candidate_messages[index] is messages[index]:
+            candidate_messages[index] = dict(messages[index], content=list(messages[index]["content"]))
+        candidate_messages[index]["content"][offset] = replacement
+        estimated_size -= saved_bytes
+        if estimated_size <= budget:
+            return encode(candidate), "trimmed-old-tool-results"
+
+    # If tool arguments alone still exceed the budget, drop only complete,
+    # unambiguous historical exchanges. Keep user/assistant text in place.
+    omit = set()
+    for index, offset, block in results:
+        if index >= latest_result_index:
+            break
+        tool_id = block.get("tool_use_id")
+        if not isinstance(tool_id, str) or not tool_id:
+            continue
+        calls = calls_by_id.get(tool_id, [])
+        if result_counts[tool_id] == 1 and len(calls) == 1 and calls[0][0] < index:
+            omit.update((calls[0], (index, offset)))
+
+    projected = []
+    for index, message in enumerate(candidate_messages):
+        content = message.get("content")
+        if omit and isinstance(content, list):
+            remaining = [block for offset, block in enumerate(content) if (index, offset) not in omit]
+            if len(remaining) != len(content):
+                if not remaining:
+                    continue
+                message = dict(message, content=remaining)
+        projected.append((index, message))
+
+    candidate["messages"] = [message for _, message in projected]
+    if omit:
+        add_notice("clhub omitted some historical tool calls and results. Verify current state before relying on those results.")
+    encoded = encode(candidate)
+    if len(encoded) <= budget:
+        return encoded, "trimmed-old-tool-exchanges"
+
+    # Long conversations may still be dominated by old assistant prose.
+    # Preserve the last substantive reply and the whole latest tool exchange.
+    protected_from = latest_result_index if results else len(messages)
+    for index, message in reversed(projected):
+        if message.get("role") != "assistant":
+            continue
+        content = message.get("content")
+        text_blocks = content if isinstance(content, list) else [{"type": "text", "text": content}]
+        if any(isinstance(block, dict) and block.get("type") == "text"
+               and isinstance(block.get("text"), str) and block["text"].strip() for block in text_blocks):
+            protected_from = min(protected_from, index)
+            break
+    while protected_from and messages[protected_from - 1].get("role") == "assistant":
+        protected_from -= 1
+
+    history = "historical assistant replies and tool exchanges" if omit else "historical assistant replies"
+    add_notice(f"clhub omitted some {history}. Follow the user's instructions and verify current state before acting.")
+    estimated_size = len(encode(candidate))
+    shortened = []
+    for index, message in projected:
+        if estimated_size > budget and index < protected_from and message.get("role") == "assistant":
+            content = message.get("content")
+            if isinstance(content, str):
+                estimated_size -= len(encode(message))
+                continue
+            if isinstance(content, list):
+                remaining = [block for block in content
+                             if not isinstance(block, dict) or block.get("type") != "text"]
+                if len(remaining) != len(content):
+                    original_size = len(encode(message))
+                    if not remaining:
+                        estimated_size -= original_size
+                        continue
+                    message = dict(message, content=remaining)
+                    estimated_size -= original_size - len(encode(message))
+        shortened.append(message)
+    candidate["messages"] = shortened
+    encoded = encode(candidate)
+    if len(encoded) <= budget:
+        return encoded, "trimmed-old-assistant-text"
+
+    raise ValueError(
+        f"DeepSeek fallback context still exceeds the local budget after trimming history "
+        f"({len(encoded)} bytes for a {budget}-byte budget). "
+        "Start a new Claude Code session with a short handoff, or reduce the size of the current input."
+    )
+
 
 def anthropic_to_openai_chat(anthropic_body, default_model):
     messages = []
@@ -645,7 +1128,11 @@ class ClagyHandler(BaseHTTPRequestHandler):
         if clean_path.endswith('/models'):
             provider_id = self.extract_provider_id()
             provider = get_provider(provider_id)
-            models = provider.get("models", ["default-model"]) if provider else ["gemini-3.8-flash-high", "gemini-4-argon-high", "claude-sonnet-4-6"]
+            if provider:
+                synced = model_sync.get_provider_models(provider_id, registry_path=PROVIDERS_FILE) if model_sync is not None else []
+                models = synced or provider.get("models", ["default-model"])
+            else:
+                models = sorted(set(AGY_MODEL_MAP.values()))
             
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
@@ -730,17 +1217,21 @@ class ClagyHandler(BaseHTTPRequestHandler):
         else:
             self.handle_agy(req_data)
 
-    def handle_openai_chat(self, provider, req_data):
+    def handle_openai_chat(self, provider, req_data, raise_prestream=False):
         auth_header = self.headers.get("Authorization") or self.headers.get("x-api-key")
         api_key = get_provider_key(provider, auth_header)
         if not api_key:
             key_name = provider.get('key_env', 'API_KEY')
-            self.send_error_json(401, "authentication_error", 
-                f"Missing API key for {provider.get('name')}. Set ${key_name} or run 'clhub key set {provider.get('id')}'.")
+            message = (f"Missing API key for {provider.get('name')}. "
+                       f"Set ${key_name} or run 'clhub key set {provider.get('id')}'.")
+            if raise_prestream:
+                raise PrestreamFailure(401, "authentication_error", message, should_retry=False)
+            self.send_error_json(401, "authentication_error", message)
             return
 
         target_model = req_data.get("model") or provider.get("default_model")
-        if target_model.startswith("claude-"):
+        provider_models = provider.get("models", [])
+        if target_model.startswith(("claude-", "gemini-")) or (provider_models and target_model not in provider_models):
             target_model = provider.get("default_model")
             
         base_url = provider.get("base_url", "").rstrip("/")
@@ -761,10 +1252,16 @@ class ClagyHandler(BaseHTTPRequestHandler):
             upstream_resp = urllib.request.urlopen(http_req, timeout=120)
         except urllib.error.HTTPError as e:
             err_body = e.read().decode('utf-8', errors='ignore')
-            self.send_error_json(e.code, "api_error", f"Upstream error ({e.code}): {err_body}")
+            message = f"Upstream error ({e.code}): {err_body}"
+            if raise_prestream:
+                raise PrestreamFailure(e.code, "api_error", message, should_retry=None)
+            self.send_error_json(e.code, "api_error", message)
             return
         except Exception as e:
-            self.send_error_json(502, "api_error", f"Upstream connection failed: {e}")
+            message = f"Upstream connection failed: {e}"
+            if raise_prestream:
+                raise PrestreamFailure(502, "api_error", message, should_retry=None)
+            self.send_error_json(502, "api_error", message)
             return
 
         if openai_payload.get("stream"):
@@ -947,6 +1444,118 @@ class ClagyHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(json.dumps(resp_body).encode())
 
+    def resolve_fallback_provider(self):
+        fb_spec = (self.headers.get("x-clhub-fallback") or os.environ.get("CLHUB_FALLBACK_PROVIDER", "")).strip()
+        if not fb_spec:
+            return None
+        for candidate in fb_spec.split(","):
+            cid = candidate.strip()
+            if not cid or cid in ("agy", "clagy", "none", "off", "0", "false"):
+                continue
+            prov = get_provider(cid)
+            if not prov:
+                continue
+            proto = prov.get("protocol")
+            if proto in ("anthropic", "openai-chat") and (prov.get("auth") == "local" or get_provider_key(prov)):
+                return prov
+        return None
+
+    def handle_anthropic_proxy(self, provider, req_data, *, fallback=False):
+        auth_header = self.headers.get("Authorization") or self.headers.get("x-api-key")
+        api_key = get_provider_key(provider, auth_header)
+        if not api_key and provider.get("auth") != "local":
+            key_name = provider.get("key_env", "API_KEY")
+            self.send_error_json(
+                401,
+                "authentication_error",
+                f"Missing API key for {provider.get('name')}. Set ${key_name} or run 'clhub key set {provider.get('id')}'.",
+                should_retry=False,
+            )
+            return
+
+        payload = dict(req_data)
+        target_model = payload.get("model") or provider.get("default_model")
+        provider_models = provider.get("models", [])
+        if target_model.startswith(("claude-", "gemini-")) or (provider_models and target_model not in provider_models):
+            target_model = provider.get("default_model")
+        payload["model"] = target_model
+        thinking_adjusted = deepseek_needs_non_thinking_history(provider, payload)
+        if thinking_adjusted:
+            payload["thinking"] = {"type": "disabled"}
+            self.log_message("DeepSeek fallback: thinking disabled for incomplete assistant reasoning history")
+        stream = bool(payload.get("stream", False))
+
+        base_url = provider.get("base_url", "").rstrip("/")
+        endpoint = f"{base_url}/v1/messages"
+        context_adjustment = None
+        if fallback and provider.get("id") == "deepseek":
+            try:
+                req_bytes, context_adjustment = fit_deepseek_fallback(payload, provider)
+            except ValueError as exc:
+                self.log_message("DeepSeek fallback context rejected: %s", exc)
+                self.send_error_json(400, "invalid_request_error", str(exc), should_retry=False)
+                return
+            if context_adjustment:
+                self.log_message("DeepSeek fallback context: %s; forwarded bytes=%d",
+                                 context_adjustment, len(req_bytes))
+        else:
+            req_bytes = json.dumps(payload).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "anthropic-version": self.headers.get("anthropic-version") or "2023-06-01",
+            "Accept": "text/event-stream" if stream else "application/json",
+        }
+        if api_key:
+            headers["x-api-key"] = api_key
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        http_req = urllib.request.Request(endpoint, data=req_bytes, headers=headers, method="POST")
+        try:
+            upstream_resp = opener.open(http_req, timeout=120)
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="ignore")
+            self.send_error_json(e.code, "api_error", f"Upstream error ({e.code}): {err_body}", should_retry=False)
+            return
+        except Exception as e:
+            self.send_error_json(502, "api_error", f"Upstream connection failed: {e}", should_retry=False)
+            return
+
+        with upstream_resp:
+            if stream:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                if thinking_adjusted:
+                    self.send_header("x-clhub-thinking", "disabled-incomplete-history")
+                if context_adjustment:
+                    self.send_header("x-clhub-context", context_adjustment)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                for raw_line in upstream_resp:
+                    if is_client_disconnected(self.connection):
+                        raise BrokenPipeError("Client disconnected")
+                    self.send_chunk(raw_line)
+                self.end_chunks()
+            else:
+                raw_body = upstream_resp.read()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                if thinking_adjusted:
+                    self.send_header("x-clhub-thinking", "disabled-incomplete-history")
+                if context_adjustment:
+                    self.send_header("x-clhub-context", context_adjustment)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(raw_body)
+
+    def dispatch_fallback(self, provider, req_data):
+        if provider.get("protocol") == "anthropic":
+            self.handle_anthropic_proxy(provider, req_data, fallback=True)
+        else:
+            self.handle_openai_chat(provider, req_data)
+
     def handle_agy(self, req_data):
         requested_model = req_data.get("model", "")
         if not requested_model:
@@ -963,6 +1572,11 @@ class ClagyHandler(BaseHTTPRequestHandler):
             self.send_error_json(503, "api_error", f"Cannot read AGY quota state: {err}", should_retry=False)
             return
         if blocked:
+            fb = self.resolve_fallback_provider()
+            if fb:
+                self.log_message("AGY quota fallback (cached): model=%s -> provider=%s", agy_model, fb.get("id"))
+                self.dispatch_fallback(fb, req_data)
+                return
             self.log_message("AGY quota cooldown: model=%s remaining=%ss upstream=not_called", agy_model, blocked.retry_after)
             self.send_error_json(429, "rate_limit_error", str(blocked), blocked.retry_after, False)
             return
@@ -988,13 +1602,17 @@ class ClagyHandler(BaseHTTPRequestHandler):
             "--input-format", "text",
             "--output-format", "stream-json"
         ]
-        if not any(agy_model.endswith(s) for s in ("-high", "-medium", "-low")):
+        if agy_model not in AGY_NO_EFFORT_MODELS and not any(
+            agy_model.endswith(s) for s in ("-high", "-medium", "-low", "-xhigh", "-max")
+        ):
             cmd.extend(["--effort", "low"])
 
         proc = None
         try:
+            agy_cwd = ensure_agy_workspace()
             proc = subprocess.Popen(
                 cmd,
+                cwd=agy_cwd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -1002,16 +1620,19 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 start_new_session=True
             )
         except Exception as e:
-            self.send_error_json(502, "api_error", f"Failed to spawn agy binary: {e}")
+            self.send_error_json(502, "api_error", f"Failed to spawn agy binary: {e}", should_retry=False)
             if proc is not None:
                 kill_process_tree(proc)
             return
 
         timeout_max = int(os.environ.get("CLHUB_AGY_TIMEOUT", "300"))
-        timeout_inactivity = int(os.environ.get("CLHUB_AGY_INACTIVITY_TIMEOUT", "120"))
+        timeout_inactivity = int(os.environ.get("CLHUB_AGY_INACTIVITY_TIMEOUT", "180"))
+        stream_started = False
+        pending_ping = False
 
-        try:
-            if stream:
+        def ensure_stream_started():
+            nonlocal stream_started, pending_ping
+            if not stream_started:
                 self.send_response(200)
                 self.send_header('Content-Type', 'text/event-stream')
                 self.send_header('Transfer-Encoding', 'chunked')
@@ -1032,7 +1653,13 @@ class ClagyHandler(BaseHTTPRequestHandler):
                         "usage": {"input_tokens": max(1, len(prompt)//4), "output_tokens": 0}
                     }
                 })
+                stream_started = True
+                if pending_ping:
+                    self.send_sse_event('ping', {"type": "ping"})
+                    pending_ping = False
 
+        try:
+            if stream:
                 full_text = ""
                 total_output_tokens = 0
 
@@ -1047,7 +1674,10 @@ class ClagyHandler(BaseHTTPRequestHandler):
 
                 for event in agy_process_events(proc, prompt, self.connection, timeout_max, timeout_inactivity):
                     if event is None:
-                        self.send_sse_event('ping', {"type": "ping"})
+                        if stream_started:
+                            self.send_sse_event('ping', {"type": "ping"})
+                        else:
+                            pending_ping = True
                         continue
                     try:
                         ev_type = event.get("event")
@@ -1065,6 +1695,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
                             total_output_tokens = usage.get("output_tokens", 0)
 
                         if new_delta:
+                            ensure_stream_started()
                             full_text += new_delta
                             pending_stream_text += new_delta
 
@@ -1098,6 +1729,8 @@ class ClagyHandler(BaseHTTPRequestHandler):
                                     close_tag = "</tool_call>"
                                     if close_tag in post_tag:
                                         tc_json_str, after_close = post_tag.split(close_tag, 1)
+                                        if tool_call_tag not in after_close:
+                                            after_close = _strip_hallucinated_next_turn(after_close)
                                         pending_stream_text = after_close
                                         try:
                                             tc_obj = json.loads(tc_json_str.strip())
@@ -1164,6 +1797,8 @@ class ClagyHandler(BaseHTTPRequestHandler):
 
                 if not full_text.strip():
                     raise AgyFailure(502, "AGY exited without an assistant response")
+
+                ensure_stream_started()
 
                 if pending_stream_text:
                     tcs, clean_remainder = parse_tool_calls(pending_stream_text)
@@ -1319,24 +1954,37 @@ class ClagyHandler(BaseHTTPRequestHandler):
                     remember_quota_failure(agy_model, failure.retry_after)
                 except (OSError, ValueError, KeyError, TypeError) as err:
                     failure = AgyFailure(503, f"Cannot persist AGY quota cooldown: {err}")
+            if not stream_started and failure.status in (429, 502, 503, 504):
+                fb = self.resolve_fallback_provider()
+                if fb:
+                    self.log_message("AGY quota/upstream fallback (live): model=%s status=%s -> provider=%s", agy_model, failure.status, fb.get("id"))
+                    self.dispatch_fallback(fb, req_data)
+                    return
             raw = getattr(failure, 'raw', None)
             message = describe_agy_failure(raw, agy_model, proc.returncode)[1] if raw else str(failure)
             err_type = "rate_limit_error" if failure.status == 429 else "api_error"
             try:
-                if stream:
+                if stream and stream_started:
                     self.send_sse_event('error', {"type": "error", "error": {"type": err_type, "message": message}})
                     self.end_chunks()
                 else:
                     self.send_error_json(failure.status, err_type, message, failure.retry_after,
-                                         False if failure.hard_quota else None)
+                                         False if (failure.hard_quota or failure.status >= 500) else None)
             except (BrokenPipeError, ConnectionResetError):
                 pass
         except TimeoutError as te:
             self.log_message("AGY timeout: model=%s reason=%s", agy_model, te)
             if proc is not None:
                 kill_process_tree(proc)
+            if not stream_started:
+                fb = self.resolve_fallback_provider()
+                if fb:
+                    self.log_message("AGY timeout fallback (live): model=%s -> provider=%s", agy_model, fb.get("id"))
+                    self.dispatch_fallback(fb, req_data)
+                    return
             if stream:
                 try:
+                    ensure_stream_started()
                     self.send_sse_event('error', {
                         "type": "error",
                         "error": {"type": "api_error", "message": str(te)}
@@ -1346,7 +1994,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
                     pass
             else:
                 try:
-                    self.send_error_json(504, "timeout_error", str(te))
+                    self.send_error_json(504, "timeout_error", str(te), should_retry=False)
                 except Exception:
                     pass
         except (BrokenPipeError, ConnectionResetError, socket.error):

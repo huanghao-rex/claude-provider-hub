@@ -45,11 +45,10 @@ class Launcher(unittest.TestCase):
             self.assertEqual((Path(tmp) / '.claude.json.bak').read_text(), before)
 
     def test_settings_preserve_chosen_model_and_hooks(self):
-        code = embedded('if [ "$ID" = "agy" ]; then\n  python3 - "$PROFILE" << \'EOF\'')
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'settings.json'
             path.write_text(json.dumps({'model':'gemini-4-argon-high','hooks':{'keep':[]}}))
-            result = subprocess.run([sys.executable, '-c', code, tmp], capture_output=True)
+            result = subprocess.run([sys.executable, str(ROOT / 'model_sync.py'), 'picker', tmp, 'agy'], capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             data = json.loads(path.read_text())
             self.assertEqual(data['model'], 'gemini-4-argon-high')

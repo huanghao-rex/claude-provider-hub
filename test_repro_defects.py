@@ -298,15 +298,22 @@ time.sleep(30)
 
 def main():
     print("=== STARTING CLHUB BRIDGE DEFECT VERIFICATION SUITE ===")
-    server = start_test_server()
-    try:
-        test_streaming_tool_call()
-        test_client_disconnect_cleanup()
-        test_timeout_handling()
-        print("\n🎉 ALL 3 DEFECT VERIFICATION TESTS PASSED PERFECTLY!")
-    finally:
-        server.shutdown()
-        server.server_close()
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        orig_state = os.environ.get("CLHUB_AGY_STATE_FILE")
+        os.environ["CLHUB_AGY_STATE_FILE"] = os.path.join(tmp_dir, "quota.json")
+        server = start_test_server()
+        try:
+            test_streaming_tool_call()
+            test_client_disconnect_cleanup()
+            test_timeout_handling()
+            print("\n🎉 ALL 3 DEFECT VERIFICATION TESTS PASSED PERFECTLY!")
+        finally:
+            server.shutdown()
+            server.server_close()
+            if orig_state is not None:
+                os.environ["CLHUB_AGY_STATE_FILE"] = orig_state
+            else:
+                os.environ.pop("CLHUB_AGY_STATE_FILE", None)
 
 if __name__ == "__main__":
     main()

@@ -28,16 +28,21 @@ INVOKED="$(basename "$0")"
 
 ensure_bridge() {
   TOKEN_FILE="$HOME/.claude-agy/bridge_token"
+  local spawned_pid=""
   if ! /usr/bin/nc -z 127.0.0.1 "$BRIDGE_PORT" 2>/dev/null; then
     mkdir -p "$HOME/.claude-agy"
     chmod 700 "$HOME/.claude-agy" 2>/dev/null || true
-    nohup python3 "$BRIDGE_SCRIPT" --port "$BRIDGE_PORT" >> "$HOME/.claude-agy/bridge.log" 2>&1 &
+    CLHUB_FALLBACK_PROVIDER="${CLHUB_FALLBACK_PROVIDER:-deepseek}" nohup python3 "$BRIDGE_SCRIPT" --port "$BRIDGE_PORT" >> "$HOME/.claude-agy/bridge.log" 2>&1 &
+    spawned_pid="$!"
     for _ in {1..30}; do
       if /usr/bin/nc -z 127.0.0.1 "$BRIDGE_PORT" 2>/dev/null; then break; fi
       sleep 0.1
     done
   fi
   if ! /usr/bin/nc -z 127.0.0.1 "$BRIDGE_PORT" 2>/dev/null; then
+    if [ -n "$spawned_pid" ]; then
+      kill "$spawned_pid" 2>/dev/null || true
+    fi
     echo "clhub: failed to start background bridge on 127.0.0.1:$BRIDGE_PORT" >&2
     exit 1
   fi
@@ -105,7 +110,8 @@ print("Usage:")
 print("  clhub <provider> [claude args...]    # Run with specific provider")
 print("  <alias> [claude args...]             # Run directly via alias (e.g. clds, clcd, clqw, clagy)")
 print("  clhub key set <provider>             # Configure API key for provider")
-print("  clhub check <provider>               # Run connectivity probe on provider\n")
+print("  clhub check <provider>               # Run connectivity probe on provider")
+print("  clhub sync-models [provider|all]     # Sync live model lists into local cache\n")
 EOF
 }
 
@@ -137,6 +143,9 @@ cmd_key_set() {
 
 cmd_check() {
   local p_id="${1:-agy}"
+  if [ "$p_id" = "agy" ] || [ "$p_id" = "clagy" ]; then
+    ensure_bridge
+  fi
   echo "Checking provider '$p_id'..."
   python3 - "$REGISTRY" "$p_id" << 'EOF'
 import json, os, sys, urllib.request
@@ -255,6 +264,7 @@ case "$INVOKED" in
           if [ "${1:-}" = "set" ]; then shift; cmd_key_set "${1:-}"; exit 0; fi
           echo "Usage: clhub key set <provider>" >&2; exit 1 ;;
         check) shift; cmd_check "${1:-agy}"; exit 0 ;;
+        sync-models) shift; python3 "$DIR/model_sync.py" sync "$@"; exit 0 ;;
         doctor) cmd_list; exit 0 ;;
         run) shift; TARGET_PROVIDER="${1:-agy}"; shift ;;
         agy|codex|deepseek|grok|zai|qwen|kimi|mimo|minimax|ollama)
@@ -337,53 +347,14 @@ with os.fdopen(fd, 'w') as lock:
             if os.path.exists(tmp): os.unlink(tmp)
 EOF
 
+# Auto-sync live model list (TTL-cached, non-blocking fallback)
+if [ "${CLHUB_AUTO_SYNC_MODELS:-1}" = "1" ] && [ -f "$DIR/model_sync.py" ]; then
+  python3 "$DIR/model_sync.py" sync "$ID" --quiet 2>/dev/null || true
+fi
+
 # Initialize modelPicker for Google Antigravity (agy) profile in settings.json
-if [ "$ID" = "agy" ]; then
-  python3 - "$PROFILE" << 'EOF'
-import json, os, sys, tempfile, shutil, fcntl
-profile_dir = sys.argv[1]
-settings_path = os.path.join(profile_dir, 'settings.json')
-
-model_picker = {
-    "replaceBuiltInOptions": True,
-    "options": [
-        {
-            "model": "gemini-3.8-flash-high",
-            "label": "Gemini 3.8 Flash (High)",
-            "description": "Google Antigravity Flash 主力模型（快速响应/日常编程）",
-            "behavesAs": "claude-sonnet-4-6"
-        },
-        {
-            "model": "gemini-4-argon-high",
-            "label": "Gemini 4 Argon (High)",
-            "description": "Google Antigravity Argon 深度思考模型（高难度/复杂架构）",
-            "behavesAs": "claude-opus-4-6"
-        }
-    ]
-}
-
-fd = os.open(settings_path + '.lock', os.O_CREAT | os.O_RDWR, 0o600)
-with os.fdopen(fd, 'w') as lock:
-    fcntl.flock(lock, fcntl.LOCK_EX)
-    try:
-        with open(settings_path, encoding='utf-8') as f: settings = json.load(f)
-    except FileNotFoundError:
-        settings = {}
-    if settings.get("modelPicker") != model_picker or not settings.get("model"):
-        settings["modelPicker"] = model_picker
-        settings["model"] = settings.get("model") or "gemini-3.8-flash-high"
-        if os.path.exists(settings_path):
-            shutil.copy2(settings_path, settings_path + '.bak')
-        fd, tmp_path = tempfile.mkstemp(prefix='.settings-', dir=profile_dir)
-        try:
-            with os.fdopen(fd, 'w', encoding='utf-8') as f:
-                json.dump(settings, f, indent=2)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp_path, settings_path)
-        finally:
-            if os.path.exists(tmp_path): os.unlink(tmp_path)
-EOF
+if [ "$ID" = "agy" ] && [ -f "$DIR/model_sync.py" ]; then
+  python3 "$DIR/model_sync.py" picker "$PROFILE" agy 2>/dev/null || true
 fi
 
 # Find API key if required
@@ -443,6 +414,12 @@ if [ "$ID" = "codex" ] && [ "$AUTH_TYPE" = "subscription" ]; then
   CLHUB_REAL=$(python3 -c "import os, sys; print(os.path.realpath(sys.argv[1]))" "${BASH_SOURCE[0]}" 2>/dev/null || true)
 
   if [ -n "$CLCD_BIN" ] && [ -n "$CLCD_REAL" ] && [ "$CLCD_REAL" != "$CLHUB_REAL" ]; then
+    if [ -z "${CLCD_MODEL:-}" ] && [ -f "$DIR/model_sync.py" ]; then
+      SYNCED_CODEX_MODEL=$(python3 "$DIR/model_sync.py" default codex 2>/dev/null || true)
+      if [ -n "$SYNCED_CODEX_MODEL" ]; then
+        export CLCD_MODEL="$SYNCED_CODEX_MODEL"
+      fi
+    fi
     exec clcd "$@"
   else
     echo "clhub error: no independent Codex subscription bridge ('clcd') installed." >&2
@@ -452,16 +429,15 @@ if [ "$ID" = "codex" ] && [ "$AUTH_TYPE" = "subscription" ]; then
 elif [ "$PROTOCOL" = "local-process" ]; then
   # Local Google Antigravity bridge
   ensure_bridge
-  FLASH_MODEL="gemini-3.8-flash-high"
-  ARGON_MODEL="gemini-4-argon-high"
+  HYDROGEN_MODEL="gemini-4-hydrogen-xhigh"
   FAST_MODEL="gemini-3.8-flash-high"
   export ANTHROPIC_BASE_URL="http://127.0.0.1:$BRIDGE_PORT"
   export ANTHROPIC_AUTH_TOKEN="${BRIDGE_TOKEN:-clhub-local-auth}"
-  export ANTHROPIC_DEFAULT_SONNET_MODEL="$FLASH_MODEL"
-  export ANTHROPIC_DEFAULT_OPUS_MODEL="$ARGON_MODEL"
+  export ANTHROPIC_DEFAULT_SONNET_MODEL="$HYDROGEN_MODEL"
+  export ANTHROPIC_DEFAULT_OPUS_MODEL="$HYDROGEN_MODEL"
   export ANTHROPIC_DEFAULT_HAIKU_MODEL="$FAST_MODEL"
-  export CLAUDE_CODE_SUBAGENT_MODEL="$FLASH_MODEL"
-  USER_MODEL="${CLHUB_MODEL:-${CLAGY_MODEL:-$FLASH_MODEL}}"
+  export CLAUDE_CODE_SUBAGENT_MODEL="$HYDROGEN_MODEL"
+  USER_MODEL="${CLHUB_MODEL:-${CLAGY_MODEL:-$HYDROGEN_MODEL}}"
   export ANTHROPIC_MODEL="$USER_MODEL"
   run_claude "$@"
 elif [ "$PROTOCOL" = "anthropic" ]; then

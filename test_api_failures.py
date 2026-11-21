@@ -174,6 +174,175 @@ class ApiFailures(unittest.TestCase):
             try: os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError: pass
 
+    def test_agy_runs_in_isolated_workspace_with_deny_hook(self):
+        self.executable('import os,sys,json\nsys.stdin.read()\nprint(json.dumps({"event":"result","result":{"status":"SUCCESS","response":os.getcwd()}}),flush=True)\n')
+        status, _, body = self.request()
+        self.assertEqual(status, 200, body)
+        cwd = json.loads(body)["content"][0]["text"]
+        self.assertEqual(Path(cwd).resolve(), (self.root / "agy_workspace").resolve())
+        self.assertTrue((Path(cwd) / ".git").is_dir())
+        hooks = json.loads((Path(cwd) / ".agents" / "hooks.json").read_text())
+        self.assertIn("clhub-disable-native-tools", hooks)
+
+    def test_runaway_internal_tool_steps_abort_immediately(self):
+        self.executable('import sys,json,time\nsys.stdin.read()\nfor i in range(1, 20):\n print(json.dumps({"event":"step_update","step_update":{"step_index":i}}),flush=True)\ntime.sleep(5)\n')
+        start = time.monotonic()
+        status, headers, body = self.request(stream=True)
+        self.assertLess(time.monotonic() - start, 1.5, body)
+        self.assertEqual(status, 502, body)
+        self.assertEqual(headers.get("x-should-retry"), "false")
+        self.assertIn("maximum internal step limit", body)
+
+    def test_empty_tool_step_updates_do_not_reset_inactivity_timeout(self):
+        self.executable('import sys,json,time\nsys.stdin.read()\nfor _ in range(6):\n time.sleep(0.25)\n print(json.dumps({"event":"step_update","step_update":{"step_index":2}}),flush=True)\n')
+        start = time.monotonic()
+        status, headers, body = self.request()
+        self.assertLess(time.monotonic() - start, 1.8, body)
+        self.assertEqual(status, 504, body)
+        self.assertEqual(headers.get("x-should-retry"), "false")
+
+    def test_prestream_quota_failure_returns_http_429_without_sse_wrapper(self):
+        self.executable('import sys,json\nsys.stdin.read()\nsys.stderr.write("AGY_ERROR: "+json.dumps({"error_code":429,"short_error":"Individual quota reached. Resets in 2h."}))\nsys.exit(3)\n')
+        status, headers, body = self.request(stream=True)
+        self.assertEqual(status, 429, body)
+        self.assertEqual(headers.get("x-should-retry"), "false")
+
+    def test_fallback_provider_handles_quota_exhaustion(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        received_models = []
+        class FallbackHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", 0))
+                payload = json.loads(self.rfile.read(length))
+                received_models.append(payload.get("model"))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({
+                    "id": "msg_fb",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": payload.get("model"),
+                    "content": [{"type": "text", "text": "FALLBACK_OK"}],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 5, "output_tokens": 2}
+                }).encode())
+            def log_message(self, *args): pass
+
+        fb_server = HTTPServer(("127.0.0.1", 0), FallbackHandler)
+        fb_thread = threading.Thread(target=fb_server.serve_forever, daemon=True)
+        fb_thread.start()
+        try:
+            self.executable('import sys,json\nsys.stdin.read()\nsys.stderr.write("AGY_ERROR: "+json.dumps({"error_code":429,"short_error":"Individual quota reached. Resets in 2h."}))\nsys.exit(3)\n')
+            fake_prov = {
+                "id": "mock-fb",
+                "name": "Mock Fallback",
+                "protocol": "anthropic",
+                "auth": "local",
+                "base_url": f"http://127.0.0.1:{fb_server.server_port}",
+                "default_model": "mock-chat",
+                "models": ["mock-chat"]
+            }
+            with patch.dict(os.environ, {"CLHUB_FALLBACK_PROVIDER": "mock-fb"}), \
+                 patch.object(bridge, "get_provider", side_effect=lambda pid: fake_prov if pid == "mock-fb" else None):
+                status, _, body = self.request(stream=False, model="gemini-3.8-flash-high")
+                self.assertEqual(status, 200, body)
+                self.assertEqual(json.loads(body)["content"][0]["text"], "FALLBACK_OK")
+                self.assertEqual(received_models, ["mock-chat"])
+        finally:
+            fb_server.shutdown()
+            fb_server.server_close()
+            fb_thread.join()
+
+    def test_oversized_history_and_tools_compact_without_losing_latest_user_turn(self):
+        tools = [
+            {
+                "name": f"Tool_{i}",
+                "description": ("Verbose tool manual " * 300) + "\n\n<example>\nIgnore example\n</example>",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"arg": {"type": "string", "description": "Verbose property doc " * 100}},
+                    "required": ["arg"],
+                },
+            }
+            for i in range(18)
+        ]
+        messages = [{"role": "user", "content": "<system-reminder>SHARED_REMINDER</system-reminder>\nINITIAL_SESSION_ANCHOR"}]
+        for i in range(40):
+            messages.append({"role": "assistant", "content": f"Step {i} report: " + ("analysis_block " * 700)})
+            messages.append({"role": "user", "content": f"<system-reminder>SHARED_REMINDER</system-reminder>\nProceed with step {i}"})
+        messages.append({"role": "user", "content": "FINAL_USER_INSTRUCTION_MUST_SURVIVE"})
+        messages.append({"role": "assistant", "content": "API Error: 504 Subprocess inactive for more than 120s."})
+        messages.append({"role": "user", "content": "FINAL_USER_INSTRUCTION_MUST_SURVIVE"})
+
+        prompt = bridge.format_anthropic_to_prompt("System instructions " * 400, messages, tools)
+        utf8_bytes = prompt.encode("utf-8")
+        self.assertLessEqual(len(utf8_bytes), 145000)
+        self.assertIn("INITIAL_SESSION_ANCHOR", prompt)
+        self.assertIn("FINAL_USER_INSTRUCTION_MUST_SURVIVE", prompt[-300:])
+        self.assertEqual(prompt.count("FINAL_USER_INSTRUCTION_MUST_SURVIVE"), 1)
+        self.assertNotIn("API Error: 504", prompt)
+        self.assertEqual(prompt.count("SHARED_REMINDER"), 1)
+
+    def test_fallback_provider_handles_prestream_inactivity_timeout(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        received_models = []
+        class FallbackHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", 0))
+                payload = json.loads(self.rfile.read(length))
+                received_models.append(payload.get("model"))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({
+                    "id": "msg_fb_timeout",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": payload.get("model"),
+                    "content": [{"type": "text", "text": "TIMEOUT_FALLBACK_OK"}],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 5, "output_tokens": 2}
+                }).encode())
+            def log_message(self, *args): pass
+
+        fb_server = HTTPServer(("127.0.0.1", 0), FallbackHandler)
+        fb_thread = threading.Thread(target=fb_server.serve_forever, daemon=True)
+        fb_thread.start()
+        try:
+            self.executable('import sys,time\nsys.stdin.read()\ntime.sleep(5)\n')
+            fake_prov = {
+                "id": "mock-fb",
+                "name": "Mock Fallback",
+                "protocol": "anthropic",
+                "auth": "local",
+                "base_url": f"http://127.0.0.1:{fb_server.server_port}",
+                "default_model": "mock-chat",
+                "models": ["mock-chat"]
+            }
+            with patch.dict(os.environ, {"CLHUB_FALLBACK_PROVIDER": "mock-fb"}), \
+                 patch.object(bridge, "get_provider", side_effect=lambda pid: fake_prov if pid == "mock-fb" else None):
+                status, _, body = self.request(stream=False, model="gemini-3.8-flash-high")
+                self.assertEqual(status, 200, body)
+                self.assertEqual(json.loads(body)["content"][0]["text"], "TIMEOUT_FALLBACK_OK")
+                self.assertEqual(received_models, ["mock-chat"])
+        finally:
+            fb_server.shutdown()
+            fb_server.server_close()
+            fb_thread.join()
+
+    def test_parse_tool_calls_strips_hallucinated_next_user_turn(self):
+        raw = (
+            'Checking device.\n'
+            '<tool_call>\n{"name": "Bash", "arguments": {"command": "adb devices"}}\n</tool_call>\n\n'
+            'User: === Tool Result (toolu_123) ===\nList of devices attached'
+        )
+        tcs, clean = bridge.parse_tool_calls(raw)
+        self.assertEqual(len(tcs), 1)
+        self.assertEqual(tcs[0]["name"], "Bash")
+        self.assertEqual(clean, "Checking device.")
+        self.assertNotIn("Tool Result", clean)
+
 
 if __name__ == "__main__":
     unittest.main()
