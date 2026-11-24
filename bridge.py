@@ -17,6 +17,7 @@ import socket
 import signal
 import select
 import selectors
+import threading
 import tempfile
 import shutil
 import shlex
@@ -260,51 +261,120 @@ class PrestreamFailure(Exception):
         self.should_retry = should_retry
 
 
+def agy_accounts_dir():
+    return os.environ.get("CLHUB_AGY_ACCOUNTS_DIR", os.path.expanduser("~/.clhub-agy-accounts"))
+
+
+def preferred_account_path():
+    return os.environ.get("CLHUB_AGY_PREFERRED_FILE", os.path.expanduser("~/.claude-agy/preferred_account"))
+
+
+def read_preferred_agy_account():
+    try:
+        with open(preferred_account_path(), "r", encoding="utf-8") as f:
+            val = f.read().strip()
+            return val or None
+    except OSError:
+        return None
+
+
+def get_agy_accounts():
+    """Return ordered AGY accounts: preferred account first (if present), then default and others."""
+    accounts = [{"id": "default", "home": None}]
+    base = agy_accounts_dir()
+    if os.path.isdir(base):
+        for name in sorted(os.listdir(base)):
+            if name.startswith("."):
+                continue
+            acc_home = os.path.join(base, name)
+            cli_dir = os.path.join(acc_home, ".gemini", "antigravity-cli")
+            if os.path.isdir(acc_home) and os.path.isdir(cli_dir):
+                accounts.append({"id": name, "home": acc_home})
+    preferred = read_preferred_agy_account()
+    if preferred:
+        accounts.sort(key=lambda a: (0 if a["id"] == preferred else 1))
+    return accounts
+
+
+def build_agy_env(account):
+    home = account.get("home") if account else None
+    if not home:
+        return None
+    env = os.environ.copy()
+    env["HOME"] = home
+    return env
+
+
 def quota_state_path():
     return os.environ.get("CLHUB_AGY_STATE_FILE", os.path.expanduser("~/.claude-agy/quota.json"))
 
 
-def read_quota_state():
+def _read_quota_doc():
     try:
         with open(quota_state_path(), encoding="utf-8") as f:
             data = json.load(f)
     except FileNotFoundError:
-        return {}
+        return {"models": {}, "accounts": {}}
     if not isinstance(data, dict) or not isinstance(data.get("models"), dict):
         raise ValueError("Invalid AGY quota state; restore quota.json.bak or inspect quota.json")
-    return data["models"]
+    accounts = data.get("accounts")
+    if accounts is None:
+        accounts = {}
+    elif not isinstance(accounts, dict):
+        raise ValueError("Invalid AGY quota state; restore quota.json.bak or inspect quota.json")
+    return {"models": data["models"], "accounts": accounts}
 
 
-def cached_quota_failure(model):
-    entry = read_quota_state().get(model)
+def read_quota_state(account_id="default"):
+    doc = _read_quota_doc()
+    if account_id == "default":
+        acc = doc["accounts"].get("default")
+        return acc if isinstance(acc, dict) else doc["models"]
+    acc = doc["accounts"].get(account_id)
+    return acc if isinstance(acc, dict) else {}
+
+
+def cached_quota_failure(model, account_id="default"):
+    entry = read_quota_state(account_id).get(model)
     if entry:
         remaining = int(entry["reset_at"] - time.time() + 0.999)
         if remaining > 0:
             reset = time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(entry["reset_at"]))
-            return AgyFailure(429, f"Antigravity quota exhausted for model '{model}'; resets at {reset}. "
+            return AgyFailure(429, f"Antigravity quota exhausted for model '{model}' (account '{account_id}'); resets at {reset}. "
                               "No upstream request was sent. Wait for reset or explicitly choose another model with /model.",
                               remaining, True)
     return None
 
 
-def remember_quota_failure(model, seconds):
-    """Persist only model/reset time, with a lock, backup and atomic replacement."""
+def remember_quota_failure(model, seconds, account_id="default"):
+    """Persist only model/reset time per account, with a lock, backup and atomic replacement."""
     path = os.path.abspath(quota_state_path())
     parent = os.path.dirname(path)
     os.makedirs(parent, mode=0o700, exist_ok=True)
     lock_fd = os.open(path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
     with os.fdopen(lock_fd, "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        models = read_quota_state()
+        doc = _read_quota_doc()
         now = time.time()
-        models = {k: v for k, v in models.items() if v["reset_at"] > now}
-        models[model] = {"reset_at": now + seconds}
+        accounts = doc["accounts"]
+        for aid in list(accounts.keys()):
+            if isinstance(accounts[aid], dict):
+                accounts[aid] = {k: v for k, v in accounts[aid].items() if v["reset_at"] > now}
+            else:
+                del accounts[aid]
+        acct_models = accounts.setdefault(account_id, {})
+        acct_models[model] = {"reset_at": now + seconds}
+        if account_id == "default":
+            models = {k: v for k, v in doc["models"].items() if v["reset_at"] > now}
+            models[model] = {"reset_at": now + seconds}
+        else:
+            models = {k: v for k, v in doc["models"].items() if v["reset_at"] > now}
         if os.path.exists(path):
             shutil.copy2(path, path + ".bak")
         fd, tmp = tempfile.mkstemp(prefix=".quota-", dir=parent)
         try:
             with os.fdopen(fd, "w") as f:
-                json.dump({"models": models}, f)
+                json.dump({"models": models, "accounts": accounts}, f)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, path)
@@ -1033,6 +1103,25 @@ class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._active_requests_lock = threading.Lock()
+        self._active_requests = 0
+
+    def begin_request(self):
+        with self._active_requests_lock:
+            self._active_requests += 1
+
+    def end_request(self):
+        with self._active_requests_lock:
+            if self._active_requests > 0:
+                self._active_requests -= 1
+
+    @property
+    def active_requests(self):
+        with self._active_requests_lock:
+            return self._active_requests
+
     def handle_error(self, request, client_address):
         ex_type, ex_val, _ = sys.exc_info()
         if ex_type in (BrokenPipeError, ConnectionResetError) or (isinstance(ex_val, socket.error) and getattr(ex_val, 'errno', None) == 32):
@@ -1116,11 +1205,13 @@ class ClagyHandler(BaseHTTPRequestHandler):
             self.send_header('Connection', 'close')
             self.end_headers()
             providers = [p.get("id") for p in load_providers()]
+            active_requests = getattr(getattr(self, "server", None), "active_requests", 0)
             self.wfile.write(json.dumps({
                 "status": "clhub",
                 "version": "2.2",
                 "fingerprint": BRIDGE_FINGERPRINT,
                 "pid": os.getpid(),
+                "active_requests": active_requests,
                 "supported_providers": providers
             }).encode())
             return
@@ -1212,10 +1303,18 @@ class ClagyHandler(BaseHTTPRequestHandler):
             self.send_error_json(400, "invalid_request_error", f"Malformed JSON: {e}")
             return
 
-        if protocol == "openai-chat":
-            self.handle_openai_chat(provider, req_data)
-        else:
-            self.handle_agy(req_data)
+        server = getattr(self, "server", None)
+        has_counter = hasattr(server, "begin_request") and hasattr(server, "end_request")
+        if has_counter:
+            server.begin_request()
+        try:
+            if protocol == "openai-chat":
+                self.handle_openai_chat(provider, req_data)
+            else:
+                self.handle_agy(req_data)
+        finally:
+            if has_counter:
+                server.end_request()
 
     def handle_openai_chat(self, provider, req_data, raise_prestream=False):
         auth_header = self.headers.get("Authorization") or self.headers.get("x-api-key")
@@ -1231,7 +1330,11 @@ class ClagyHandler(BaseHTTPRequestHandler):
 
         target_model = req_data.get("model") or provider.get("default_model")
         provider_models = provider.get("models", [])
-        if target_model.startswith(("claude-", "gemini-")) or (provider_models and target_model not in provider_models):
+        if (
+            target_model.startswith("claude-")
+            or (target_model.startswith("gemini-") and provider.get("id") != "gemini")
+            or (provider_models and target_model not in provider_models)
+        ):
             target_model = provider.get("default_model")
             
         base_url = provider.get("base_url", "").rstrip("/")
@@ -1566,33 +1669,49 @@ class ClagyHandler(BaseHTTPRequestHandler):
         except ValueError as err:
             self.send_error_json(400, "invalid_request_error", str(err))
             return
+        accounts = get_agy_accounts()
+        candidates = []
+        last_blocked = None
         try:
-            blocked = cached_quota_failure(agy_model)
+            for acct in accounts:
+                blocked = cached_quota_failure(agy_model, acct["id"])
+                if blocked:
+                    last_blocked = blocked
+                    self.log_message("AGY account cooldown: account=%s model=%s remaining=%ss",
+                                     acct["id"], agy_model, blocked.retry_after)
+                else:
+                    candidates.append(acct)
         except (ValueError, OSError, KeyError, TypeError) as err:
             self.send_error_json(503, "api_error", f"Cannot read AGY quota state: {err}", should_retry=False)
             return
-        if blocked:
+        if not candidates:
             fb = self.resolve_fallback_provider()
             if fb:
-                self.log_message("AGY quota fallback (cached): model=%s -> provider=%s", agy_model, fb.get("id"))
+                self.log_message("AGY quota fallback (cached, all accounts): model=%s -> provider=%s", agy_model, fb.get("id"))
                 self.dispatch_fallback(fb, req_data)
                 return
-            self.log_message("AGY quota cooldown: model=%s remaining=%ss upstream=not_called", agy_model, blocked.retry_after)
-            self.send_error_json(429, "rate_limit_error", str(blocked), blocked.retry_after, False)
+            self.log_message("AGY quota cooldown: model=%s remaining=%ss upstream=not_called", agy_model, last_blocked.retry_after)
+            self.send_error_json(429, "rate_limit_error", str(last_blocked), last_blocked.retry_after, False)
             return
         # Anthropic Messages defaults to JSON. Auto-mode classifier calls omit
         # stream; returning SSE makes the non-streaming SDK wait/retry instead
         # of receiving the safety verdict. Main chat explicitly sends true.
         stream = req_data.get("stream", False)
-        
+
         prompt = format_anthropic_to_prompt(
             req_data.get("system"),
             req_data.get("messages", []),
             req_data.get("tools")
         )
-        
+
         msg_id = f"msg_{uuid.uuid4().hex[:24]}"
-        
+        for idx, acct in enumerate(candidates):
+            has_next = idx + 1 < len(candidates)
+            if self._handle_agy_attempt(req_data, agy_model, requested_model, prompt, msg_id, stream, acct, has_next):
+                return
+
+    def _handle_agy_attempt(self, req_data, agy_model, requested_model, prompt, msg_id, stream, account, has_next_account):
+        acct_id = account["id"]
         agy_bin = AGY_BIN if os.path.exists(AGY_BIN) else "agy"
         cmd = [
             agy_bin,
@@ -1613,6 +1732,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
             proc = subprocess.Popen(
                 cmd,
                 cwd=agy_cwd,
+                env=build_agy_env(account),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -1623,7 +1743,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
             self.send_error_json(502, "api_error", f"Failed to spawn agy binary: {e}", should_retry=False)
             if proc is not None:
                 kill_process_tree(proc)
-            return
+            return True
 
         timeout_max = int(os.environ.get("CLHUB_AGY_TIMEOUT", "300"))
         timeout_inactivity = int(os.environ.get("CLHUB_AGY_INACTIVITY_TIMEOUT", "180"))
@@ -1946,20 +2066,27 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 self.send_header('Connection', 'close')
                 self.end_headers()
                 self.wfile.write(json.dumps(resp_body).encode())
+            return True
         except AgyFailure as failure:
-            self.log_message("AGY failure: model=%s status=%s hard_quota=%s retry_after=%s",
-                             agy_model, failure.status, failure.hard_quota, failure.retry_after)
+            self.log_message("AGY failure: account=%s model=%s status=%s hard_quota=%s retry_after=%s",
+                             acct_id, agy_model, failure.status, failure.hard_quota, failure.retry_after)
             if failure.hard_quota:
                 try:
-                    remember_quota_failure(agy_model, failure.retry_after)
+                    remember_quota_failure(agy_model, failure.retry_after, acct_id)
                 except (OSError, ValueError, KeyError, TypeError) as err:
                     failure = AgyFailure(503, f"Cannot persist AGY quota cooldown: {err}")
+            raw_lower = (getattr(failure, 'raw', None) or str(failure)).lower()
+            is_account_failover = failure.status == 429 or "sign in" in raw_lower or "authentication" in raw_lower
+            if not stream_started and has_next_account and is_account_failover:
+                self.log_message("AGY account failover: account=%s model=%s status=%s -> trying next AGY account",
+                                 acct_id, agy_model, failure.status)
+                return False
             if not stream_started and failure.status in (429, 502, 503, 504):
                 fb = self.resolve_fallback_provider()
                 if fb:
                     self.log_message("AGY quota/upstream fallback (live): model=%s status=%s -> provider=%s", agy_model, failure.status, fb.get("id"))
                     self.dispatch_fallback(fb, req_data)
-                    return
+                    return True
             raw = getattr(failure, 'raw', None)
             message = describe_agy_failure(raw, agy_model, proc.returncode)[1] if raw else str(failure)
             err_type = "rate_limit_error" if failure.status == 429 else "api_error"
@@ -1972,8 +2099,9 @@ class ClagyHandler(BaseHTTPRequestHandler):
                                          False if (failure.hard_quota or failure.status >= 500) else None)
             except (BrokenPipeError, ConnectionResetError):
                 pass
+            return True
         except TimeoutError as te:
-            self.log_message("AGY timeout: model=%s reason=%s", agy_model, te)
+            self.log_message("AGY timeout: account=%s model=%s reason=%s", acct_id, agy_model, te)
             if proc is not None:
                 kill_process_tree(proc)
             if not stream_started:
@@ -1981,7 +2109,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 if fb:
                     self.log_message("AGY timeout fallback (live): model=%s -> provider=%s", agy_model, fb.get("id"))
                     self.dispatch_fallback(fb, req_data)
-                    return
+                    return True
             if stream:
                 try:
                     ensure_stream_started()
@@ -1997,8 +2125,9 @@ class ClagyHandler(BaseHTTPRequestHandler):
                     self.send_error_json(504, "timeout_error", str(te), should_retry=False)
                 except Exception:
                     pass
+            return True
         except (BrokenPipeError, ConnectionResetError, socket.error):
-            return
+            return True
         finally:
             if proc is not None:
                 kill_process_tree(proc)
@@ -2011,6 +2140,16 @@ def check_server_health(port):
             return data.get("status") in ("clhub", "clagy")
     except Exception:
         return False
+
+def _wait_for_pid_exit(pid, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return True
+        time.sleep(0.05)
+    return False
 
 def main():
     parser = argparse.ArgumentParser(description="clhub bridge - Universal Multi-Provider Gateway for Claude Code")
@@ -2037,8 +2176,11 @@ def main():
             try:
                 with open(pid_file, "r") as f:
                     pid = int(f.read().strip())
-                os.kill(pid, 15)
+                os.kill(pid, signal.SIGTERM)
+                _wait_for_pid_exit(pid)
                 print(f"Stopped clhub daemon on port {args.port} (PID {pid}).")
+                stopped = True
+            except ProcessLookupError:
                 stopped = True
             except Exception as e:
                 print(f"Process kill result: {e}")
@@ -2062,6 +2204,9 @@ def main():
     with os.fdopen(fd, "w") as f:
         f.write(str(os.getpid()))
     os.replace(tmp, pid_file)
+    def _handle_sigterm(signum, frame):
+        raise KeyboardInterrupt()
+    signal.signal(signal.SIGTERM, _handle_sigterm)
     print(f"clhub bridge listening on http://127.0.0.1:{args.port}...")
     try:
         server.serve_forever()
@@ -2071,7 +2216,10 @@ def main():
         server.server_close()
         if os.path.exists(pid_file):
             try:
-                os.unlink(pid_file)
+                with open(pid_file, "r") as f:
+                    recorded = f.read().strip()
+                if recorded == str(os.getpid()):
+                    os.unlink(pid_file)
             except Exception:
                 pass
 

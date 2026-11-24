@@ -28,41 +28,122 @@ INVOKED="$(basename "$0")"
 
 ensure_bridge() {
   TOKEN_FILE="$HOME/.claude-agy/bridge_token"
-  local spawned_pid=""
-  if ! /usr/bin/nc -z 127.0.0.1 "$BRIDGE_PORT" 2>/dev/null; then
-    mkdir -p "$HOME/.claude-agy"
-    chmod 700 "$HOME/.claude-agy" 2>/dev/null || true
-    CLHUB_FALLBACK_PROVIDER="${CLHUB_FALLBACK_PROVIDER:-deepseek}" nohup python3 "$BRIDGE_SCRIPT" --port "$BRIDGE_PORT" >> "$HOME/.claude-agy/bridge.log" 2>&1 &
-    spawned_pid="$!"
-    for _ in {1..30}; do
-      if /usr/bin/nc -z 127.0.0.1 "$BRIDGE_PORT" 2>/dev/null; then break; fi
-      sleep 0.1
-    done
-  fi
-  if ! /usr/bin/nc -z 127.0.0.1 "$BRIDGE_PORT" 2>/dev/null; then
-    if [ -n "$spawned_pid" ]; then
-      kill "$spawned_pid" 2>/dev/null || true
+  for _attempt in 1 2; do
+    local spawned_pid=""
+    if ! /usr/bin/nc -z 127.0.0.1 "$BRIDGE_PORT" 2>/dev/null; then
+      mkdir -p "$HOME/.claude-agy"
+      chmod 700 "$HOME/.claude-agy" 2>/dev/null || true
+      CLHUB_FALLBACK_PROVIDER="${CLHUB_FALLBACK_PROVIDER:-deepseek}" nohup python3 "$BRIDGE_SCRIPT" --port "$BRIDGE_PORT" >> "$HOME/.claude-agy/bridge.log" 2>&1 &
+      spawned_pid="$!"
+      for _ in {1..30}; do
+        if /usr/bin/nc -z 127.0.0.1 "$BRIDGE_PORT" 2>/dev/null; then break; fi
+        sleep 0.1
+      done
     fi
-    echo "clhub: failed to start background bridge on 127.0.0.1:$BRIDGE_PORT" >&2
-    exit 1
-  fi
-  # An open port may belong to an old daemon. Never silently run stale code.
-  python3 - "$BRIDGE_SCRIPT" "$BRIDGE_PORT" << 'EOF'
-import hashlib, json, sys, urllib.request
+    if ! /usr/bin/nc -z 127.0.0.1 "$BRIDGE_PORT" 2>/dev/null; then
+      if [ -n "$spawned_pid" ]; then
+        kill "$spawned_pid" 2>/dev/null || true
+      fi
+      echo "clhub: failed to start background bridge on 127.0.0.1:$BRIDGE_PORT" >&2
+      exit 1
+    fi
+    # An open port may belong to an old daemon. Never silently run stale code;
+    # automatically restart it only when active_requests drains to zero.
+    local validate_rc=0
+    python3 - "$BRIDGE_SCRIPT" "$BRIDGE_PORT" << 'EOF' || validate_rc=$?
+import fcntl, hashlib, json, os, subprocess, sys, time, urllib.request
+
 script, port = sys.argv[1:]
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+def fetch_health():
+    try:
+        with opener.open(f"http://127.0.0.1:{port}/health", timeout=3) as resp:
+            return json.load(resp)
+    except Exception:
+        return None
+
+def is_valid_active_count(val):
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
 try:
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(f"http://127.0.0.1:{port}/health", timeout=3) as resp:
-        health = json.load(resp)
     with open(script, 'rb') as f:
         expected = hashlib.sha256(f.read()).hexdigest()
-    if health.get('fingerprint') != expected:
-        raise RuntimeError('running bridge differs from bridge.py; finish active requests, then run '
-                           f'python3 {script} --stop and start clagy again')
+    health = fetch_health()
+    if health is None:
+        raise RuntimeError(f'health check on 127.0.0.1:{port} failed')
+    if health.get('fingerprint') == expected:
+        sys.exit(0)
+
+    state_dir = os.path.expanduser('~/.claude-agy')
+    os.makedirs(state_dir, mode=0o700, exist_ok=True)
+    lock_path = os.path.join(state_dir, 'bridge_restart.lock')
+    with open(lock_path, 'w') as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        health = fetch_health()
+        if health is None:
+            sys.exit(2)
+        if health.get('fingerprint') == expected:
+            sys.exit(0)
+
+        active = health.get('active_requests')
+        if not is_valid_active_count(active):
+            raise RuntimeError('running bridge differs from bridge.py; finish active requests, then run '
+                               f'python3 {script} --stop and start clagy again')
+
+        wait_seconds = float(os.environ.get('CLHUB_RESTART_WAIT_SECONDS', '5.0'))
+        deadline = time.monotonic() + max(0.0, wait_seconds)
+        while active > 0 and time.monotonic() < deadline:
+            time.sleep(0.1)
+            health = fetch_health()
+            if health is None:
+                sys.exit(2)
+            if health.get('fingerprint') == expected:
+                sys.exit(0)
+            active = health.get('active_requests')
+            if not is_valid_active_count(active):
+                raise RuntimeError('running bridge differs from bridge.py; finish active requests, then run '
+                                   f'python3 {script} --stop and start clagy again')
+
+        if active > 0:
+            raise RuntimeError(f'running bridge differs from bridge.py ({active} active request(s) in flight); '
+                               f'finish active requests, then run python3 {script} --stop and start clagy again')
+
+        print(f'clhub: restarting idle bridge daemon on 127.0.0.1:{port} to apply updated bridge.py...', file=sys.stderr)
+        stop_res = subprocess.run(
+            [sys.executable, script, '--stop', '--port', str(port)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=10,
+        )
+        stop_deadline = time.monotonic() + 3.0
+        while time.monotonic() < stop_deadline:
+            if fetch_health() is None:
+                sys.exit(2)
+            time.sleep(0.05)
+
+        detail = (stop_res.stderr or '').strip()
+        suffix = f' ({detail})' if detail else ''
+        raise RuntimeError(f'unable to stop stale idle bridge on 127.0.0.1:{port}{suffix}; '
+                           f'run python3 {script} --stop and start clagy again')
+except SystemExit:
+    raise
 except Exception as err:
     print(f'clhub: bridge validation failed: {err}', file=sys.stderr)
     sys.exit(1)
 EOF
+    if [ "$validate_rc" -eq 0 ]; then
+      break
+    elif [ "$validate_rc" -eq 2 ] && [ "$_attempt" -eq 1 ]; then
+      continue
+    else
+      if [ "$validate_rc" -eq 2 ]; then
+        echo "clhub: bridge restart did not converge on 127.0.0.1:$BRIDGE_PORT" >&2
+      fi
+      exit 1
+    fi
+  done
   # Read bridge auth token
   if [ -f "$TOKEN_FILE" ]; then
     BRIDGE_TOKEN=$(cat "$TOKEN_FILE" | tr -d '\r\n')
@@ -72,16 +153,24 @@ EOF
 }
 
 cmd_list() {
-  python3 - "$REGISTRY" << 'EOF'
+  local json_mode="0"
+  for arg in "$@"; do
+    case "$arg" in
+      --json|-j) json_mode="1" ;;
+      *)
+        echo "Usage: clhub list [--json]" >&2
+        exit 1
+        ;;
+    esac
+  done
+  python3 - "$REGISTRY" "$json_mode" << 'EOF'
 import json, os, sys
 registry_file = sys.argv[1]
+json_mode = sys.argv[2] == "1"
 with open(registry_file, "r") as f:
     providers = json.load(f).get("providers", [])
 
-print("\n=== CLAUDE PROVIDER HUB (CLHUB) ===")
-print(f"{'ALIAS':<8} {'ID':<10} {'PROTOCOL':<14} {'AUTH':<12} {'DEFAULT MODEL':<24} {'KEY STATUS'}")
-print("-" * 84)
-
+items = []
 for p in providers:
     pid = p.get("id")
     alias = p.get("alias", "")
@@ -92,26 +181,64 @@ for p in providers:
     alt_env = p.get("alt_env", "")
     key_file = os.path.expanduser(f"~/.config/clhub/keys/{pid}")
     old_key_file = os.path.expanduser(f"~/.config/clagy/keys/{pid}")
-    
+
+    key_configured = False
+    key_source = "missing"
     if auth in ("subscription", "local"):
         status = "[SUBSCRIPTION/LOCAL]"
+        key_configured = True
+        key_source = auth
     elif key_env and os.environ.get(key_env):
         status = f"[ENV: ${key_env}]"
+        key_configured = True
+        key_source = f"env:{key_env}"
     elif alt_env and os.environ.get(alt_env):
         status = f"[ENV: ${alt_env}]"
-    elif (os.path.exists(key_file) and os.path.getsize(key_file) > 0) or (os.path.exists(old_key_file) and os.path.getsize(old_key_file) > 0):
+        key_configured = True
+        key_source = f"env:{alt_env}"
+    elif os.path.exists(key_file) and os.path.getsize(key_file) > 0:
         status = "[SAVED KEY]"
+        key_configured = True
+        key_source = f"file:{key_file}"
+    elif os.path.exists(old_key_file) and os.path.getsize(old_key_file) > 0:
+        status = "[SAVED KEY]"
+        key_configured = True
+        key_source = f"file:{old_key_file}"
     else:
         status = "[MISSING KEY]"
-        
-    print(f"{alias:<8} {pid:<10} {proto:<14} {auth:<12} {model:<24} {status}")
+
+    items.append({
+        "id": pid,
+        "name": p.get("name", ""),
+        "alias": alias,
+        "protocol": proto,
+        "auth": auth,
+        "base_url": p.get("base_url", ""),
+        "default_model": model,
+        "key_env": key_env,
+        "alt_env": alt_env,
+        "key_configured": key_configured,
+        "key_source": key_source,
+        "status_label": status,
+    })
+
+if json_mode:
+    print(json.dumps({"providers": items}, indent=2, ensure_ascii=False))
+    sys.exit(0)
+
+print("\n=== CLAUDE PROVIDER HUB (CLHUB) ===")
+print(f"{'ALIAS':<8} {'ID':<10} {'PROTOCOL':<14} {'AUTH':<12} {'DEFAULT MODEL':<24} {'KEY STATUS'}")
+print("-" * 84)
+for item in items:
+    print(f"{item['alias']:<8} {item['id']:<10} {item['protocol']:<14} {item['auth']:<12} {item['default_model']:<24} {item['status_label']}")
 print("")
 print("Usage:")
-print("  clhub <provider> [claude args...]    # Run with specific provider")
-print("  <alias> [claude args...]             # Run directly via alias (e.g. clds, clcd, clqw, clagy)")
-print("  clhub key set <provider>             # Configure API key for provider")
-print("  clhub check <provider>               # Run connectivity probe on provider")
-print("  clhub sync-models [provider|all]     # Sync live model lists into local cache\n")
+print("  clhub <provider> [claude args...]             # Run with specific provider")
+print("  <alias> [claude args...]                      # Run directly via alias (e.g. clds, clcd, clqw, clge, clagy)")
+print("  clhub list [--json]                           # List providers and key status")
+print("  clhub key set <provider>                      # Configure API key for provider")
+print("  clhub check <provider> [--dry-run] [--json]   # Probe or inspect provider configuration")
+print("  clhub sync-models [provider|all]              # Sync live model lists into local cache\n")
 EOF
 }
 
@@ -142,104 +269,263 @@ cmd_key_set() {
 }
 
 cmd_check() {
-  local p_id="${1:-agy}"
-  if [ "$p_id" = "agy" ] || [ "$p_id" = "clagy" ]; then
+  local p_id=""
+  local json_mode="0"
+  local dry_run="0"
+  for arg in "$@"; do
+    case "$arg" in
+      --json|-j) json_mode="1" ;;
+      --dry-run) dry_run="1" ;;
+      -*)
+        echo "Usage: clhub check [<provider>] [--dry-run] [--json]" >&2
+        exit 1
+        ;;
+      *)
+        if [ -n "$p_id" ]; then
+          echo "Usage: clhub check [<provider>] [--dry-run] [--json]" >&2
+          exit 1
+        fi
+        p_id="$arg"
+        ;;
+    esac
+  done
+  p_id="${p_id:-agy}"
+
+  if [ "$dry_run" != "1" ] && { [ "$p_id" = "agy" ] || [ "$p_id" = "clagy" ]; }; then
     ensure_bridge
   fi
-  echo "Checking provider '$p_id'..."
-  python3 - "$REGISTRY" "$p_id" << 'EOF'
+  if [ "$json_mode" != "1" ]; then
+    if [ "$dry_run" = "1" ]; then
+      echo "Dry-run inspecting provider '$p_id'..."
+    else
+      echo "Checking provider '$p_id'..."
+    fi
+  fi
+  python3 - "$REGISTRY" "$p_id" "$json_mode" "$dry_run" "$BRIDGE_PORT" << 'EOF'
 import json, os, sys, urllib.request
 
 registry_file = sys.argv[1]
 p_id = sys.argv[2]
+json_mode = sys.argv[3] == "1"
+dry_run = sys.argv[4] == "1"
+bridge_port = sys.argv[5]
 
 with open(registry_file, "r") as f:
     providers = json.load(f).get("providers", [])
 
 p = next((x for x in providers if x["id"] == p_id or x.get("alias") == p_id), None)
 if not p:
-    print(f"Unknown provider '{p_id}'")
+    if json_mode:
+        print(json.dumps({"ok": False, "provider": p_id, "error": f"Unknown provider '{p_id}'"}, indent=2, ensure_ascii=False))
+    else:
+        print(f"Unknown provider '{p_id}'")
     sys.exit(1)
 
 pid = p["id"]
 proto = p.get("protocol")
 auth = p.get("auth")
+base_url = (p.get("base_url") or "").rstrip("/")
+default_model = p.get("default_model", "")
+effective_model = os.environ.get("CLHUB_MODEL") or os.environ.get("CLAGY_MODEL") or default_model
+profile_name = p.get("profile", f".claude-{pid}")
+profile_dir = os.path.expanduser(f"~/{profile_name}")
 
 # Find key
 key = None
+key_source = "missing"
 key_env = p.get("key_env", "")
 alt_env = p.get("alt_env", "")
 key_file = os.path.expanduser(f"~/.config/clhub/keys/{pid}")
 old_key_file = os.path.expanduser(f"~/.config/clagy/keys/{pid}")
 
-if key_env and os.environ.get(key_env):
+if auth in ("subscription", "local"):
+    key_source = auth
+elif key_env and os.environ.get(key_env):
     key = os.environ.get(key_env)
+    key_source = f"env:{key_env}"
 elif alt_env and os.environ.get(alt_env):
     key = os.environ.get(alt_env)
+    key_source = f"env:{alt_env}"
 elif os.path.exists(key_file) and os.path.getsize(key_file) > 0:
     key = open(key_file).read().strip()
+    key_source = f"file:{key_file}"
 elif os.path.exists(old_key_file) and os.path.getsize(old_key_file) > 0:
     key = open(old_key_file).read().strip()
+    key_source = f"file:{old_key_file}"
 
-print(f"Provider: {p.get('name')} ({pid})")
-print(f"Protocol: {proto}, Auth: {auth}, Default Model: {p.get('default_model')}")
+def mask_secret(val):
+    if not val:
+        return None
+    if len(val) <= 8:
+        return "*" * len(val)
+    return f"{val[:4]}...{val[-4:]}"
 
 if proto == "local-process":
-    print("Testing local AGY bridge...")
+    endpoint = f"http://127.0.0.1:{bridge_port}/health"
+    anthropic_base_url = f"http://127.0.0.1:{bridge_port}"
+elif proto == "anthropic":
+    endpoint = f"{base_url}/v1/messages"
+    anthropic_base_url = base_url
+elif proto == "openai-chat":
+    endpoint = f"{base_url}/chat/completions"
+    anthropic_base_url = f"http://127.0.0.1:{bridge_port}/providers/{pid}"
+else:
+    endpoint = base_url
+    anthropic_base_url = base_url
+
+key_configured = (auth in ("subscription", "local")) or bool(key)
+
+if dry_run:
+    result = {
+        "provider": pid,
+        "name": p.get("name", ""),
+        "alias": p.get("alias", ""),
+        "protocol": proto,
+        "auth": auth,
+        "dry_run": True,
+        "ready": key_configured,
+        "default_model": default_model,
+        "effective_model": effective_model,
+        "upstream_endpoint": endpoint,
+        "anthropic_base_url": anthropic_base_url,
+        "profile_dir": profile_dir,
+        "key_configured": key_configured,
+        "key_source": key_source,
+        "key_preview": mask_secret(key) if key else None,
+    }
+    if json_mode:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        print(f"Provider: {result['name']} ({pid})")
+        print(f"Protocol: {proto}, Auth: {auth}, Model: {effective_model}")
+        print(f"  [DRY-RUN] Ready: {key_configured}")
+        print(f"  [DRY-RUN] Upstream Endpoint: {endpoint}")
+        print(f"  [DRY-RUN] Claude BASE_URL:   {anthropic_base_url}")
+        print(f"  [DRY-RUN] Profile Dir:       {profile_dir}")
+        print(f"  [DRY-RUN] Key Source:        {key_source}" + (f" ({result['key_preview']})" if result["key_preview"] else ""))
+    sys.exit(0)
+
+if not json_mode:
+    print(f"Provider: {p.get('name')} ({pid})")
+    print(f"Protocol: {proto}, Auth: {auth}, Default Model: {default_model}")
+
+result = {
+    "provider": pid,
+    "name": p.get("name", ""),
+    "protocol": proto,
+    "auth": auth,
+    "default_model": default_model,
+    "dry_run": False,
+    "endpoint": endpoint,
+    "key_configured": key_configured,
+    "key_source": key_source,
+    "ok": False,
+}
+
+if proto == "local-process":
+    if not json_mode:
+        print("Testing local AGY bridge...")
     try:
-        req = urllib.request.Request("http://127.0.0.1:58488/health")
+        req = urllib.request.Request(endpoint)
         with urllib.request.urlopen(req, timeout=3) as resp:
             data = json.loads(resp.read().decode())
-            print("  [OK] Local bridge responds:", data)
-            print("  Upstream inference and remaining subscription quota are NOT tested by /health.")
+            result["ok"] = True
+            result["http_status"] = resp.status
+            result["health"] = data
+            if json_mode:
+                print(json.dumps(result, indent=2, ensure_ascii=False))
+            else:
+                print("  [OK] Local bridge responds:", data)
+                print("  Upstream inference and remaining subscription quota are NOT tested by /health.")
     except Exception as e:
-        print("  [FAIL] Bridge not responding:", e)
+        result["error"] = str(e)
+        if json_mode:
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+        else:
+            print("  [FAIL] Bridge not responding:", e)
         sys.exit(1)
 
 elif proto == "anthropic":
     if not key and auth == "api":
-        print(f"  [FAIL] Missing API key. Set ${key_env} or run \"clhub key set {pid}\"")
+        msg = f"Missing API key. Set ${key_env} or run \"clhub key set {pid}\""
+        result["error"] = msg
+        if json_mode:
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+        else:
+            print(f"  [FAIL] {msg}")
         sys.exit(1)
-    print(f"Probing native Anthropic endpoint: {p.get('base_url')}...")
+    if not json_mode:
+        print(f"Probing native Anthropic endpoint: {base_url}...")
     headers = {
         "x-api-key": key or "test",
         "anthropic-version": "2023-06-01",
         "content-type": "application/json"
     }
     body = json.dumps({
-        "model": p.get("default_model"),
+        "model": default_model,
         "max_tokens": 10,
         "messages": [{"role": "user", "content": "hi"}]
     }).encode()
     try:
-        req = urllib.request.Request(f"{p.get('base_url')}/v1/messages", data=body, headers=headers)
+        req = urllib.request.Request(endpoint, data=body, headers=headers)
         with urllib.request.urlopen(req, timeout=10) as resp:
-            print(f"  [OK] HTTP Status: {resp.status}")
+            result["ok"] = True
+            result["http_status"] = resp.status
+            if json_mode:
+                print(json.dumps(result, indent=2, ensure_ascii=False))
+            else:
+                print(f"  [OK] HTTP Status: {resp.status}")
     except Exception as e:
-        print(f"  [FAIL] Probe error: {e}")
+        result["error"] = str(e)
+        if json_mode:
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+        else:
+            print(f"  [FAIL] Probe error: {e}")
         sys.exit(1)
 
 elif proto == "openai-chat":
     if not key:
-        print(f"  [FAIL] Missing API key. Set ${key_env} or run \"clhub key set {pid}\"")
+        msg = f"Missing API key. Set ${key_env} or run \"clhub key set {pid}\""
+        result["error"] = msg
+        if json_mode:
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+        else:
+            print(f"  [FAIL] {msg}")
         sys.exit(1)
-    print(f"Probing OpenAI endpoint: {p.get('base_url')}/chat/completions...")
+    if not json_mode:
+        print(f"Probing OpenAI endpoint: {endpoint}...")
     headers = {
         "Authorization": f"Bearer {key}",
         "Content-Type": "application/json"
     }
     body = json.dumps({
-        "model": p.get("default_model"),
+        "model": default_model,
         "max_tokens": 10,
         "messages": [{"role": "user", "content": "hi"}]
     }).encode()
     try:
-        req = urllib.request.Request(f"{p.get('base_url')}/chat/completions", data=body, headers=headers)
+        req = urllib.request.Request(endpoint, data=body, headers=headers)
         with urllib.request.urlopen(req, timeout=10) as resp:
-            print(f"  [OK] HTTP Status: {resp.status}")
+            result["ok"] = True
+            result["http_status"] = resp.status
+            if json_mode:
+                print(json.dumps(result, indent=2, ensure_ascii=False))
+            else:
+                print(f"  [OK] HTTP Status: {resp.status}")
     except Exception as e:
-        print(f"  [FAIL] Probe error: {e}")
+        result["error"] = str(e)
+        if json_mode:
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+        else:
+            print(f"  [FAIL] Probe error: {e}")
         sys.exit(1)
+else:
+    result["error"] = f"Check not supported for protocol '{proto}'"
+    if json_mode:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        print(f"  [FAIL] {result['error']}")
+    sys.exit(1)
 EOF
 }
 
@@ -255,19 +541,70 @@ case "$INVOKED" in
   clmi) TARGET_PROVIDER="mimo" ;;
   clmm) TARGET_PROVIDER="minimax" ;;
   clol) TARGET_PROVIDER="ollama" ;;
+  clge) TARGET_PROVIDER="gemini" ;;
   clhub|clagy)
     if [ $# -gt 0 ]; then
       case "$1" in
-        list) cmd_list; exit 0 ;;
+        list) shift; cmd_list "$@"; exit 0 ;;
         key)
           shift
           if [ "${1:-}" = "set" ]; then shift; cmd_key_set "${1:-}"; exit 0; fi
           echo "Usage: clhub key set <provider>" >&2; exit 1 ;;
-        check) shift; cmd_check "${1:-agy}"; exit 0 ;;
+        check) shift; cmd_check "$@"; exit 0 ;;
         sync-models) shift; python3 "$DIR/model_sync.py" sync "$@"; exit 0 ;;
-        doctor) cmd_list; exit 0 ;;
+        sync-profiles) python3 "$DIR/profile_sync.py" sync-all "$REGISTRY" "$DIR/clhub-statusline.sh"; exit 0 ;;
+        update-plugins) python3 "$DIR/profile_sync.py" update-plugins "$REGISTRY" "$DIR/clhub-statusline.sh"; exit 0 ;;
+        agy-login)
+          shift
+          ACC_NAME="${1:-account2}"
+          ACC_HOME="$HOME/.clhub-agy-accounts/$ACC_NAME"
+          mkdir -p "$ACC_HOME"
+          chmod 700 "$HOME/.clhub-agy-accounts" "$ACC_HOME" 2>/dev/null || true
+          echo "Launching Antigravity CLI for isolated account '$ACC_NAME' ($ACC_HOME)..."
+          echo "Please complete sign-in in the CLI / browser, then exit (Ctrl+C or /exit)."
+          exec env HOME="$ACC_HOME" "$HOME/.local/bin/agy" ;;
+        agy-use)
+          shift
+          ACC_NAME="${1:-default}"
+          PREF_FILE="${CLHUB_AGY_PREFERRED_FILE:-$HOME/.claude-agy/preferred_account}"
+          mkdir -p "$(dirname "$PREF_FILE")"
+          printf '%s\n' "$ACC_NAME" > "${PREF_FILE}.tmp.$$" && mv -f "${PREF_FILE}.tmp.$$" "$PREF_FILE"
+          echo "Preferred AGY account set to '$ACC_NAME'."
+          exit 0 ;;
+        agy-accounts)
+          python3 - "$HOME" << 'EOF'
+import json, os, sys, time
+home = sys.argv[1]
+base = os.environ.get("CLHUB_AGY_ACCOUNTS_DIR", os.path.join(home, ".clhub-agy-accounts"))
+quota_path = os.environ.get("CLHUB_AGY_STATE_FILE", os.path.join(home, ".claude-agy", "quota.json"))
+accounts = [{"id": "default", "home": home}]
+if os.path.isdir(base):
+    for name in sorted(os.listdir(base)):
+        if name.startswith("."):
+            continue
+        p = os.path.join(base, name)
+        if os.path.isdir(p):
+            accounts.append({"id": name, "home": p})
+try:
+    qdoc = json.load(open(quota_path, encoding="utf-8"))
+except Exception:
+    qdoc = {}
+now = time.time()
+for a in accounts:
+    cli_dir = os.path.join(a["home"], ".gemini", "antigravity-cli")
+    state_ok = os.path.exists(os.path.join(cli_dir, "jetski_state.pbtxt"))
+    acc_q = (qdoc.get("accounts") or {}).get(a["id"])
+    if acc_q is None and a["id"] == "default":
+        acc_q = qdoc.get("models") or {}
+    active_cd = [m for m, v in (acc_q or {}).items() if isinstance(v, dict) and v.get("reset_at", 0) > now]
+    status = "ready" if state_ok else "not-initialized"
+    cd_info = f"cooldown={len(active_cd)} model(s)" if active_cd else "no cooldown"
+    print(f"  - {a['id']:<12} [{status}] ({cd_info})  home={a['home']}")
+EOF
+          exit 0 ;;
+        doctor) shift; cmd_list "$@"; exit 0 ;;
         run) shift; TARGET_PROVIDER="${1:-agy}"; shift ;;
-        agy|codex|deepseek|grok|zai|qwen|kimi|mimo|minimax|ollama)
+        agy|codex|deepseek|grok|zai|qwen|kimi|mimo|minimax|ollama|gemini)
           TARGET_PROVIDER="$1"
           shift ;;
         *) TARGET_PROVIDER="agy" ;;
@@ -350,6 +687,11 @@ EOF
 # Auto-sync live model list (TTL-cached, non-blocking fallback)
 if [ "${CLHUB_AUTO_SYNC_MODELS:-1}" = "1" ] && [ -f "$DIR/model_sync.py" ]; then
   python3 "$DIR/model_sync.py" sync "$ID" --quiet 2>/dev/null || true
+fi
+
+# Sync baseline skills, caveman/avoid-ai-writing plugins, and statusLine (preserving profile-specific settings)
+if [ -f "$DIR/profile_sync.py" ]; then
+  python3 "$DIR/profile_sync.py" sync "$PROFILE" "$DIR/clhub-statusline.sh" 2>/dev/null || true
 fi
 
 # Initialize modelPicker for Google Antigravity (agy) profile in settings.json
