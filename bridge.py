@@ -33,6 +33,37 @@ try:
 except ImportError:
     model_sync = None
 
+from clhub_bridge.tool_args import parse_tool_call_json, repair_tool_json
+from clhub_bridge.transformers import (
+    OpenAIToAnthropicSSETranslator,
+    anthropic_to_openai_chat as _modular_anthropic_to_openai_chat,
+    estimate_request_tokens,
+    estimate_tokens,
+    openai_response_to_anthropic,
+    rectify_anthropic_payload,
+    request_has_multimodal,
+)
+from clhub_bridge.router import SessionUsageLRU, extract_session_id, route_request
+from clhub_bridge.breaker import (
+    CircuitBreaker,
+    ErrorKind,
+    classify_upstream_error,
+    plan_fallback_chain,
+)
+from clhub_bridge.agy_usage import (
+    bucket_status_for_model,
+    get_cached_or_probe_usage,
+)
+
+SESSION_USAGE_LRU = SessionUsageLRU(max_size=100)
+
+
+def get_circuit_breaker():
+    return CircuitBreaker(
+        state_path=os.environ.get("CLHUB_BREAKER_STATE_FILE")
+        or os.path.expanduser("~/.claude-agy/breaker.json")
+    )
+
 DEFAULT_PORT = 58488
 DEFAULT_MODEL = "gemini-4-hydrogen-medium"
 DEEPSEEK_CONTEXT = 1_000_000
@@ -265,6 +296,7 @@ class PrestreamFailure(Exception):
         super().__init__(message)
         self.status = status
         self.err_type = err_type
+        self.message = message
         self.retry_after = retry_after
         self.should_retry = should_retry
 
@@ -1078,14 +1110,9 @@ def parse_tool_calls(text):
     matches = re.findall(r'<tool_call>(.*?)</tool_call>', text, re.DOTALL)
     for m in matches:
         clean_text = clean_text.replace(f"<tool_call>{m}</tool_call>", "").strip()
-        try:
-            data = json.loads(m.strip())
-            name = data.get("name")
-            args = data.get("arguments", {})
-            if name:
-                tool_calls.append({"name": name, "arguments": args})
-        except Exception:
-            pass
+        parsed = parse_tool_call_json(m)
+        if parsed:
+            tool_calls.append(parsed)
     if tool_calls:
         clean_text = _strip_hallucinated_next_turn(clean_text)
 
@@ -1264,102 +1291,8 @@ def fit_deepseek_fallback(payload, provider):
     )
 
 
-def anthropic_to_openai_chat(anthropic_body, default_model):
-    messages = []
-    sys_prompt = anthropic_body.get("system")
-    if sys_prompt:
-        if isinstance(sys_prompt, list):
-            sys_text = "\n".join(b.get("text", "") for b in sys_prompt if isinstance(b, dict))
-        else:
-            sys_text = str(sys_prompt)
-        messages.append({"role": "system", "content": sys_text})
-        
-    for msg in anthropic_body.get("messages", []):
-        role = msg.get("role")
-        content = msg.get("content")
-        if isinstance(content, str):
-            messages.append({"role": role, "content": content})
-        elif isinstance(content, list):
-            text_blocks = []
-            tool_calls = []
-            tool_results = []
-            for b in content:
-                if isinstance(b, dict):
-                    b_type = b.get("type")
-                    if b_type == "text":
-                        text_blocks.append(b.get("text", ""))
-                    elif b_type == "tool_use":
-                        tool_calls.append({
-                            "id": b.get("id"),
-                            "type": "function",
-                            "function": {
-                                "name": b.get("name"),
-                                "arguments": json.dumps(b.get("input", {}))
-                            }
-                        })
-                    elif b_type == "tool_result":
-                        content_val = b.get("content", "")
-                        if isinstance(content_val, list):
-                            content_val = "\n".join(item.get("text", "") for item in content_val if isinstance(item, dict))
-                        tool_results.append({
-                            "role": "tool",
-                            "tool_call_id": b.get("tool_use_id", ""),
-                            "content": str(content_val)
-                        })
-            if role == "assistant":
-                m = {"role": "assistant"}
-                text = "\n".join(text_blocks).strip()
-                if text:
-                    m["content"] = text
-                else:
-                    m["content"] = None
-                if tool_calls:
-                    m["tool_calls"] = tool_calls
-                messages.append(m)
-            elif role == "user":
-                if tool_results:
-                    for tr in tool_results:
-                        messages.append(tr)
-                if text_blocks:
-                    messages.append({"role": "user", "content": "\n".join(text_blocks)})
-            
-    tools = []
-    for t in anthropic_body.get("tools", []):
-        tools.append({
-            "type": "function",
-            "function": {
-                "name": t.get("name"),
-                "description": t.get("description", ""),
-                "parameters": t.get("input_schema", {})
-            }
-        })
-        
-    payload = {
-        "model": default_model,
-        "messages": messages,
-        "stream": anthropic_body.get("stream", True)
-    }
-    if tools:
-        payload["tools"] = tools
-    if "max_tokens" in anthropic_body:
-        payload["max_tokens"] = anthropic_body["max_tokens"]
-    if "temperature" in anthropic_body:
-        payload["temperature"] = anthropic_body["temperature"]
-    if "stop_sequences" in anthropic_body:
-        payload["stop"] = anthropic_body["stop_sequences"]
-    if "tool_choice" in anthropic_body:
-        tc = anthropic_body["tool_choice"]
-        if isinstance(tc, dict):
-            if tc.get("type") == "auto":
-                payload["tool_choice"] = "auto"
-            elif tc.get("type") == "any":
-                payload["tool_choice"] = "required"
-            elif tc.get("type") == "tool":
-                payload["tool_choice"] = {"type": "function", "function": {"name": tc.get("name")}}
-        elif isinstance(tc, str):
-            payload["tool_choice"] = tc
-        
-    return payload
+def anthropic_to_openai_chat(anthropic_body, default_model, provider_id=None):
+    return _modular_anthropic_to_openai_chat(anthropic_body, default_model, provider_id=provider_id)
 
 def kill_process_tree(proc):
     if proc is None:
@@ -1518,7 +1451,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
             active_requests = getattr(getattr(self, "server", None), "active_requests", 0)
             self.wfile.write(json.dumps({
                 "status": "clhub",
-                "version": "2.2",
+                "version": "3.0",
                 "fingerprint": BRIDGE_FINGERPRINT,
                 "pid": os.getpid(),
                 "active_requests": active_requests,
@@ -1627,13 +1560,14 @@ class ClagyHandler(BaseHTTPRequestHandler):
             if has_counter:
                 server.end_request()
 
-    def handle_openai_chat(self, provider, req_data, raise_prestream=False):
+    def handle_openai_chat(self, provider, req_data, raise_prestream=False, cross_provider=False, session_id=None):
         auth_header = self.headers.get("Authorization") or self.headers.get("x-api-key")
         api_key = get_provider_key(provider, auth_header)
+        pid = provider.get("id", "openai")
         if not api_key:
             key_name = provider.get('key_env', 'API_KEY')
             message = (f"Missing API key for {provider.get('name')}. "
-                       f"Set ${key_name} or run 'clhub key set {provider.get('id')}'.")
+                       f"Set ${key_name} or run 'clhub key set {pid}'.")
             if raise_prestream:
                 raise PrestreamFailure(401, "authentication_error", message, should_retry=False)
             self.send_error_json(401, "authentication_error", message)
@@ -1643,220 +1577,110 @@ class ClagyHandler(BaseHTTPRequestHandler):
         provider_models = provider.get("models", [])
         if (
             target_model.startswith("claude-")
-            or (target_model.startswith("gemini-") and provider.get("id") != "gemini")
+            or (target_model.startswith("gemini-") and pid != "gemini")
             or (provider_models and target_model not in provider_models)
         ):
             target_model = provider.get("default_model")
-            
+
         base_url = provider.get("base_url", "").rstrip("/")
         endpoint = f"{base_url}/chat/completions"
-        openai_payload = anthropic_to_openai_chat(req_data, target_model)
+        openai_payload = anthropic_to_openai_chat(req_data, target_model, provider_id=pid)
         req_bytes = json.dumps(openai_payload).encode("utf-8")
-        
+
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key}",
             "Accept": "text/event-stream" if openai_payload.get("stream") else "application/json"
         }
-        
+
         http_req = urllib.request.Request(endpoint, data=req_bytes, headers=headers, method="POST")
         msg_id = f"msg_{uuid.uuid4().hex[:24]}"
-        
+        breaker = get_circuit_breaker()
+        connect_timeout = 15 if cross_provider else 120
+
         try:
-            upstream_resp = urllib.request.urlopen(http_req, timeout=120)
+            upstream_resp = urllib.request.urlopen(http_req, timeout=connect_timeout)
         except urllib.error.HTTPError as e:
             err_body = e.read().decode('utf-8', errors='ignore')
             message = f"Upstream error ({e.code}): {err_body}"
             if raise_prestream:
                 raise PrestreamFailure(e.code, "api_error", message, should_retry=None)
+            breaker.record_failure(pid, classify_upstream_error(e.code, err_body), reason=message[:160])
             self.send_error_json(e.code, "api_error", message)
             return
         except Exception as e:
             message = f"Upstream connection failed: {e}"
             if raise_prestream:
                 raise PrestreamFailure(502, "api_error", message, should_retry=None)
+            breaker.record_failure(pid, ErrorKind.RETRYABLE, reason=message[:160])
             self.send_error_json(502, "api_error", message)
             return
 
+        est_in = estimate_request_tokens(req_data)
         if openai_payload.get("stream"):
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream')
             self.send_header('Transfer-Encoding', 'chunked')
             self.send_header('Cache-Control', 'no-cache')
             self.send_header('Connection', 'close')
+            if cross_provider:
+                self.send_header('x-clhub-routed-provider', pid)
             self.end_headers()
 
-            self.send_sse_event('message_start', {
-                "type": "message_start",
-                "message": {
-                    "id": msg_id,
-                    "type": "message",
-                    "role": "assistant",
-                    "model": target_model,
-                    "content": [],
-                    "stop_reason": None,
-                    "stop_sequence": None,
-                    "usage": {"input_tokens": 1, "output_tokens": 0}
-                }
-            })
-
-            active_tools = {}
-            next_block_idx = 0
-            text_block_idx = None
-            text_block_open = False
-            open_tool_blocks = set()
-            accumulated_output = ""
-            final_stop_reason = "end_turn"
+            translator = OpenAIToAnthropicSSETranslator(msg_id, target_model, est_input_tokens=est_in)
+            for ev_name, ev_data in translator.start_events():
+                self.send_sse_event(ev_name, ev_data)
 
             for line in upstream_resp:
                 line_str = line.decode('utf-8', errors='ignore').strip()
-                if not line_str.startswith("data: "):
+                if not line_str.startswith("data:"):
                     continue
-                data_str = line_str[6:].strip()
+                data_str = line_str[5:].strip()
                 if data_str == "[DONE]":
                     break
                 try:
                     chunk = json.loads(data_str)
                 except Exception:
                     continue
+                for ev_name, ev_data in translator.feed_chunk(chunk):
+                    self.send_sse_event(ev_name, ev_data)
 
-                choices = chunk.get("choices", [])
-                if not choices:
-                    continue
-                choice = choices[0]
-                delta = choice.get("delta", {})
-                
-                content = delta.get("content")
-                if content:
-                    accumulated_output += content
-                    if not text_block_open:
-                        text_block_idx = next_block_idx
-                        next_block_idx += 1
-                        self.send_sse_event('content_block_start', {
-                            "type": "content_block_start",
-                            "index": text_block_idx,
-                            "content_block": {"type": "text", "text": ""}
-                        })
-                        text_block_open = True
-                    self.send_sse_event('content_block_delta', {
-                        "type": "content_block_delta",
-                        "index": text_block_idx,
-                        "delta": {"type": "text_delta", "text": content}
-                    })
-                    
-                tool_calls = delta.get("tool_calls")
-                if tool_calls:
-                    if text_block_open:
-                        self.send_sse_event('content_block_stop', {"type": "content_block_stop", "index": text_block_idx})
-                        text_block_open = False
-                    for tc in tool_calls:
-                        tc_idx = tc.get("index", 0)
-                        if tc_idx not in active_tools:
-                            b_idx = next_block_idx
-                            next_block_idx += 1
-                            call_id = tc.get("id") or f"toolu_{uuid.uuid4().hex[:20]}"
-                            fn_name = tc.get("function", {}).get("name", "tool")
-                            active_tools[tc_idx] = {
-                                "block_idx": b_idx,
-                                "id": call_id,
-                                "name": fn_name
-                            }
-                            open_tool_blocks.add(b_idx)
-                            self.send_sse_event('content_block_start', {
-                                "type": "content_block_start",
-                                "index": b_idx,
-                                "content_block": {"type": "tool_use", "id": call_id, "name": fn_name, "input": {}}
-                            })
-                        else:
-                            if tc.get("id"):
-                                active_tools[tc_idx]["id"] = tc.get("id")
-                            if tc.get("function", {}).get("name"):
-                                active_tools[tc_idx]["name"] = tc.get("function", {}).get("name")
-                        
-                        fn_args = tc.get("function", {}).get("arguments")
-                        if fn_args:
-                            accumulated_output += fn_args
-                            b_idx = active_tools[tc_idx]["block_idx"]
-                            self.send_sse_event('content_block_delta', {
-                                "type": "content_block_delta",
-                                "index": b_idx,
-                                "delta": {"type": "input_json_delta", "partial_json": fn_args}
-                            })
-
-                finish_reason = choice.get("finish_reason")
-                if finish_reason:
-                    if finish_reason == "length":
-                        final_stop_reason = "max_tokens"
-                    elif finish_reason in ("tool_calls", "function_call"):
-                        final_stop_reason = "tool_use"
-                    elif finish_reason == "stop":
-                        final_stop_reason = "end_turn"
-                    else:
-                        final_stop_reason = "end_turn"
-
-            if text_block_open:
-                self.send_sse_event('content_block_stop', {"type": "content_block_stop", "index": text_block_idx})
-            for b_idx in sorted(open_tool_blocks):
-                self.send_sse_event('content_block_stop', {"type": "content_block_stop", "index": b_idx})
-            if not accumulated_output and not active_tools:
-                self.send_sse_event('content_block_start', {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})
-                self.send_sse_event('content_block_delta', {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": " "}})
-                self.send_sse_event('content_block_stop', {"type": "content_block_stop", "index": 0})
-                
-            self.send_sse_event('message_delta', {
-                "type": "message_delta",
-                "delta": {"stop_reason": final_stop_reason, "stop_sequence": None},
-                "usage": {"output_tokens": max(1, len(accumulated_output)//4)}
-            })
-            self.send_sse_event('message_stop', {"type": "message_stop"})
+            for ev_name, ev_data in translator.finish_events():
+                self.send_sse_event(ev_name, ev_data)
             self.end_chunks()
+            if session_id and translator.usage_input_tokens:
+                SESSION_USAGE_LRU.set(session_id, translator.usage_input_tokens + translator.usage_cached_tokens)
+            breaker.record_success(pid)
         else:
             resp_data = json.loads(upstream_resp.read().decode("utf-8"))
-            choices = resp_data.get("choices", [{}])
-            msg = choices[0].get("message", {})
-            content_text = msg.get("content", "")
-            content_blocks = [{"type": "text", "text": content_text or " "}]
-            
-            stop_reason = "end_turn"
-            tool_calls = msg.get("tool_calls", [])
-            if tool_calls:
-                stop_reason = "tool_use"
-                content_blocks = []
-                if content_text:
-                    content_blocks.append({"type": "text", "text": content_text})
-                for tc in tool_calls:
-                    fn = tc.get("function", {})
-                    args_parsed = {}
-                    try:
-                        args_parsed = json.loads(fn.get("arguments", "{}"))
-                    except (BrokenPipeError, ConnectionResetError, socket.error):
-                        raise
-                    except Exception:
-                        pass
-                    content_blocks.append({
-                        "type": "tool_use",
-                        "id": tc.get("id") or f"toolu_{uuid.uuid4().hex[:20]}",
-                        "name": fn.get("name"),
-                        "input": args_parsed
-                    })
-                    
-            resp_body = {
-                "id": msg_id,
-                "type": "message",
-                "role": "assistant",
-                "model": target_model,
-                "content": content_blocks,
-                "stop_reason": stop_reason,
-                "usage": {
-                    "input_tokens": 1,
-                    "output_tokens": max(1, len(content_text)//4)
-                }
-            }
+            resp_body = openai_response_to_anthropic(resp_data, msg_id, target_model)
+            if session_id:
+                u = resp_body.get("usage") or {}
+                in_tok = int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0)
+                if in_tok > 1:
+                    SESSION_USAGE_LRU.set(session_id, in_tok)
+            breaker.record_success(pid)
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
             self.send_header('Connection', 'close')
+            if cross_provider:
+                self.send_header('x-clhub-routed-provider', pid)
             self.end_headers()
             self.wfile.write(json.dumps(resp_body).encode())
+
+    def _build_providers_map(self, extra_ids=()):
+        pmap = {}
+        for p in load_providers():
+            if isinstance(p, dict) and p.get("id"):
+                pmap[p["id"]] = p
+        for pid in set(list(pmap.keys()) + list(extra_ids) + ["gemini", "deepseek", "ollama"]):
+            resolved = get_provider(pid)
+            if resolved:
+                pmap[pid] = resolved
+            elif pid in pmap and get_provider(pid) is None:
+                # Honor monkeypatched get_provider returning None in isolated tests
+                del pmap[pid]
+        return pmap
 
     def resolve_fallback_provider(self):
         fb_spec = (self.headers.get("x-clhub-fallback") or os.environ.get("CLHUB_FALLBACK_PROVIDER", "")).strip()
@@ -1874,17 +1698,34 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 return prov
         return None
 
-    def handle_anthropic_proxy(self, provider, req_data, *, fallback=False):
+    def resolve_fallback_candidates(self, req_data, scenario="default", requested_model=""):
+        fb_spec = (self.headers.get("x-clhub-fallback") or os.environ.get("CLHUB_FALLBACK_PROVIDER", "")).strip()
+        if not fb_spec:
+            return [], []
+        extra_ids = [c.strip() for c in fb_spec.split(",") if c.strip()]
+        pmap = self._build_providers_map(extra_ids)
+        auth_header = self.headers.get("Authorization") or self.headers.get("x-api-key")
+        return plan_fallback_chain(
+            explicit_spec=fb_spec,
+            scenario=scenario,
+            requested_model=requested_model,
+            est_tokens=estimate_request_tokens(req_data),
+            has_multimodal=request_has_multimodal(req_data),
+            providers_by_id=pmap,
+            has_key=lambda pid: bool(get_provider_key(pmap[pid], auth_header)),
+            breaker=get_circuit_breaker(),
+        )
+
+    def handle_anthropic_proxy(self, provider, req_data, *, fallback=False, raise_prestream=False, ollama_num_ctx=None, session_id=None):
         auth_header = self.headers.get("Authorization") or self.headers.get("x-api-key")
         api_key = get_provider_key(provider, auth_header)
+        pid = provider.get("id", "anthropic")
         if not api_key and provider.get("auth") != "local":
             key_name = provider.get("key_env", "API_KEY")
-            self.send_error_json(
-                401,
-                "authentication_error",
-                f"Missing API key for {provider.get('name')}. Set ${key_name} or run 'clhub key set {provider.get('id')}'.",
-                should_retry=False,
-            )
+            message = f"Missing API key for {provider.get('name')}. Set ${key_name} or run 'clhub key set {pid}'."
+            if raise_prestream:
+                raise PrestreamFailure(401, "authentication_error", message, should_retry=False)
+            self.send_error_json(401, "authentication_error", message, should_retry=False)
             return
 
         payload = dict(req_data)
@@ -1897,16 +1738,23 @@ class ClagyHandler(BaseHTTPRequestHandler):
         if thinking_adjusted:
             payload["thinking"] = {"type": "disabled"}
             self.log_message("DeepSeek fallback: thinking disabled for incomplete assistant reasoning history")
+        payload, rectify_notes = rectify_anthropic_payload(
+            payload, pid, cross_provider=fallback, ollama_num_ctx=ollama_num_ctx
+        )
+        if rectify_notes:
+            self.log_message("Rectifier (%s): %s", pid, ",".join(rectify_notes))
         stream = bool(payload.get("stream", False))
 
         base_url = provider.get("base_url", "").rstrip("/")
         endpoint = f"{base_url}/v1/messages"
         context_adjustment = None
-        if fallback and provider.get("id") == "deepseek":
+        if fallback and pid == "deepseek":
             try:
                 req_bytes, context_adjustment = fit_deepseek_fallback(payload, provider)
             except ValueError as exc:
                 self.log_message("DeepSeek fallback context rejected: %s", exc)
+                if raise_prestream:
+                    raise PrestreamFailure(400, "invalid_request_error", str(exc), should_retry=False)
                 self.send_error_json(400, "invalid_request_error", str(exc), should_retry=False)
                 return
             if context_adjustment:
@@ -1925,14 +1773,23 @@ class ClagyHandler(BaseHTTPRequestHandler):
 
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         http_req = urllib.request.Request(endpoint, data=req_bytes, headers=headers, method="POST")
+        breaker = get_circuit_breaker()
         try:
             upstream_resp = opener.open(http_req, timeout=120)
         except urllib.error.HTTPError as e:
             err_body = e.read().decode("utf-8", errors="ignore")
-            self.send_error_json(e.code, "api_error", f"Upstream error ({e.code}): {err_body}", should_retry=False)
+            message = f"Upstream error ({e.code}): {err_body}"
+            if raise_prestream:
+                raise PrestreamFailure(e.code, "api_error", message, should_retry=False)
+            breaker.record_failure(pid, classify_upstream_error(e.code, err_body), reason=message[:160])
+            self.send_error_json(e.code, "api_error", message, should_retry=False)
             return
         except Exception as e:
-            self.send_error_json(502, "api_error", f"Upstream connection failed: {e}", should_retry=False)
+            message = f"Upstream connection failed: {e}"
+            if raise_prestream:
+                raise PrestreamFailure(502, "api_error", message, should_retry=False)
+            breaker.record_failure(pid, ErrorKind.RETRYABLE, reason=message[:160])
+            self.send_error_json(502, "api_error", message, should_retry=False)
             return
 
         with upstream_resp:
@@ -1943,6 +1800,8 @@ class ClagyHandler(BaseHTTPRequestHandler):
                     self.send_header("x-clhub-thinking", "disabled-incomplete-history")
                 if context_adjustment:
                     self.send_header("x-clhub-context", context_adjustment)
+                if fallback:
+                    self.send_header("x-clhub-routed-provider", pid)
                 self.send_header("Transfer-Encoding", "chunked")
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Connection", "close")
@@ -1954,40 +1813,171 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 self.end_chunks()
             else:
                 raw_body = upstream_resp.read()
+                if session_id:
+                    try:
+                        parsed = json.loads(raw_body.decode("utf-8", errors="ignore"))
+                        u = parsed.get("usage") or {}
+                        in_tok = int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0)
+                        if in_tok > 1:
+                            SESSION_USAGE_LRU.set(session_id, in_tok)
+                    except Exception:
+                        pass
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 if thinking_adjusted:
                     self.send_header("x-clhub-thinking", "disabled-incomplete-history")
                 if context_adjustment:
                     self.send_header("x-clhub-context", context_adjustment)
+                if fallback:
+                    self.send_header("x-clhub-routed-provider", pid)
                 self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(raw_body)
+        breaker.record_success(pid)
 
-    def dispatch_fallback(self, provider, req_data):
+    def dispatch_fallback(self, provider, req_data, *, raise_prestream=False, ollama_num_ctx=None, session_id=None):
         if provider.get("protocol") == "anthropic":
-            self.handle_anthropic_proxy(provider, req_data, fallback=True)
+            self.handle_anthropic_proxy(
+                provider, req_data, fallback=True, raise_prestream=raise_prestream,
+                ollama_num_ctx=ollama_num_ctx, session_id=session_id,
+            )
         else:
-            self.handle_openai_chat(provider, req_data)
+            self.handle_openai_chat(
+                provider, req_data, raise_prestream=raise_prestream, cross_provider=True, session_id=session_id,
+            )
+
+    def dispatch_fallback_chain(self, req_data, scenario, requested_model, *, session_id=None):
+        """Execute Carbon's ordered cross-provider fallback chain with circuit breaker tracking.
+
+        Returns (handled: bool, failure_notes: list[str]).
+        """
+        candidates, skipped = self.resolve_fallback_candidates(req_data, scenario=scenario, requested_model=requested_model)
+        notes = list(skipped)
+        if not candidates:
+            return False, notes
+
+        breaker = get_circuit_breaker()
+        for cand in candidates:
+            pid = cand.provider.get("id", "unknown")
+            cand_req = dict(req_data, model=cand.model)
+            self.log_message("Cross-provider fallback attempt: scenario=%s -> provider=%s model=%s",
+                             scenario, pid, cand.model)
+            try:
+                self.dispatch_fallback(
+                    cand.provider, cand_req, raise_prestream=True,
+                    ollama_num_ctx=cand.ollama_num_ctx, session_id=session_id,
+                )
+                return True, notes
+            except PrestreamFailure as pf:
+                kind = classify_upstream_error(pf.status, pf.message)
+                breaker.record_failure(pid, kind, retry_after=pf.retry_after, reason=pf.message[:160])
+                notes.append(f"{pid}:HTTP-{pf.status}({kind})")
+                self.log_message("Fallback hop failed: provider=%s status=%s kind=%s", pid, pf.status, kind)
+                if kind == ErrorKind.NON_RETRYABLE:
+                    self.send_error_json(pf.status, pf.err_type, pf.message, pf.retry_after, pf.should_retry)
+                    return True, notes
+        return False, notes
 
     def handle_agy(self, req_data):
         requested_model = req_data.get("model", "")
         if not requested_model:
             self.send_error_json(400, "invalid_request_error", "Missing required 'model' parameter")
             return
+
+        # P0-2: Scenario-based intelligent routing (image & longContext intercept BEFORE background)
+        pmap = self._build_providers_map(["agy", "gemini", "deepseek", "ollama"])
+        auth_header = self.headers.get("Authorization") or self.headers.get("x-api-key")
+        decision = route_request(
+            "agy",
+            req_data,
+            providers_by_id=pmap,
+            has_key=lambda pid: bool(get_provider_key(pmap[pid], auth_header)),
+            usage_lru=SESSION_USAGE_LRU,
+        )
+        req_data = decision.mutated_req_data
+        scenario = decision.scenario
+        session_id = decision.session_id
+
+        if decision.overridden and decision.provider_id != "agy":
+            routed_prov = pmap.get(decision.provider_id)
+            breaker = get_circuit_breaker()
+            allowed, rem, _ = breaker.evaluate(decision.provider_id)
+            if routed_prov and allowed:
+                self.log_message(
+                    "Scenario route: scenario=%s model=%s -> provider=%s model=%s (est_tokens=%d)",
+                    scenario, requested_model, decision.provider_id, decision.model, decision.est_tokens,
+                )
+                try:
+                    self.dispatch_fallback(
+                        routed_prov, req_data, raise_prestream=True, session_id=session_id
+                    )
+                    return
+                except PrestreamFailure as pf:
+                    kind = classify_upstream_error(pf.status, pf.message)
+                    breaker.record_failure(decision.provider_id, kind, retry_after=pf.retry_after, reason=pf.message[:160])
+                    self.log_message(
+                        "Scenario route %s -> %s failed (HTTP %s, %s); falling back to AGY",
+                        scenario, decision.provider_id, pf.status, kind,
+                    )
+                    req_data = dict(req_data, model=requested_model)
+            elif routed_prov:
+                self.log_message("Scenario route %s -> %s skipped (cooldown %ss); using AGY",
+                                 scenario, decision.provider_id, rem)
+                req_data = dict(req_data, model=requested_model)
+
         try:
-            agy_model = resolve_agy_model(requested_model)
+            agy_model = resolve_agy_model(req_data.get("model") or requested_model)
         except ValueError as err:
             self.send_error_json(400, "invalid_request_error", str(err))
             return
         accounts = get_agy_accounts()
         candidates = []
         last_blocked = None
+        earliest_reset_iso = None
+        earliest_reset_epoch = None
+
+        # P0-4: Optional real-time official `/usage` waterline check (only for real AGY binary or explicit opt-in)
+        agy_bin = AGY_BIN if os.path.exists(AGY_BIN) else "agy"
+        usage_probe_env = os.environ.get("CLHUB_AGY_USAGE_PROBE", "").strip().lower()
+        usage_probe_enabled = (
+            usage_probe_env in ("1", "true", "on")
+            or (usage_probe_env not in ("0", "false", "off") and os.path.abspath(agy_bin) == os.path.abspath(DEFAULT_AGY_BIN))
+        )
+
         try:
             for acct in accounts:
-                blocked = cached_quota_failure(agy_model, acct["id"])
+                try:
+                    blocked = cached_quota_failure(agy_model, acct["id"])
+                except TypeError:
+                    blocked = cached_quota_failure(agy_model)
+                if not blocked and usage_probe_enabled:
+                    usage_doc = get_cached_or_probe_usage(
+                        acct["id"], agy_bin, acct.get("home"), ttl_seconds=60
+                    )
+                    exhausted, rem_5h, rem_wk, reset_ep, reset_iso = bucket_status_for_model(usage_doc, agy_model)
+                    if exhausted:
+                        secs = max(60, int(reset_ep - time.time())) if reset_ep and reset_ep > time.time() else 3600
+                        try:
+                            remember_quota_failure(agy_model, secs, acct["id"])
+                        except Exception:
+                            pass
+                        blocked = AgyFailure(
+                            429,
+                            f"AGY usage waterline reached for model '{agy_model}' (account '{acct['id']}', "
+                            f"5h={rem_5h}, weekly={rem_wk}, resets={reset_iso or 'unknown'})",
+                            retry_after=secs,
+                            hard_quota=True,
+                        )
+                        if reset_ep and (earliest_reset_epoch is None or reset_ep < earliest_reset_epoch):
+                            earliest_reset_epoch = reset_ep
+                            earliest_reset_iso = reset_iso
                 if blocked:
                     last_blocked = blocked
+                    if blocked.retry_after:
+                        ep = time.time() + blocked.retry_after
+                        if earliest_reset_epoch is None or ep < earliest_reset_epoch:
+                            earliest_reset_epoch = ep
+                            earliest_reset_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ep))
                     self.log_message("AGY account cooldown: account=%s model=%s remaining=%ss",
                                      acct["id"], agy_model, blocked.retry_after)
                 else:
@@ -1996,13 +1986,18 @@ class ClagyHandler(BaseHTTPRequestHandler):
             self.send_error_json(503, "api_error", f"Cannot read AGY quota state: {err}", should_retry=False)
             return
         if not candidates:
-            fb = self.resolve_fallback_provider()
-            if fb:
-                self.log_message("AGY quota fallback (cached, all accounts): model=%s -> provider=%s", agy_model, fb.get("id"))
-                self.dispatch_fallback(fb, req_data)
+            handled, fb_notes = self.dispatch_fallback_chain(
+                req_data, scenario=scenario, requested_model=requested_model, session_id=session_id
+            )
+            if handled:
                 return
-            self.log_message("AGY quota cooldown: model=%s remaining=%ss upstream=not_called", agy_model, last_blocked.retry_after)
-            self.send_error_json(429, "rate_limit_error", str(last_blocked), last_blocked.retry_after, False)
+            self.log_message("AGY quota cooldown: model=%s remaining=%ss upstream=not_called fb=%s",
+                             agy_model, last_blocked.retry_after, ",".join(fb_notes))
+            detail = str(last_blocked)
+            if fb_notes and fb_notes != ["fallback-disabled"]:
+                reset_hint = f" AGY earliest reset_at: {earliest_reset_iso}." if earliest_reset_iso else ""
+                detail = f"{detail}{reset_hint} Fallback chain exhausted ({', '.join(fb_notes)})."
+            self.send_error_json(429, "rate_limit_error", detail, last_blocked.retry_after, False)
             return
         # Anthropic Messages defaults to JSON. Auto-mode classifier calls omit
         # stream; returning SSE makes the non-streaming SDK wait/retry instead
@@ -2024,12 +2019,13 @@ class ClagyHandler(BaseHTTPRequestHandler):
             has_next = idx + 1 < len(candidates)
             if self._handle_agy_attempt(
                 req_data, agy_model, requested_model, prompt, msg_id, stream, acct, has_next,
-                eff_messages=eff_messages, initial_seen_reminders=seen_reminders
+                eff_messages=eff_messages, initial_seen_reminders=seen_reminders,
+                scenario=scenario, session_id=session_id,
             ):
                 return
 
     def _handle_agy_attempt(self, req_data, agy_model, requested_model, prompt, msg_id, stream, account, has_next_account,
-                            eff_messages=None, initial_seen_reminders=None):
+                            eff_messages=None, initial_seen_reminders=None, scenario="default", session_id=None):
         acct_id = account["id"]
         agy_bin = AGY_BIN if os.path.exists(AGY_BIN) else "agy"
         warm_enabled = should_use_warm_pool(agy_bin) and eff_messages is not None
@@ -2209,31 +2205,28 @@ class ClagyHandler(BaseHTTPRequestHandler):
                                         if tool_call_tag not in after_close:
                                             after_close = _strip_hallucinated_next_turn(after_close)
                                         pending_stream_text = after_close
-                                        try:
-                                            tc_obj = json.loads(tc_json_str.strip())
-                                            tc_name = tc_obj.get("name")
-                                            tc_args = tc_obj.get("arguments", {})
-                                            if tc_name:
-                                                b_idx = next_block_idx
-                                                next_block_idx += 1
-                                                call_id = f"toolu_{uuid.uuid4().hex[:20]}"
-                                                self.send_sse_event('content_block_start', {
-                                                    "type": "content_block_start",
-                                                    "index": b_idx,
-                                                    "content_block": {"type": "tool_use", "id": call_id, "name": tc_name, "input": {}}
-                                                })
-                                                self.send_sse_event('content_block_delta', {
-                                                    "type": "content_block_delta",
-                                                    "index": b_idx,
-                                                    "delta": {"type": "input_json_delta", "partial_json": json.dumps(tc_args)}
-                                                })
-                                                self.send_sse_event('content_block_stop', {
-                                                    "type": "content_block_stop",
-                                                    "index": b_idx
-                                                })
-                                                tool_calls_emitted.append({"name": tc_name, "arguments": tc_args})
-                                        except Exception:
-                                            pass
+                                        tc_obj = parse_tool_call_json(tc_json_str)
+                                        if tc_obj:
+                                            tc_name = tc_obj["name"]
+                                            tc_args = tc_obj["arguments"]
+                                            b_idx = next_block_idx
+                                            next_block_idx += 1
+                                            call_id = f"toolu_{uuid.uuid4().hex[:20]}"
+                                            self.send_sse_event('content_block_start', {
+                                                "type": "content_block_start",
+                                                "index": b_idx,
+                                                "content_block": {"type": "tool_use", "id": call_id, "name": tc_name, "input": {}}
+                                            })
+                                            self.send_sse_event('content_block_delta', {
+                                                "type": "content_block_delta",
+                                                "index": b_idx,
+                                                "delta": {"type": "input_json_delta", "partial_json": json.dumps(tc_args)}
+                                            })
+                                            self.send_sse_event('content_block_stop', {
+                                                "type": "content_block_stop",
+                                                "index": b_idx
+                                            })
+                                            tool_calls_emitted.append({"name": tc_name, "arguments": tc_args})
                                         continue
                                     else:
                                         pending_stream_text = tool_call_tag + post_tag
@@ -2466,10 +2459,10 @@ class ClagyHandler(BaseHTTPRequestHandler):
                                  acct_id, agy_model, failure.status)
                 return False
             if not stream_started and failure.status in (429, 502, 503, 504):
-                fb = self.resolve_fallback_provider()
-                if fb:
-                    self.log_message("AGY quota/upstream fallback (live): model=%s status=%s -> provider=%s", agy_model, failure.status, fb.get("id"))
-                    self.dispatch_fallback(fb, req_data)
+                handled, _ = self.dispatch_fallback_chain(
+                    req_data, scenario=scenario, requested_model=requested_model, session_id=session_id
+                )
+                if handled:
                     return True
             raw = getattr(failure, 'raw', None)
             message = describe_agy_failure(raw, agy_model, proc.returncode)[1] if raw else str(failure)
@@ -2489,10 +2482,10 @@ class ClagyHandler(BaseHTTPRequestHandler):
             if proc is not None:
                 kill_process_tree(proc)
             if not stream_started:
-                fb = self.resolve_fallback_provider()
-                if fb:
-                    self.log_message("AGY timeout fallback (live): model=%s -> provider=%s", agy_model, fb.get("id"))
-                    self.dispatch_fallback(fb, req_data)
+                handled, _ = self.dispatch_fallback_chain(
+                    req_data, scenario=scenario, requested_model=requested_model, session_id=session_id
+                )
+                if handled:
                     return True
             if stream:
                 try:

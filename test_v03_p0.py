@@ -1,0 +1,459 @@
+"""Comprehensive offline unit & local-HTTP tests for clhub v0.3.0 P0-1 ~ P0-4."""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+import bridge
+from clhub_bridge.agy_usage import (
+    bucket_status_for_model,
+    format_usage_summary,
+    parse_usage_json,
+)
+from clhub_bridge.breaker import (
+    CircuitBreaker,
+    ErrorKind,
+    classify_upstream_error,
+    plan_fallback_chain,
+)
+from clhub_bridge.router import SessionUsageLRU, route_request
+from clhub_bridge.tool_args import parse_tool_call_json, repair_tool_json
+from clhub_bridge.transformers import (
+    OpenAIToAnthropicSSETranslator,
+    anthropic_to_openai_chat,
+    estimate_tokens,
+    openai_response_to_anthropic,
+    rectify_anthropic_payload,
+    request_has_multimodal,
+)
+
+
+SAMPLE_USAGE_JSON = json.dumps({
+    "conversation_id": "",
+    "status": "SUCCESS",
+    "command": {
+        "name": "usage",
+        "data": {
+            "groups": [
+                {
+                    "name": "Gemini Models",
+                    "buckets": [
+                        {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.40, "reset_time": "2026-12-03T07:57:53Z"},
+                        {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.60, "reset_time": "2026-11-27T11:54:50Z"},
+                    ],
+                },
+                {
+                    "name": "Claude and GPT models",
+                    "buckets": [
+                        {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.0, "reset_time": "2026-12-02T03:29:04Z"},
+                        {"id": "3p-5h", "window": "5h", "disabled": True, "remaining_fraction": 1},
+                    ],
+                },
+            ]
+        },
+    },
+})
+
+
+class TestP01ToolRepairAndTransformers(unittest.TestCase):
+    def test_repair_tool_json_handles_malformed_llm_outputs(self):
+        # Trailing comma + markdown fence
+        d1, _ = repair_tool_json('```json\n{"path": "/tmp/a.py",}\n```')
+        self.assertEqual(d1, {"path": "/tmp/a.py"})
+
+        # Raw newline inside JSON string
+        d2, _ = repair_tool_json('{"code": "line1\nline2"}')
+        self.assertEqual(d2, {"code": "line1\nline2"})
+
+        # Truncated JSON
+        d3, _ = repair_tool_json('{"cmd": "ls -la", "nested": {"ok": true')
+        self.assertEqual(d3["cmd"], "ls -la")
+        self.assertEqual(d3["nested"]["ok"], True)
+
+        # Single-quoted Python dict
+        d4, _ = repair_tool_json("{'a': 1, 'b': true}")
+        self.assertEqual(d4, {"a": 1, "b": True})
+
+        # Unrecoverable garbage falls back safely
+        d5, s5 = repair_tool_json("<<<totally broken>>>")
+        self.assertEqual(d5, {})
+        self.assertEqual(s5, "{}")
+
+    def test_parse_tool_call_json_repairs_agy_xml_block(self):
+        tcs, clean = bridge.parse_tool_calls(
+            'Running check\n<tool_call>{"name": "Bash", "arguments": {"command": "echo hi\nworld",}}</tool_call>'
+        )
+        self.assertIsNotNone(tcs)
+        self.assertEqual(tcs[0]["name"], "Bash")
+        self.assertEqual(tcs[0]["arguments"]["command"], "echo hi\nworld")
+        self.assertEqual(clean, "Running check")
+
+    def test_anthropic_to_openai_chat_strips_server_tools_schema_and_keeps_images(self):
+        req = {
+            "model": "gemini-4-hydrogen",
+            "stream": True,
+            "thinking": {"type": "enabled", "budget_tokens": 4096},
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "describe this"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}},
+                ],
+            }],
+            "tools": [
+                {"type": "web_search_20250305", "name": "web_search"},
+                {
+                    "name": "Read",
+                    "description": "Read file",
+                    "input_schema": {"$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "properties": {}},
+                },
+            ],
+        }
+        out = anthropic_to_openai_chat(req, "gemini-4-hydrogen", provider_id="gemini")
+        self.assertEqual(out["stream_options"], {"include_usage": True})
+        self.assertEqual(out["reasoning_effort"], "medium")
+        self.assertEqual(len(out["tools"]), 1)
+        self.assertEqual(out["tools"][0]["function"]["name"], "Read")
+        self.assertNotIn("$schema", out["tools"][0]["function"]["parameters"])
+        user_content = out["messages"][0]["content"]
+        self.assertIsInstance(user_content, list)
+        self.assertEqual(user_content[1]["type"], "image_url")
+        self.assertIn("data:image/png;base64,AAAA", user_content[1]["image_url"]["url"])
+
+    def test_openai_sse_translator_reasoning_tool_closure_usage_and_error(self):
+        tr = OpenAIToAnthropicSSETranslator("msg_1", "gemini-4-hydrogen", est_input_tokens=10)
+        events = list(tr.start_events())
+        events.extend(tr.feed_chunk({"choices": [{"delta": {"reasoning_content": "step 1"}}]}))
+        events.extend(tr.feed_chunk({"choices": [{"delta": {"reasoning": " step 2"}}]}))
+        # Tool call immediately after reasoning must close thinking block cleanly!
+        events.extend(tr.feed_chunk({
+            "choices": [{
+                "delta": {"tool_calls": [{"index": 0, "id": "call_1", "function": {"name": "Read", "arguments": '{"p":1}'}}]},
+                "finish_reason": "tool_calls",
+            }]
+        }))
+        events.extend(tr.feed_chunk({
+            "choices": [],
+            "usage": {"prompt_tokens": 120, "completion_tokens": 45, "prompt_tokens_details": {"cached_tokens": 80}},
+        }))
+        events.extend(tr.finish_events())
+
+        types = [(name, payload.get("delta", {}).get("type") or payload.get("content_block", {}).get("type")) for name, payload in events]
+        self.assertIn(("content_block_start", "thinking"), types)
+        self.assertIn(("content_block_delta", "thinking_delta"), types)
+        self.assertIn(("content_block_delta", "signature_delta"), types)
+        self.assertIn(("content_block_start", "tool_use"), types)
+        msg_delta = [p for n, p in events if n == "message_delta"][0]
+        self.assertEqual(msg_delta["delta"]["stop_reason"], "tool_use")
+        self.assertEqual(msg_delta["usage"]["input_tokens"], 40)
+        self.assertEqual(msg_delta["usage"]["cache_read_input_tokens"], 80)
+        self.assertEqual(msg_delta["usage"]["output_tokens"], 45)
+
+        # In-stream error translation
+        err_evs = tr.feed_chunk({"error": {"message": "upstream boom"}})
+        self.assertEqual(err_evs[0][0], "error")
+        self.assertIn("upstream boom", err_evs[0][1]["error"]["message"])
+
+    def test_nonstream_openai_response_repairs_broken_tool_args(self):
+        resp = openai_response_to_anthropic({
+            "choices": [{
+                "message": {
+                    "reasoning_content": "thought",
+                    "content": "ok",
+                    "tool_calls": [{"id": "c1", "function": {"name": "Bash", "arguments": '{"cmd": "ls",}'}}],
+                }
+            }],
+            "usage": {"prompt_tokens": 50, "completion_tokens": 12},
+        }, "msg_2", "deepseek-reasoner")
+        self.assertEqual(resp["stop_reason"], "tool_use")
+        self.assertEqual(resp["content"][0]["type"], "thinking")
+        self.assertEqual(resp["content"][2]["input"], {"cmd": "ls"})
+        self.assertEqual(resp["usage"]["output_tokens"], 12)
+
+
+class TestP02ScenarioRouting(unittest.TestCase):
+    def setUp(self):
+        self.providers = {
+            "agy": {"id": "agy", "protocol": "local-process", "auth": "subscription"},
+            "gemini": {"id": "gemini", "protocol": "openai-chat", "auth": "api", "default_model": "gemini-4-hydrogen", "models": ["gemini-4-hydrogen", "gemini-3.8-flash"]},
+            "deepseek": {"id": "deepseek", "protocol": "anthropic", "auth": "api", "default_model": "deepseek-chat", "models": ["deepseek-chat", "deepseek-reasoner"]},
+            "ollama": {"id": "ollama", "protocol": "anthropic", "auth": "local", "default_model": "qwen2.5-coder:32b"},
+        }
+        self.lru = SessionUsageLRU(10)
+
+    def test_haiku_background_routes_to_deepseek_chat(self):
+        req = {"model": "claude-haiku-4-5", "messages": [{"role": "user", "content": "summarize title"}]}
+        dec = route_request("agy", req, providers_by_id=self.providers, has_key=lambda p: p in ("deepseek", "gemini"), usage_lru=self.lru, config={})
+        self.assertEqual(dec.scenario, "background")
+        self.assertEqual(dec.provider_id, "deepseek")
+        self.assertEqual(dec.model, "deepseek-chat")
+        self.assertTrue(dec.overridden)
+
+    def test_multimodal_intercepts_before_background_never_hits_deepseek(self):
+        req = {
+            "model": "claude-haiku-4-5",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "image", "source": {"type": "base64", "data": "abc"}}]}
+                ],
+            }],
+        }
+        self.assertTrue(request_has_multimodal(req))
+        dec = route_request("agy", req, providers_by_id=self.providers, has_key=lambda p: True, usage_lru=self.lru, config={})
+        self.assertEqual(dec.scenario, "image")
+        self.assertNotEqual(dec.provider_id, "deepseek")
+        self.assertEqual(dec.provider_id, "agy")
+
+    def test_long_context_with_hysteresis_intercepts_before_background(self):
+        self.lru.set("sess42", 110_000)
+        # Current est ~25k (>20k hysteresis floor) + Haiku model -> MUST stay out of deepseek!
+        req = {
+            "model": "claude-haiku-4-5",
+            "metadata": {"user_id": "u_session_sess42"},
+            "messages": [{"role": "user", "content": "x" * 100_000}],
+        }
+        dec = route_request("agy", req, providers_by_id=self.providers, has_key=lambda p: True, usage_lru=self.lru, config={})
+        self.assertEqual(dec.scenario, "longContext")
+        self.assertEqual(dec.provider_id, "agy")
+
+    def test_subagent_tag_extracted_and_stripped(self):
+        req = {
+            "model": "gemini-4-hydrogen-medium",
+            "system": [{"type": "text", "text": "<CLHUB-SUBAGENT-MODEL>deepseek,deepseek-chat</CLHUB-SUBAGENT-MODEL>You are a helper."}],
+            "messages": [{"role": "user", "content": "hi"}],
+        }
+        dec = route_request("agy", req, providers_by_id=self.providers, has_key=lambda p: True, usage_lru=self.lru, config={})
+        self.assertEqual(dec.scenario, "subagent")
+        self.assertEqual(dec.provider_id, "deepseek")
+        self.assertEqual(dec.model, "deepseek-chat")
+        self.assertNotIn("CLHUB-SUBAGENT-MODEL", dec.mutated_req_data["system"][0]["text"])
+
+
+class TestP03BreakerRectifierAndFallbackChain(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.breaker = CircuitBreaker(state_path=os.path.join(self.tmp.name, "breaker.json"))
+        self.providers = {
+            "gemini": {"id": "gemini", "protocol": "openai-chat", "auth": "api", "default_model": "gemini-4-hydrogen", "models": ["gemini-4-hydrogen", "gemini-3.8-flash"]},
+            "deepseek": {"id": "deepseek", "protocol": "anthropic", "auth": "api", "default_model": "deepseek-chat", "models": ["deepseek-chat", "deepseek-reasoner"]},
+            "ollama": {"id": "ollama", "protocol": "anthropic", "auth": "local", "base_url": "http://127.0.0.1:11434", "default_model": "qwen2.5-coder:32b"},
+        }
+
+    def test_circuit_breaker_error_classification_and_corrupt_recovery(self):
+        self.assertEqual(classify_upstream_error(400, "bad schema"), ErrorKind.NON_RETRYABLE)
+        self.assertEqual(classify_upstream_error(429, "quota"), ErrorKind.QUOTA_EXHAUSTED)
+        self.assertEqual(classify_upstream_error(402, "insufficient balance"), ErrorKind.QUOTA_EXHAUSTED)
+        self.assertEqual(classify_upstream_error(503, "unavailable"), ErrorKind.RETRYABLE)
+
+        # Non-retryable 400 must never poison breaker
+        tripped, cd = self.breaker.record_failure("gemini", ErrorKind.NON_RETRYABLE)
+        self.assertFalse(tripped)
+        self.assertEqual(cd, 0)
+        self.assertTrue(self.breaker.evaluate("gemini")[0])
+
+        # Quota error locks 5m -> 10m exponential backoff
+        t0 = 1_000_000.0
+        tripped1, cd1 = self.breaker.record_failure("gemini", ErrorKind.QUOTA_EXHAUSTED, now=t0)
+        self.assertTrue(tripped1)
+        self.assertEqual(cd1, 300)
+        self.assertFalse(self.breaker.evaluate("gemini", now=t0 + 100)[0])
+        # Half-open allowed after cooldown
+        self.assertTrue(self.breaker.evaluate("gemini", now=t0 + 301)[0])
+        # Failed probe escalates to 600s
+        tripped2, cd2 = self.breaker.record_failure("gemini", ErrorKind.QUOTA_EXHAUSTED, now=t0 + 301)
+        self.assertTrue(tripped2)
+        self.assertEqual(cd2, 600)
+
+        # Success clears state
+        self.breaker.record_success("gemini")
+        self.assertTrue(self.breaker.evaluate("gemini", now=t0 + 302)[0])
+
+        # Corrupt JSON moves aside for forensics and fails open
+        Path(self.breaker.state_path).write_text("{corrupt", encoding="utf-8")
+        self.assertTrue(self.breaker.evaluate("gemini")[0])
+        corrupt_files = list(Path(self.tmp.name).glob("breaker.json.corrupt.*"))
+        self.assertEqual(len(corrupt_files), 1)
+
+    def test_rectifier_strips_server_tools_and_sets_ollama_num_ctx(self):
+        payload = {
+            "model": "deepseek-chat",
+            "tools": [
+                {"type": "web_search_20250305", "name": "web_search"},
+                {"name": "Bash", "input_schema": {"type": "object"}},
+            ],
+            "messages": [{"role": "user", "content": "hi"}],
+        }
+        ds_out, ds_notes = rectify_anthropic_payload(payload, "deepseek", cross_provider=True)
+        self.assertIn("stripped-server-tools", ds_notes)
+        self.assertEqual([t["name"] for t in ds_out["tools"]], ["Bash"])
+
+        ol_out, ol_notes = rectify_anthropic_payload(payload, "ollama", cross_provider=True, ollama_num_ctx=32768)
+        self.assertEqual(ol_out["options"]["num_ctx"], 32768)
+        self.assertIn("stripped-server-tools", ol_notes)
+
+    def test_fallback_chain_enforces_carbon_order_and_guards(self):
+        # Normal small text request -> gemini (flash) -> deepseek (chat) -> ollama (32k)
+        cands, _ = plan_fallback_chain(
+            explicit_spec="gemini,deepseek,ollama",
+            scenario="default",
+            requested_model="gemini-4-hydrogen-medium",
+            est_tokens=10_000,
+            has_multimodal=False,
+            providers_by_id=self.providers,
+            has_key=lambda p: True,
+            breaker=self.breaker,
+            ollama_probe=lambda url: ["qwen2.5-coder:32b"],
+        )
+        self.assertEqual([(c.provider["id"], c.model) for c in cands], [
+            ("gemini", "gemini-3.8-flash"),
+            ("deepseek", "deepseek-chat"),
+            ("ollama", "qwen2.5-coder:32b"),
+        ])
+
+        # Multimodal + >128K -> ONLY gemini allowed; deepseek & ollama skipped!
+        cands2, skipped2 = plan_fallback_chain(
+            explicit_spec="gemini,deepseek,ollama",
+            scenario="think",
+            requested_model="claude-opus-5-5-high",
+            est_tokens=150_000,
+            has_multimodal=True,
+            providers_by_id=self.providers,
+            has_key=lambda p: True,
+            breaker=self.breaker,
+            ollama_probe=lambda url: ["qwen2.5-coder:32b"],
+        )
+        self.assertEqual([(c.provider["id"], c.model) for c in cands2], [("gemini", "gemini-4-hydrogen")])
+        self.assertTrue(any("deepseek:multimodal" in s for s in skipped2))
+        self.assertTrue(any("ollama:multimodal" in s for s in skipped2))
+
+
+class TestP04AgyUsageProbe(unittest.TestCase):
+    def test_parse_real_agy_usage_json_and_waterline(self):
+        usage = parse_usage_json("proxy warning line\n" + SAMPLE_USAGE_JSON)
+        self.assertIsNotNone(usage)
+        # Gemini group has 60% 5h / 40% weekly -> NOT exhausted
+        ex_g, r5_g, rwk_g, _, _ = bucket_status_for_model(usage, "gemini-4-hydrogen-medium")
+        self.assertFalse(ex_g)
+        self.assertAlmostEqual(r5_g, 0.60)
+        self.assertAlmostEqual(rwk_g, 0.40)
+
+        # 3p group has 0% weekly -> EXHAUSTED with reset_time
+        ex_c, _, rwk_c, ep_c, iso_c = bucket_status_for_model(usage, "claude-opus-5-5-medium")
+        self.assertTrue(ex_c)
+        self.assertEqual(rwk_c, 0.0)
+        self.assertEqual(iso_c, "2026-12-02T03:29:04Z")
+        self.assertIsNotNone(ep_c)
+
+        summary = format_usage_summary(usage)
+        self.assertIn("gem5h=60%", summary)
+        self.assertIn("3pWk=0%", summary)
+
+
+class TestLiveLoopbackMultiHopFailover(unittest.TestCase):
+    def test_gemini_429_hops_to_deepseek_with_server_tools_stripped(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        tmp = stack.enter_context(tempfile.TemporaryDirectory())
+        seen_deepseek = []
+
+        class FakeGemini429(BaseHTTPRequestHandler):
+            def do_POST(self):
+                _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self.send_response(429)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"error":{"message":"RESOURCE_EXHAUSTED"}}')
+            def log_message(self, *a):
+                pass
+
+        class FakeDeepSeekOK(BaseHTTPRequestHandler):
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                body = json.loads(raw)
+                seen_deepseek.append(body)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({
+                    "id": "msg_ds", "type": "message", "role": "assistant", "model": body["model"],
+                    "content": [{"type": "text", "text": "MULTI_HOP_OK"}],
+                    "stop_reason": "end_turn", "usage": {"input_tokens": 10, "output_tokens": 3},
+                }).encode())
+            def log_message(self, *a):
+                pass
+
+        gem_srv = HTTPServer(("127.0.0.1", 0), FakeGemini429)
+        ds_srv = HTTPServer(("127.0.0.1", 0), FakeDeepSeekOK)
+        for srv in (gem_srv, ds_srv):
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            stack.callback(srv.server_close)
+            stack.callback(srv.shutdown)
+
+        fake_providers = {
+            "gemini": {"id": "gemini", "name": "Gemini", "protocol": "openai-chat", "auth": "api",
+                       "base_url": f"http://127.0.0.1:{gem_srv.server_port}", "default_model": "gemini-4-hydrogen",
+                       "models": ["gemini-4-hydrogen", "gemini-3.8-flash"]},
+            "deepseek": {"id": "deepseek", "name": "DeepSeek", "protocol": "anthropic", "auth": "api",
+                         "base_url": f"http://127.0.0.1:{ds_srv.server_port}", "default_model": "deepseek-chat",
+                         "models": ["deepseek-chat", "deepseek-reasoner"]},
+        }
+        breaker_file = os.path.join(tmp, "breaker.json")
+        stack.enter_context(patch.object(bridge, "get_or_create_bridge_token", return_value="tok"))
+        stack.enter_context(patch.object(bridge, "get_provider", side_effect=lambda p: fake_providers.get(p)))
+        stack.enter_context(patch.object(bridge, "get_provider_key", return_value="fake-key"))
+        stack.enter_context(patch.object(bridge, "cached_quota_failure", return_value=bridge.AgyFailure(429, "agy quota", retry_after=1800, hard_quota=True)))
+        stack.enter_context(patch.dict(os.environ, {
+            "CLHUB_FALLBACK_PROVIDER": "gemini,deepseek",
+            "CLHUB_BREAKER_STATE_FILE": breaker_file,
+            "CLHUB_AGY_USAGE_PROBE": "0",
+        }))
+
+        bridge_srv = bridge.ThreadedHTTPServer(("127.0.0.1", 0), bridge.ClagyHandler)
+        bt = threading.Thread(target=bridge_srv.serve_forever, daemon=True)
+        bt.start()
+        stack.callback(bridge_srv.server_close)
+        stack.callback(bridge_srv.shutdown)
+
+        payload = {
+            "model": "gemini-4-hydrogen-medium",
+            "stream": False,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {"type": "web_search_20250305", "name": "web_search"},
+                {"name": "Read", "input_schema": {"type": "object"}},
+            ],
+        }
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{bridge_srv.server_port}/v1/messages",
+            data=json.dumps(payload).encode(),
+            headers={"Authorization": "Bearer tok", "Content-Type": "application/json"},
+        )
+        with opener.open(req, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.headers.get("x-clhub-routed-provider"), "deepseek")
+            body = json.loads(resp.read().decode())
+            self.assertEqual(body["content"][0]["text"], "MULTI_HOP_OK")
+
+        # Verify server tool was stripped before hitting DeepSeek and Gemini breaker tripped
+        self.assertEqual(len(seen_deepseek), 1)
+        self.assertEqual([t["name"] for t in seen_deepseek[0]["tools"]], ["Read"])
+        self.assertFalse(CircuitBreaker(state_path=breaker_file).evaluate("gemini")[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

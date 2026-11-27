@@ -33,7 +33,7 @@ ensure_bridge() {
     if ! /usr/bin/nc -z 127.0.0.1 "$BRIDGE_PORT" 2>/dev/null; then
       mkdir -p "$HOME/.claude-agy"
       chmod 700 "$HOME/.claude-agy" 2>/dev/null || true
-      CLHUB_FALLBACK_PROVIDER="${CLHUB_FALLBACK_PROVIDER:-deepseek}" nohup python3 "$BRIDGE_SCRIPT" --port "$BRIDGE_PORT" >> "$HOME/.claude-agy/bridge.log" 2>&1 &
+      CLHUB_FALLBACK_PROVIDER="${CLHUB_FALLBACK_PROVIDER:-gemini,deepseek,ollama}" CLHUB_SMART_ROUTING="${CLHUB_SMART_ROUTING:-1}" nohup python3 "$BRIDGE_SCRIPT" --port "$BRIDGE_PORT" >> "$HOME/.claude-agy/bridge.log" 2>&1 &
       spawned_pid="$!"
       for _ in {1..30}; do
         if /usr/bin/nc -z 127.0.0.1 "$BRIDGE_PORT" 2>/dev/null; then break; fi
@@ -572,11 +572,25 @@ case "$INVOKED" in
           echo "Preferred AGY account set to '$ACC_NAME'."
           exit 0 ;;
         agy-accounts)
-          python3 - "$HOME" << 'EOF'
+          shift
+          NO_LIVE="0"
+          for arg in "$@"; do
+            if [ "$arg" = "--no-live" ]; then NO_LIVE="1"; fi
+          done
+          python3 - "$HOME" "$DIR" "$NO_LIVE" << 'EOF'
 import json, os, sys, time
-home = sys.argv[1]
+home, repo_dir, no_live = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+if repo_dir not in sys.path:
+    sys.path.insert(0, repo_dir)
+try:
+    from clhub_bridge.agy_usage import format_usage_summary, get_cached_or_probe_usage
+except Exception:
+    format_usage_summary = None
+    get_cached_or_probe_usage = None
+
 base = os.environ.get("CLHUB_AGY_ACCOUNTS_DIR", os.path.join(home, ".clhub-agy-accounts"))
 quota_path = os.environ.get("CLHUB_AGY_STATE_FILE", os.path.join(home, ".claude-agy", "quota.json"))
+agy_bin = os.path.join(home, ".local", "bin", "agy")
 accounts = [{"id": "default", "home": home}]
 if os.path.isdir(base):
     for name in sorted(os.listdir(base)):
@@ -599,7 +613,12 @@ for a in accounts:
     active_cd = [m for m, v in (acc_q or {}).items() if isinstance(v, dict) and v.get("reset_at", 0) > now]
     status = "ready" if state_ok else "not-initialized"
     cd_info = f"cooldown={len(active_cd)} model(s)" if active_cd else "no cooldown"
-    print(f"  - {a['id']:<12} [{status}] ({cd_info})  home={a['home']}")
+    live_info = ""
+    if not no_live and state_ok and get_cached_or_probe_usage and os.path.exists(agy_bin):
+        usage = get_cached_or_probe_usage(a["id"], agy_bin, a["home"], ttl_seconds=60)
+        if usage:
+            live_info = f"  [{format_usage_summary(usage)}]"
+    print(f"  - {a['id']:<12} [{status}] ({cd_info}){live_info}  home={a['home']}")
 EOF
           exit 0 ;;
         doctor) shift; cmd_list "$@"; exit 0 ;;
