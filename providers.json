@@ -9,7 +9,7 @@
       "auth": "subscription",
       "key_env": "",
       "base_url": "http://127.0.0.1:58488",
-      "default_model": "gemini-4-hydrogen-xhigh",
+      "default_model": "gemini-4-hydrogen-medium",
       "models": [
         "gemini-3.8-flash-high",
         "gemini-3.8-flash-medium",
@@ -18,6 +18,9 @@
         "gemini-4-neon-high",
         "gemini-4-neon-medium",
         "gemini-4-neon-low",
+        "gemini-4-carbon-high",
+        "gemini-4-carbon-medium",
+        "gemini-4-carbon-low",
         "gemini-4-hydrogen-xhigh",
         "gemini-4-hydrogen-high",
         "gemini-4-hydrogen-medium",
@@ -26,7 +29,8 @@
         "gemini-4-argon-medium",
         "gemini-4-argon-low",
         "gemini-pro-orchestrator-neon",
-        "gemini-pro-orchestrator-g1-pro",
+        "gemini-pro-orchestrator",
+        "gemini-pro-orchestrator-argon",
         "claude-opus-5-5-high",
         "claude-opus-5-5-medium",
         "claude-opus-5-5-low",
@@ -36,7 +40,7 @@
         "gpt-oss-120b-medium"
       ],
       "profile": ".claude-agy",
-      "context": 1000000,
+      "context": 52000,
       "description": "Google Antigravity subscription quota via local agy CLI binary"
     },
     {
@@ -202,6 +206,27 @@
       "profile": ".claude-ollama",
       "context": 131072,
       "description": "Local self-hosted Ollama models with native Anthropic compatibility"
+    },
+    {
+      "id": "gemini",
+      "name": "Google Gemini API",
+      "alias": "clge",
+      "protocol": "openai-chat",
+      "auth": "api",
+      "key_env": "GEMINI_API_KEY",
+      "alt_env": "GOOGLE_API_KEY",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+      "default_model": "gemini-4-hydrogen",
+      "models": [
+        "gemini-4-hydrogen",
+        "gemini-4-neon",
+        "gemini-3.8-flash",
+        "gemini-2.5-pro",
+        "gemini-2.5-flash"
+      ],
+      "profile": ".claude-gemini",
+      "context": 1000000,
+      "description": "Official Google Gemini API via OpenAI-compatible endpoint"
     }
   ]
 }

@@ -39,7 +39,8 @@ All providers support direct execution via dedicated command aliases or via `clh
 
 | Provider | ID | Alias | Protocol | Auth Type | Default Model | Key Env Variable | Key Config Command |
 |---|---|---|---|---|---|---|---|
-| **Google Antigravity** | `agy` | `clagy` | `local-process` | Google Subscription | `gemini-3.8-flash-high` | Built-in via local `agy` | Auto-detected |
+| **Google Antigravity** | `agy` | `clagy` | `local-process` | Google Subscription | `gemini-4-hydrogen-medium` | Built-in via local `agy` | Auto-detected |
+| **Google Gemini API** | `gemini` | `clge` | `openai-chat` | API Key | `gemini-4-hydrogen` | `$GEMINI_API_KEY` | `clhub key set gemini` |
 | **OpenAI Codex** | `codex` | `clcd` | `subscription` | OpenAI Subscription | `gpt-6.1-sol` | Built-in via `clcd` | Auto-detected |
 | **DeepSeek** | `deepseek` | `clds` | `anthropic` | API Key | `deepseek-chat` | `$DEEPSEEK_API_KEY` | `clhub key set deepseek` |
 | **xAI Grok** | `grok` | `clgr` | `openai-chat` | API Key | `grok-4.6` | `$XAI_API_KEY` | `clhub key set grok` |
@@ -86,7 +87,7 @@ cd claude-provider-hub
 The installer:
 - Symlinks `clhub` to `~/.local/bin/clhub`
 - Symlinks `clagy` to `~/.local/bin/clagy`
-- Creates dedicated provider aliases: `clds`, `clza`, `clki`, `clqw`, `clgr`, `clmi`, `clmm`, `clol`
+- Creates dedicated provider aliases: `clds`, `clza`, `clki`, `clqw`, `clgr`, `clmi`, `clmm`, `clol`, `clge`
 - Preserves independent Codex subscription bridge `clcd` if installed
 
 ---
@@ -96,11 +97,13 @@ The installer:
 ### 1. Provider Management & Diagnostics
 
 ```bash
-# View table of all 10+ providers and key statuses
+# View table of all providers and key statuses (or machine-readable JSON)
 clhub list
+clhub list --json
 
-# Check connectivity to a specific provider
+# Check connectivity or inspect configuration safely with --dry-run
 clhub check deepseek
+clhub check gemini --dry-run --json
 clhub check agy
 clhub check qwen
 

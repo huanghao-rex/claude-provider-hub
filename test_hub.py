@@ -39,7 +39,7 @@ def test_registry():
     with open(registry_path, "r") as f:
         data = json.load(f)
     providers = data.get("providers", [])
-    required_ids = ["agy", "codex", "deepseek", "grok", "zai", "qwen", "kimi", "mimo", "minimax", "ollama"]
+    required_ids = ["agy", "codex", "deepseek", "grok", "zai", "qwen", "kimi", "mimo", "minimax", "ollama", "gemini"]
     found_ids = [p["id"] for p in providers]
     for req in required_ids:
         assert req in found_ids, f"Missing required provider: {req}"
@@ -138,7 +138,7 @@ def test_security_and_fail_closed():
     print("  PASS: Unauthenticated requests and invalid routes correctly fail closed (401/400)")
 
 def test_clhub_list():
-    print("[6/7] Testing 'clhub list' command...")
+    print("[6/7] Testing 'clhub list' and 'clhub check --dry-run --json' commands...")
     cmd = [os.path.join(SCRIPT_DIR, "clhub"), "list"]
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
     assert p.returncode == 0, f"clhub list failed: {p.stderr}"
@@ -147,7 +147,27 @@ def test_clhub_list():
     assert "qwen" in p.stdout
     assert "mimo" in p.stdout
     assert "grok" in p.stdout
-    print("  PASS: clhub list printed complete provider table successfully")
+    assert "gemini" in p.stdout
+
+    cmd_json = [os.path.join(SCRIPT_DIR, "clhub"), "list", "--json"]
+    pj = subprocess.run(cmd_json, capture_output=True, text=True, timeout=10)
+    assert pj.returncode == 0, f"clhub list --json failed: {pj.stderr}"
+    payload = json.loads(pj.stdout)
+    ids = [item["id"] for item in payload.get("providers", [])]
+    assert "gemini" in ids and "deepseek" in ids
+
+    env = dict(os.environ)
+    env["GEMINI_API_KEY"] = "AIzaSyTestSecretKey1234567890"
+    cmd_dry = [os.path.join(SCRIPT_DIR, "clhub"), "check", "gemini", "--dry-run", "--json"]
+    pd = subprocess.run(cmd_dry, capture_output=True, text=True, env=env, timeout=10)
+    assert pd.returncode == 0, f"clhub check --dry-run --json failed: {pd.stderr}"
+    dry_data = json.loads(pd.stdout)
+    assert dry_data["provider"] == "gemini"
+    assert dry_data["dry_run"] is True
+    assert dry_data["ready"] is True
+    assert "AIzaSyTestSecretKey1234567890" not in pd.stdout
+    assert dry_data["key_preview"] == "AIza...7890"
+    print("  PASS: clhub list (--json) and check (--dry-run --json) verified")
 
 def test_live_cli():
     print("[7/7] Testing live CLI round-trip with DeepSeek (clds)...")

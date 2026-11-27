@@ -34,11 +34,12 @@ except ImportError:
     model_sync = None
 
 DEFAULT_PORT = 58488
-DEFAULT_MODEL = "gemini-3.8-flash-high"
+DEFAULT_MODEL = "gemini-4-hydrogen-medium"
 DEEPSEEK_CONTEXT = 1_000_000
 DEEPSEEK_CONTEXT_RESERVE = 32_768
 OMITTED_TOOL_OUTPUT = "[Historical tool output omitted by clhub to fit the fallback context window.]"
 AGY_BIN = os.path.expanduser("~/.local/bin/agy")
+DEFAULT_AGY_BIN = AGY_BIN
 PROVIDERS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "providers.json")
 TOKEN_FILE = os.path.expanduser("~/.claude-agy/bridge_token")
 with open(__file__, "rb") as _source:
@@ -56,6 +57,10 @@ AGY_MODEL_MAP = {
     "gemini-4-neon-medium": "gemini-4-neon-medium",
     "gemini-4-neon-low": "gemini-4-neon-low",
     "gemini-4-neon-xhigh": "gemini-4-neon-xhigh",
+    "gemini-4-carbon": "gemini-4-carbon-medium",
+    "gemini-4-carbon-high": "gemini-4-carbon-high",
+    "gemini-4-carbon-medium": "gemini-4-carbon-medium",
+    "gemini-4-carbon-low": "gemini-4-carbon-low",
     "gemini-4-hydrogen": "gemini-4-hydrogen-high",
     "gemini-4-hydrogen-high": "gemini-4-hydrogen-high",
     "gemini-4-hydrogen-medium": "gemini-4-hydrogen-medium",
@@ -65,9 +70,10 @@ AGY_MODEL_MAP = {
     "gemini-4-argon-high": "gemini-4-argon-high",
     "gemini-4-argon-medium": "gemini-4-argon-medium",
     "gemini-4-argon-low": "gemini-4-argon-low",
-    "gemini-pro-orchestrator": "gemini-pro-orchestrator-g1-pro",
+    "gemini-pro-orchestrator": "gemini-pro-orchestrator",
     "gemini-pro-orchestrator-neon": "gemini-pro-orchestrator-neon",
-    "gemini-pro-orchestrator-g1-pro": "gemini-pro-orchestrator-g1-pro",
+    "gemini-pro-orchestrator-argon": "gemini-pro-orchestrator-argon",
+    "gemini-pro-orchestrator-g1-pro": "gemini-pro-orchestrator-argon",
     # Direct Antigravity Claude / OSS models
     "claude-sonnet-5-5": "claude-sonnet-5-5-high",
     "claude-sonnet-5-5-high": "claude-sonnet-5-5-high",
@@ -80,21 +86,23 @@ AGY_MODEL_MAP = {
     "gpt-oss-120b": "gpt-oss-120b-medium",
     "gpt-oss-120b-medium": "gpt-oss-120b-medium",
     # Claude aliases & compatibility mapping
-    "claude-sonnet-4-6": "gemini-3.8-flash-high",
-    "claude-3-7-sonnet": "gemini-3.8-flash-high",
+    "claude-sonnet-4-6": "gemini-4-carbon-medium",
+    "claude-3-7-sonnet": "gemini-4-carbon-medium",
     "claude-3-5-sonnet": "gemini-3.8-flash-high",
     "claude-3-5-sonnet-20241022": "gemini-3.8-flash-high",
-    "claude-opus-4-6": "gemini-4-argon-high",
-    "claude-opus-4-6-thinking": "gemini-4-argon-high",
-    "claude-3-opus": "gemini-4-argon-high",
-    "claude-3-opus-20240229": "gemini-4-argon-high",
-    "claude-haiku-4-5": "gemini-3.8-flash-high",
-    "claude-haiku-4-5-20251001": "gemini-3.8-flash-high",
-    "claude-3-haiku-20240307": "gemini-3.8-flash-high",
+    "claude-opus-4-6": "gemini-4-hydrogen-high",
+    "claude-opus-4-6-thinking": "gemini-4-hydrogen-high",
+    "claude-3-opus": "gemini-4-hydrogen-high",
+    "claude-3-opus-20240229": "gemini-4-hydrogen-high",
+    "claude-haiku-4-5": "gemini-3.8-flash-medium",
+    "claude-haiku-4-5-20251001": "gemini-3.8-flash-medium",
+    "claude-3-haiku-20240307": "gemini-3.8-flash-medium",
 }
 
 AGY_NO_EFFORT_MODELS = {
+    "gemini-pro-orchestrator",
     "gemini-pro-orchestrator-neon",
+    "gemini-pro-orchestrator-argon",
     "gemini-pro-orchestrator-g1-pro",
 }
 
@@ -442,27 +450,289 @@ def ensure_agy_workspace():
     return ws_dir
 
 
-def agy_process_events(proc, prompt, connection, timeout_max, timeout_inactivity):
+def should_use_warm_pool(agy_bin):
+    """Enable persistent stream-json reuse for real agy unless explicitly disabled."""
+    mode = os.environ.get("CLHUB_AGY_WARM_POOL", "auto").strip().lower()
+    if mode in ("0", "false", "off", "no"):
+        return False
+    if mode in ("1", "true", "on", "yes"):
+        return True
+    return os.path.realpath(agy_bin) == os.path.realpath(DEFAULT_AGY_BIN)
+
+
+def _canonical_system_digest(system_prompt):
+    if not system_prompt:
+        text = ""
+    elif isinstance(system_prompt, list):
+        text = "\n".join(b.get("text", "") for b in system_prompt if isinstance(b, dict))
+    else:
+        text = str(system_prompt)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _canonical_tools_digest(tools):
+    if not tools:
+        return hashlib.sha256(b"[]").hexdigest()
+    return hashlib.sha256(json.dumps(tools, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _canonicalize_message_content(content):
+    if isinstance(content, list):
+        parts = []
+        for b in content:
+            if not isinstance(b, dict):
+                continue
+            btype = b.get("type")
+            if btype == "text":
+                t = b.get("text", "")
+                if t:
+                    parts.append(["text", t])
+            elif btype == "tool_use":
+                parts.append([
+                    "tool_use",
+                    b.get("name", ""),
+                    json.dumps(b.get("input", {}), sort_keys=True, ensure_ascii=False),
+                ])
+            elif btype == "tool_result":
+                val = b.get("content", "")
+                if isinstance(val, list):
+                    val = "\n".join(item.get("text", "") for item in val if isinstance(item, dict))
+                parts.append(["tool_result", b.get("tool_use_id", ""), str(val)])
+        return parts
+    return str(content)
+
+
+def _effective_messages(messages):
+    """Filter synthetic API Error turns identically to format_anthropic_to_prompt."""
+    total = len(messages)
+    out = []
+    for msg in messages:
+        role = msg.get("role", "user")
+        content = msg.get("content", "")
+        if role == "assistant" and total > 1:
+            if isinstance(content, list):
+                text = "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+            else:
+                text = str(content)
+            if text.strip().startswith("API Error: "):
+                continue
+        out.append(msg)
+    return out
+
+
+def _messages_prefix_digest(messages):
+    canon = [
+        [m.get("role", "user"), _canonicalize_message_content(m.get("content", ""))]
+        for m in messages
+    ]
+    return hashlib.sha256(json.dumps(canon, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _assistant_turn_sig_from_output(text_blocks, tool_calls):
+    if isinstance(text_blocks, str):
+        blocks = [text_blocks]
+    else:
+        blocks = list(text_blocks or [])
+    cleaned_text = "\n".join(t.strip() for t in blocks if t and t.strip())
+    tcs = [
+        [tc.get("name", ""), json.dumps(tc.get("arguments", {}), sort_keys=True, ensure_ascii=False)]
+        for tc in (tool_calls or [])
+    ]
+    return (cleaned_text, tuple(tuple(x) for x in tcs))
+
+
+def _assistant_turn_sig_from_message(msg):
+    content = msg.get("content", "")
+    if isinstance(content, list):
+        texts = []
+        tcs = []
+        for b in content:
+            if not isinstance(b, dict):
+                continue
+            if b.get("type") == "text":
+                t = b.get("text", "").strip()
+                if t:
+                    texts.append(t)
+            elif b.get("type") == "tool_use":
+                tcs.append([
+                    b.get("name", ""),
+                    json.dumps(b.get("input", {}), sort_keys=True, ensure_ascii=False),
+                ])
+        return ("\n".join(texts), tuple(tuple(x) for x in tcs))
+    return (str(content).strip(), ())
+
+
+class WarmAgySession:
+    """Persistent stream-json agy child bound to one exact conversation prefix."""
+
+    def __init__(self, key, agy_bin, proc, system_digest, tools_digest):
+        self.key = key  # (acct_id, agy_model, cwd)
+        self.agy_bin = agy_bin
+        self.proc = proc
+        self.system_digest = system_digest
+        self.tools_digest = tools_digest
+        self.msg_count = 0
+        self.prefix_digest = ""
+        self.last_assistant_sig = None
+        self.seen_reminders = set()
+        self.stdout_buf = bytearray()
+        self.stderr_buf = bytearray()
+        self.turns = 0
+        self.next_step_base = 0
+        self.last_used = time.monotonic()
+
+    def is_alive(self):
+        return self.proc is not None and self.proc.poll() is None
+
+
+class WarmAgyPool:
+    """Thread-safe pool of warm agy stream-json processes keyed by exact conversation."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._sessions = []
+        self._reaper_started = False
+
+    def _ttl(self):
+        try:
+            return max(10.0, float(os.environ.get("CLHUB_AGY_WARM_TTL", "300")))
+        except ValueError:
+            return 300.0
+
+    def _max_size(self):
+        try:
+            return max(1, int(os.environ.get("CLHUB_AGY_MAX_POOL", "4")))
+        except ValueError:
+            return 4
+
+    def _max_turns(self):
+        try:
+            return max(1, int(os.environ.get("CLHUB_AGY_MAX_WARM_TURNS", "40")))
+        except ValueError:
+            return 40
+
+    def _start_reaper_locked(self):
+        if self._reaper_started:
+            return
+        self._reaper_started = True
+        t = threading.Thread(target=self._reap_loop, daemon=True)
+        t.start()
+
+    def _reap_loop(self):
+        while True:
+            time.sleep(30)
+            self.evict_expired()
+
+    def evict_expired(self):
+        now = time.monotonic()
+        ttl = self._ttl()
+        to_kill = []
+        with self._lock:
+            kept = []
+            for sess in self._sessions:
+                if not sess.is_alive() or (now - sess.last_used) > ttl:
+                    to_kill.append(sess.proc)
+                else:
+                    kept.append(sess)
+            self._sessions = kept
+        for proc in to_kill:
+            kill_process_tree(proc)
+
+    def acquire(self, key, agy_bin, system_digest, tools_digest, eff_messages):
+        """Pop an idle warm session matching the exact conversation prefix, or return None."""
+        if len(eff_messages) < 3 or eff_messages[-1].get("role") != "user":
+            return None
+        now = time.monotonic()
+        ttl = self._ttl()
+        max_turns = self._max_turns()
+        matched = None
+        to_kill = []
+        with self._lock:
+            remaining = []
+            for idx, sess in enumerate(self._sessions):
+                if not sess.is_alive() or (now - sess.last_used) > ttl:
+                    to_kill.append(sess.proc)
+                    continue
+                if (
+                    matched is None
+                    and sess.key == key
+                    and os.path.realpath(sess.agy_bin) == os.path.realpath(agy_bin)
+                    and sess.turns < max_turns
+                    and sess.system_digest == system_digest
+                    and sess.tools_digest == tools_digest
+                    and len(eff_messages) == sess.msg_count + 2
+                    and eff_messages[sess.msg_count].get("role") == "assistant"
+                    and _messages_prefix_digest(eff_messages[:sess.msg_count]) == sess.prefix_digest
+                    and _assistant_turn_sig_from_message(eff_messages[sess.msg_count]) == sess.last_assistant_sig
+                ):
+                    matched = sess
+                    continue
+                remaining.append(sess)
+            self._sessions = remaining
+        for proc in to_kill:
+            kill_process_tree(proc)
+        return matched
+
+    def release(self, sess):
+        """Return a healthy warm session to the pool, evicting LRU if full."""
+        if not sess.is_alive() or sess.turns >= self._max_turns():
+            kill_process_tree(sess.proc)
+            return
+        sess.last_used = time.monotonic()
+        to_kill = []
+        max_size = self._max_size()
+        with self._lock:
+            self._start_reaper_locked()
+            self._sessions = [s for s in self._sessions if s.is_alive()]
+            while len(self._sessions) >= max_size:
+                oldest_idx = min(range(len(self._sessions)), key=lambda i: self._sessions[i].last_used)
+                to_kill.append(self._sessions.pop(oldest_idx).proc)
+            self._sessions.append(sess)
+        for proc in to_kill:
+            kill_process_tree(proc)
+
+    def size(self):
+        with self._lock:
+            return sum(1 for s in self._sessions if s.is_alive())
+
+    def close_all(self):
+        with self._lock:
+            procs = [s.proc for s in self._sessions]
+            self._sessions = []
+        for proc in procs:
+            kill_process_tree(proc)
+
+
+WARM_POOL = WarmAgyPool()
+
+
+def agy_process_events(proc, prompt, connection, timeout_max, timeout_inactivity,
+                       persistent=False, stdout_buf=None, stderr_buf=None, step_base=0, turn_stats=None):
     """Pump all three binary pipes without blocking the timeout/cancellation loop.
 
     select() on TextIOWrapper misses prefetched lines, readline() blocks on partial
     lines, and an undrained stderr pipe can stop the child. Use raw nonblocking IO
     for stdin, stdout and stderr together; cap retained diagnostic output.
+    When persistent=True, stdin stays open after sending one NDJSON line and the
+    generator yields until this turn's terminal 'result' (or error/exit).
     """
     start = last_activity = last_ping = time.monotonic()
     ping_interval = max(0.05, float(os.environ.get("CLHUB_AGY_PING_INTERVAL", "10")))
     max_steps = max(1, int(os.environ.get("CLHUB_AGY_MAX_STEPS", "6")))
     pending = memoryview(prompt.encode("utf-8"))
-    stdout = bytearray()
-    stderr = bytearray()
+    stdout = stdout_buf if stdout_buf is not None else bytearray()
+    stderr = stderr_buf if stderr_buf is not None else bytearray()
     result_error = None
+    turn_done = False
+    max_step_seen = step_base - 1
+    current_base = step_base
     with selectors.DefaultSelector() as sel:
         for pipe in (proc.stdin, proc.stdout, proc.stderr):
             os.set_blocking(pipe.fileno(), False)
         sel.register(proc.stdin, selectors.EVENT_WRITE, "stdin")
         sel.register(proc.stdout, selectors.EVENT_READ, "stdout")
         sel.register(proc.stderr, selectors.EVENT_READ, "stderr")
-        while sel.get_map() or proc.poll() is None:
+        while not turn_done and (sel.get_map() or proc.poll() is None):
             now = time.monotonic()
             if is_client_disconnected(connection):
                 raise BrokenPipeError("Client disconnected")
@@ -485,7 +755,8 @@ def agy_process_events(proc, prompt, connection, timeout_max, timeout_inactivity
                         pending = memoryview(b"")
                     if not pending:
                         sel.unregister(pipe)
-                        pipe.close()
+                        if not persistent:
+                            pipe.close()
                     continue
                 try:
                     chunk = os.read(pipe.fileno(), 65536)
@@ -493,7 +764,10 @@ def agy_process_events(proc, prompt, connection, timeout_max, timeout_inactivity
                     continue
                 if not chunk:
                     sel.unregister(pipe)
-                    pipe.close()
+                    if not persistent:
+                        pipe.close()
+                    if key.data == "stdout" and persistent:
+                        turn_done = True
                 if key.data == "stderr":
                     stderr.extend(chunk)
                     del stderr[:-16384]
@@ -504,7 +778,7 @@ def agy_process_events(proc, prompt, connection, timeout_max, timeout_inactivity
                     raise AgyFailure(502, "AGY emitted a JSON line exceeding the 8 MiB limit")
                 while b"\n" in stdout or (not chunk and stdout):
                     line, _, rest = stdout.partition(b"\n")
-                    stdout = bytearray(rest)
+                    stdout[:] = rest
                     try:
                         event = json.loads(line)
                     except (ValueError, UnicodeDecodeError):
@@ -516,27 +790,48 @@ def agy_process_events(proc, prompt, connection, timeout_max, timeout_inactivity
                         su = event.get("step_update", {})
                         if isinstance(su, dict):
                             step_idx = su.get("step_index")
-                            if isinstance(step_idx, int) and step_idx > max_steps:
-                                raise AgyFailure(
-                                    502,
-                                    f"AGY exceeded maximum internal step limit ({max_steps}); native tool loop aborted"
-                                )
-                            if su.get("text_delta") or not isinstance(step_idx, int) or step_idx <= 1:
+                            if isinstance(step_idx, int):
+                                if su.get("step_type") == "user_input":
+                                    current_base = step_idx
+                                max_step_seen = max(max_step_seen, step_idx)
+                                if (step_idx - current_base) > max_steps:
+                                    raise AgyFailure(
+                                        502,
+                                        f"AGY exceeded maximum internal step limit ({max_steps}); native tool loop aborted"
+                                    )
+                            if su.get("text_delta") or not isinstance(step_idx, int) or (step_idx - current_base) <= 1:
                                 last_activity = time.monotonic()
                     else:
                         last_activity = time.monotonic()
                     result = event.get("result", {})
                     if ev_type == "error":
                         result_error = str(event.get("error", event))
+                        if persistent:
+                            turn_done = True
                     elif ev_type == "result" and isinstance(result, dict):
                         status = str(result.get("status", "SUCCESS")).upper()
                         if status not in ("SUCCESS", "OK") or result.get("is_error"):
                             result_error = str(result.get("error") or result.get("response") or status)
+                        if persistent:
+                            turn_done = True
                     yield event
-        proc.wait(timeout=0.1)
-    if proc.returncode != 0 or result_error:
+                    if turn_done:
+                        break
+                if turn_done:
+                    break
+        if turn_stats is not None:
+            turn_stats["next_step_base"] = max_step_seen + 1
+        if not persistent:
+            proc.wait(timeout=0.1)
+        elif result_error or proc.poll() is not None:
+            try:
+                proc.wait(timeout=0.1)
+            except subprocess.TimeoutExpired:
+                pass
+    rc = proc.poll()
+    if (rc is not None and rc != 0) or result_error or (persistent and not turn_done):
         raw = stderr.decode("utf-8", errors="replace") or result_error or "Execution failed"
-        status, message = describe_agy_failure(raw, "requested model", proc.returncode)
+        status, message = describe_agy_failure(raw, "requested model", rc if rc is not None else -1)
         seconds = parse_quota_reset_seconds(raw)
         # Long quota resets must not be retried as transient rate limits.
         hard = status == 429 and seconds is not None and seconds > 60
@@ -622,7 +917,51 @@ def _strip_duplicate_system_reminders(text, seen_reminders, is_final_turn=False)
     return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
 
 
-def format_anthropic_to_prompt(system_prompt, messages, tools):
+def _format_single_message(msg, seen_reminders, is_final_turn=False):
+    role = msg.get("role", "user")
+    content = msg.get("content", "")
+    if isinstance(content, list):
+        text_blocks = []
+        for b in content:
+            if isinstance(b, dict):
+                if b.get("type") == "text":
+                    text_blocks.append(b.get("text", ""))
+                elif b.get("type") == "tool_use":
+                    tool_call_obj = {
+                        "name": b.get("name"),
+                        "arguments": b.get("input", {})
+                    }
+                    text_blocks.append(f"<tool_call>\n{json.dumps(tool_call_obj, ensure_ascii=False)}\n</tool_call>")
+                elif b.get("type") == "tool_result":
+                    content_val = b.get("content", "")
+                    if isinstance(content_val, list):
+                        content_val = "\n".join(item.get("text", "") for item in content_val if isinstance(item, dict))
+                    text_blocks.append(f"=== Tool Result ({b.get('tool_use_id', '')}) ===\n{content_val}")
+        content_str = "\n".join(text_blocks)
+    else:
+        content_str = str(content)
+
+    if role == "user":
+        content_str = _strip_duplicate_system_reminders(
+            content_str, seen_reminders, is_final_turn=is_final_turn
+        )
+    role_label = "User" if role == "user" else "Assistant"
+    return f"{role_label}: {content_str}\n"
+
+
+def format_delta_user_prompt(msg, seen_reminders):
+    max_prompt_bytes = max(32768, int(os.environ.get("CLHUB_AGY_MAX_PROMPT_BYTES", "140000")))
+    entry_str = _format_single_message(msg, seen_reminders, is_final_turn=True)
+    entry_str = _utf8_head_tail(entry_str, max_prompt_bytes - 512, head_ratio=0.25)
+    return (
+        f"{entry_str}\n"
+        "Bridge reminder: NEVER invoke native Antigravity tools; "
+        "if calling a host tool from === Available Tools ===, output ONLY <tool_call> JSON.\n"
+        "Assistant: "
+    )
+
+
+def format_anthropic_to_prompt(system_prompt, messages, tools, seen_reminders=None):
     """Serialize Anthropic Messages request into a single prompt within AGY's 200KB limit.
 
     agy.real truncates <USER_REQUEST> at ~200,000 UTF-8 bytes by cutting off the
@@ -633,7 +972,8 @@ def format_anthropic_to_prompt(system_prompt, messages, tools):
     """
     max_prompt_bytes = max(32768, int(os.environ.get("CLHUB_AGY_MAX_PROMPT_BYTES", "140000")))
     header_parts = []
-    seen_reminders = set()
+    if seen_reminders is None:
+        seen_reminders = set()
 
     if system_prompt:
         if isinstance(system_prompt, list):
@@ -669,40 +1009,10 @@ def format_anthropic_to_prompt(system_prompt, messages, tools):
     total_msgs = len(messages)
     for idx, msg in enumerate(messages):
         role = msg.get("role", "user")
-        content = msg.get("content", "")
-
-        if isinstance(content, list):
-            text_blocks = []
-            for b in content:
-                if isinstance(b, dict):
-                    if b.get("type") == "text":
-                        text_blocks.append(b.get("text", ""))
-                    elif b.get("type") == "tool_use":
-                        tool_call_obj = {
-                            "name": b.get("name"),
-                            "arguments": b.get("input", {})
-                        }
-                        text_blocks.append(f"<tool_call>\n{json.dumps(tool_call_obj, ensure_ascii=False)}\n</tool_call>")
-                    elif b.get("type") == "tool_result":
-                        content_val = b.get("content", "")
-                        if isinstance(content_val, list):
-                            content_val = "\n".join(item.get("text", "") for item in content_val if isinstance(item, dict))
-                        text_blocks.append(f"=== Tool Result ({b.get('tool_use_id', '')}) ===\n{content_val}")
-            content_str = "\n".join(text_blocks)
-        else:
-            content_str = str(content)
-
-        stripped = content_str.strip()
-        if role == "assistant" and total_msgs > 1 and stripped.startswith("API Error: "):
+        entry_str = _format_single_message(msg, seen_reminders, is_final_turn=(idx == total_msgs - 1))
+        body_only = entry_str.split(": ", 1)[1].strip() if ": " in entry_str else entry_str.strip()
+        if role == "assistant" and total_msgs > 1 and body_only.startswith("API Error: "):
             continue
-
-        if role == "user":
-            content_str = _strip_duplicate_system_reminders(
-                content_str, seen_reminders, is_final_turn=(idx == total_msgs - 1)
-            )
-
-        role_label = "User" if role == "user" else "Assistant"
-        entry_str = f"{role_label}: {content_str}\n"
         if role == "user" and formatted_msgs and formatted_msgs[-1] == entry_str:
             continue
         formatted_msgs.append(entry_str)
@@ -1212,6 +1522,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 "fingerprint": BRIDGE_FINGERPRINT,
                 "pid": os.getpid(),
                 "active_requests": active_requests,
+                "warm_agy_sessions": WARM_POOL.size(),
                 "supported_providers": providers
             }).encode())
             return
@@ -1698,57 +2009,94 @@ class ClagyHandler(BaseHTTPRequestHandler):
         # of receiving the safety verdict. Main chat explicitly sends true.
         stream = req_data.get("stream", False)
 
+        raw_messages = req_data.get("messages", [])
+        eff_messages = _effective_messages(raw_messages)
+        seen_reminders = set()
         prompt = format_anthropic_to_prompt(
             req_data.get("system"),
-            req_data.get("messages", []),
-            req_data.get("tools")
+            raw_messages,
+            req_data.get("tools"),
+            seen_reminders=seen_reminders,
         )
 
         msg_id = f"msg_{uuid.uuid4().hex[:24]}"
         for idx, acct in enumerate(candidates):
             has_next = idx + 1 < len(candidates)
-            if self._handle_agy_attempt(req_data, agy_model, requested_model, prompt, msg_id, stream, acct, has_next):
+            if self._handle_agy_attempt(
+                req_data, agy_model, requested_model, prompt, msg_id, stream, acct, has_next,
+                eff_messages=eff_messages, initial_seen_reminders=seen_reminders
+            ):
                 return
 
-    def _handle_agy_attempt(self, req_data, agy_model, requested_model, prompt, msg_id, stream, account, has_next_account):
+    def _handle_agy_attempt(self, req_data, agy_model, requested_model, prompt, msg_id, stream, account, has_next_account,
+                            eff_messages=None, initial_seen_reminders=None):
         acct_id = account["id"]
         agy_bin = AGY_BIN if os.path.exists(AGY_BIN) else "agy"
-        cmd = [
-            agy_bin,
-            "--dangerously-skip-permissions",
-            "--disable-slash-commands",
-            "--model", agy_model,
-            "--input-format", "text",
-            "--output-format", "stream-json"
-        ]
-        if agy_model not in AGY_NO_EFFORT_MODELS and not any(
-            agy_model.endswith(s) for s in ("-high", "-medium", "-low", "-xhigh", "-max")
-        ):
-            cmd.extend(["--effort", "low"])
+        warm_enabled = should_use_warm_pool(agy_bin) and eff_messages is not None
+        agy_cwd = ensure_agy_workspace()
+        system_digest = _canonical_system_digest(req_data.get("system"))
+        tools_digest = _canonical_tools_digest(req_data.get("tools"))
+        session_key = (acct_id, agy_model, agy_cwd)
+
+        warm_session = None
+        if warm_enabled:
+            warm_session = WARM_POOL.acquire(session_key, agy_bin, system_digest, tools_digest, eff_messages)
 
         proc = None
-        try:
-            agy_cwd = ensure_agy_workspace()
-            proc = subprocess.Popen(
-                cmd,
-                cwd=agy_cwd,
-                env=build_agy_env(account),
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                bufsize=0,
-                start_new_session=True
-            )
-        except Exception as e:
-            self.send_error_json(502, "api_error", f"Failed to spawn agy binary: {e}", should_retry=False)
-            if proc is not None:
-                kill_process_tree(proc)
-            return True
+        if warm_session is not None:
+            proc = warm_session.proc
+            delta_prompt = format_delta_user_prompt(eff_messages[-1], warm_session.seen_reminders)
+            wire_prompt = json.dumps({"event": "user", "message": {"content": delta_prompt}}, ensure_ascii=False) + "\n"
+            persistent = True
+        else:
+            input_fmt = "stream-json" if warm_enabled else "text"
+            cmd = [
+                agy_bin,
+                "--dangerously-skip-permissions",
+                "--disable-slash-commands",
+                "--model", agy_model,
+                "--input-format", input_fmt,
+                "--output-format", "stream-json"
+            ]
+            if agy_model not in AGY_NO_EFFORT_MODELS and not any(
+                agy_model.endswith(s) for s in ("-high", "-medium", "-low", "-xhigh", "-max")
+            ):
+                cmd.extend(["--effort", "low"])
+
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=agy_cwd,
+                    env=build_agy_env(account),
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    bufsize=0,
+                    start_new_session=True
+                )
+            except Exception as e:
+                self.send_error_json(502, "api_error", f"Failed to spawn agy binary: {e}", should_retry=False)
+                if proc is not None:
+                    kill_process_tree(proc)
+                return True
+
+            if warm_enabled:
+                warm_session = WarmAgySession(session_key, agy_bin, proc, system_digest, tools_digest)
+                warm_session.seen_reminders = set(initial_seen_reminders or ())
+                wire_prompt = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
+                persistent = True
+            else:
+                wire_prompt = prompt
+                persistent = False
 
         timeout_max = int(os.environ.get("CLHUB_AGY_TIMEOUT", "300"))
         timeout_inactivity = int(os.environ.get("CLHUB_AGY_INACTIVITY_TIMEOUT", "180"))
         stream_started = False
         pending_ping = False
+        completed_cleanly = False
+        emitted_text_blocks = []
+        emitted_tools = []
+        turn_stats = {}
 
         def ensure_stream_started():
             nonlocal stream_started, pending_ping
@@ -1792,7 +2140,14 @@ class ClagyHandler(BaseHTTPRequestHandler):
 
                 tool_call_tag = "<tool_call>"
 
-                for event in agy_process_events(proc, prompt, self.connection, timeout_max, timeout_inactivity):
+                for event in agy_process_events(
+                    proc, wire_prompt, self.connection, timeout_max, timeout_inactivity,
+                    persistent=persistent,
+                    stdout_buf=warm_session.stdout_buf if warm_session else None,
+                    stderr_buf=warm_session.stderr_buf if warm_session else None,
+                    step_base=warm_session.next_step_base if warm_session else 0,
+                    turn_stats=turn_stats,
+                ):
                     if event is None:
                         if stream_started:
                             self.send_sse_event('ping', {"type": "ping"})
@@ -1833,6 +2188,8 @@ class ClagyHandler(BaseHTTPRequestHandler):
                                                 "content_block": {"type": "text", "text": ""}
                                             })
                                             text_block_open = True
+                                            emitted_text_blocks.append("")
+                                        emitted_text_blocks[-1] += pre_text
                                         self.send_sse_event('content_block_delta', {
                                             "type": "content_block_delta",
                                             "index": text_block_idx,
@@ -1904,6 +2261,8 @@ class ClagyHandler(BaseHTTPRequestHandler):
                                                 "content_block": {"type": "text", "text": ""}
                                             })
                                             text_block_open = True
+                                            emitted_text_blocks.append("")
+                                        emitted_text_blocks[-1] += emit_text
                                         self.send_sse_event('content_block_delta', {
                                             "type": "content_block_delta",
                                             "index": text_block_idx,
@@ -1953,6 +2312,8 @@ class ClagyHandler(BaseHTTPRequestHandler):
                                 "content_block": {"type": "text", "text": ""}
                             })
                             text_block_open = True
+                            emitted_text_blocks.append("")
+                        emitted_text_blocks[-1] += clean_remainder
                         self.send_sse_event('content_block_delta', {
                             "type": "content_block_delta",
                             "index": text_block_idx,
@@ -1985,6 +2346,8 @@ class ClagyHandler(BaseHTTPRequestHandler):
                             tool_calls_emitted.append(tc)
 
                 if next_block_idx == 0:
+                    fallback_text = full_text or " "
+                    emitted_text_blocks.append(fallback_text)
                     self.send_sse_event('content_block_start', {
                         "type": "content_block_start",
                         "index": 0,
@@ -1993,11 +2356,12 @@ class ClagyHandler(BaseHTTPRequestHandler):
                     self.send_sse_event('content_block_delta', {
                         "type": "content_block_delta",
                         "index": 0,
-                        "delta": {"type": "text_delta", "text": full_text or " "}
+                        "delta": {"type": "text_delta", "text": fallback_text}
                     })
                     self.send_sse_event('content_block_stop', {"type": "content_block_stop", "index": 0})
 
                 stop_reason = "tool_use" if tool_calls_emitted else "end_turn"
+                emitted_tools = tool_calls_emitted
                 self.send_sse_event('message_delta', {
                     "type": "message_delta",
                     "delta": {"stop_reason": stop_reason, "stop_sequence": None},
@@ -2005,11 +2369,19 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 })
                 self.send_sse_event('message_stop', {"type": "message_stop"})
                 self.end_chunks()
+                completed_cleanly = True
             else:
                 full_text = ""
                 total_output_tokens = 0
 
-                for event in agy_process_events(proc, prompt, self.connection, timeout_max, timeout_inactivity):
+                for event in agy_process_events(
+                    proc, wire_prompt, self.connection, timeout_max, timeout_inactivity,
+                    persistent=persistent,
+                    stdout_buf=warm_session.stdout_buf if warm_session else None,
+                    stderr_buf=warm_session.stderr_buf if warm_session else None,
+                    step_base=warm_session.next_step_base if warm_session else 0,
+                    turn_stats=turn_stats,
+                ):
                     if event is None:
                         continue
                     try:
@@ -2037,10 +2409,13 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 stop_reason = "end_turn"
 
                 if clean_text or not tool_calls:
-                    content_blocks.append({"type": "text", "text": clean_text or " "})
+                    t_val = clean_text or " "
+                    emitted_text_blocks.append(t_val)
+                    content_blocks.append({"type": "text", "text": t_val})
 
                 if tool_calls:
                     stop_reason = "tool_use"
+                    emitted_tools = tool_calls
                     for tc in tool_calls:
                         content_blocks.append({
                             "type": "tool_use",
@@ -2066,6 +2441,15 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 self.send_header('Connection', 'close')
                 self.end_headers()
                 self.wfile.write(json.dumps(resp_body).encode())
+                completed_cleanly = True
+            if completed_cleanly and warm_enabled and warm_session is not None and proc.poll() is None:
+                warm_session.msg_count = len(eff_messages)
+                warm_session.prefix_digest = _messages_prefix_digest(eff_messages)
+                warm_session.last_assistant_sig = _assistant_turn_sig_from_output(emitted_text_blocks, emitted_tools)
+                warm_session.turns += 1
+                warm_session.next_step_base = turn_stats.get("next_step_base", warm_session.next_step_base)
+                WARM_POOL.release(warm_session)
+                proc = None
             return True
         except AgyFailure as failure:
             self.log_message("AGY failure: account=%s model=%s status=%s hard_quota=%s retry_after=%s",
@@ -2213,6 +2597,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        WARM_POOL.close_all()
         server.server_close()
         if os.path.exists(pid_file):
             try:

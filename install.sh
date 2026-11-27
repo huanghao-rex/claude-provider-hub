@@ -18,7 +18,7 @@ ln -sf "$DIR/clhub" "$BIN_DIR/clagy"
 echo "  [OK] Alias: $BIN_DIR/clagy -> clhub"
 
 # Universal provider aliases
-ALIASES=(clds clza clki clqw clgr clmi clmm clol)
+ALIASES=(clds clza clki clqw clgr clmi clmm clol clge)
 for alias in "${ALIASES[@]}"; do
   ln -sf "$DIR/clhub" "$BIN_DIR/$alias"
   echo "  [OK] Alias: $BIN_DIR/$alias -> clhub"

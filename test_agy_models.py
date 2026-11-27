@@ -23,6 +23,9 @@ EXPECTED_AGY_SPECS = [
     ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
     ("gemini-4-neon-medium", "Gemini 4 Neon (Medium)"),
     ("gemini-4-neon-low", "Gemini 4 Neon (Low)"),
+    ("gemini-4-carbon-high", "Gemini 4 Carbon (High)"),
+    ("gemini-4-carbon-medium", "Gemini 4 Carbon (Medium)"),
+    ("gemini-4-carbon-low", "Gemini 4 Carbon (Low)"),
     ("gemini-4-hydrogen-xhigh", "Gemini 4 Hydrogen (XHigh)"),
     ("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"),
     ("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)"),
@@ -31,7 +34,8 @@ EXPECTED_AGY_SPECS = [
     ("gemini-4-argon-medium", "Gemini 4 Argon (Medium)"),
     ("gemini-4-argon-low", "Gemini 4 Argon (Low)"),
     ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
-    ("gemini-pro-orchestrator-g1-pro", "Orchestrator (Argon)"),
+    ("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
+    ("gemini-pro-orchestrator-argon", "Orchestrator (Argon)"),
     ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
     ("claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)"),
     ("claude-opus-5-5-low", "Claude Opus 5.5 (Low)"),
@@ -48,7 +52,8 @@ class TestAgyModelsSync(unittest.TestCase):
             providers = json.load(f)["providers"]
         agy = next(p for p in providers if p["id"] == "agy")
         expected_ids = [model_id for model_id, _ in EXPECTED_AGY_SPECS]
-        self.assertEqual(agy["default_model"], "gemini-4-hydrogen-xhigh")
+        self.assertEqual(agy["default_model"], "gemini-4-hydrogen-medium")
+        self.assertEqual(agy["context"], 52000)
         self.assertEqual(agy["models"], expected_ids)
         self.assertEqual(len(agy["models"]), len(set(agy["models"])))
 
@@ -119,9 +124,11 @@ class TestAgyModelsSync(unittest.TestCase):
         alias_cases = {
             "gemini-3.8-flash": "gemini-3.8-flash-high",
             "gemini-4-neon": "gemini-4-neon-high",
+            "gemini-4-carbon": "gemini-4-carbon-medium",
             "gemini-4-hydrogen": "gemini-4-hydrogen-high",
             "gemini-4-argon": "gemini-4-argon-high",
-            "gemini-pro-orchestrator": "gemini-pro-orchestrator-g1-pro",
+            "gemini-pro-orchestrator": "gemini-pro-orchestrator",
+            "gemini-pro-orchestrator-g1-pro": "gemini-pro-orchestrator-argon",
             "claude-sonnet-5-5": "claude-sonnet-5-5-high",
             "claude-opus-5-5": "claude-opus-5-5-high",
             "gpt-oss-120b": "gpt-oss-120b-medium",
@@ -223,7 +230,9 @@ class TestBridgeAgyDispatch(unittest.TestCase):
     def test_handle_agy_effort_flags_by_model(self):
         cases = [
             ("gemini-pro-orchestrator-neon", "gemini-pro-orchestrator-neon", False),
-            ("gemini-pro-orchestrator-g1-pro", "gemini-pro-orchestrator-g1-pro", False),
+            ("gemini-pro-orchestrator", "gemini-pro-orchestrator", False),
+            ("gemini-pro-orchestrator-argon", "gemini-pro-orchestrator-argon", False),
+            ("gemini-4-carbon-medium", "gemini-4-carbon-medium", False),
             ("gemini-4-neon-xhigh", "gemini-4-neon-xhigh", False),
             ("gemini-4-hydrogen-xhigh", "gemini-4-hydrogen-xhigh", False),
             ("claude-opus-5-5-high", "claude-opus-5-5-high", False),
@@ -283,11 +292,13 @@ class TestBridgeAgyDispatch(unittest.TestCase):
 
         sampled_models = [
             "gemini-pro-orchestrator-neon",
-            "gemini-pro-orchestrator-g1-pro",
+            "gemini-pro-orchestrator",
+            "gemini-pro-orchestrator-argon",
+            "gemini-4-carbon-medium",
             "gemini-4-neon-xhigh",
             "claude-opus-5-5-high",
             "gpt-oss-120b-medium",
-            "gemini-4-hydrogen-xhigh",
+            "gemini-4-hydrogen-medium",
         ]
         for expected_idx, model_id in enumerate(sampled_models):
             res = subprocess.run(

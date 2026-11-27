@@ -771,15 +771,19 @@ if [ "$ID" = "codex" ] && [ "$AUTH_TYPE" = "subscription" ]; then
 elif [ "$PROTOCOL" = "local-process" ]; then
   # Local Google Antigravity bridge
   ensure_bridge
-  HYDROGEN_MODEL="gemini-4-hydrogen-xhigh"
-  FAST_MODEL="gemini-3.8-flash-high"
+  MAIN_MODEL="${DEFAULT_MODEL:-gemini-4-hydrogen-medium}"
+  SONNET_MODEL="${CLHUB_AGY_SONNET_MODEL:-gemini-4-carbon-medium}"
+  OPUS_MODEL="${CLHUB_AGY_OPUS_MODEL:-gemini-4-hydrogen-high}"
+  FAST_MODEL="${CLHUB_AGY_FAST_MODEL:-gemini-3.8-flash-high}"
+  HAIKU_MODEL="${CLHUB_AGY_HAIKU_MODEL:-gemini-3.8-flash-medium}"
+  SUBAGENT_MODEL="${CLHUB_SUBAGENT_MODEL:-$FAST_MODEL}"
   export ANTHROPIC_BASE_URL="http://127.0.0.1:$BRIDGE_PORT"
   export ANTHROPIC_AUTH_TOKEN="${BRIDGE_TOKEN:-clhub-local-auth}"
-  export ANTHROPIC_DEFAULT_SONNET_MODEL="$HYDROGEN_MODEL"
-  export ANTHROPIC_DEFAULT_OPUS_MODEL="$HYDROGEN_MODEL"
-  export ANTHROPIC_DEFAULT_HAIKU_MODEL="$FAST_MODEL"
-  export CLAUDE_CODE_SUBAGENT_MODEL="$HYDROGEN_MODEL"
-  USER_MODEL="${CLHUB_MODEL:-${CLAGY_MODEL:-$HYDROGEN_MODEL}}"
+  export ANTHROPIC_DEFAULT_SONNET_MODEL="$SONNET_MODEL"
+  export ANTHROPIC_DEFAULT_OPUS_MODEL="$OPUS_MODEL"
+  export ANTHROPIC_DEFAULT_HAIKU_MODEL="$HAIKU_MODEL"
+  export CLAUDE_CODE_SUBAGENT_MODEL="$SUBAGENT_MODEL"
+  USER_MODEL="${CLHUB_MODEL:-${CLAGY_MODEL:-$MAIN_MODEL}}"
   export ANTHROPIC_MODEL="$USER_MODEL"
   run_claude "$@"
 elif [ "$PROTOCOL" = "anthropic" ]; then
