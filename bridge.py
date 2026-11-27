@@ -12,6 +12,7 @@ import re
 import uuid
 import time
 import argparse
+import atexit
 import subprocess
 import socket
 import signal
@@ -42,6 +43,7 @@ from clhub_bridge.tool_args import (
 from clhub_bridge.transformers import (
     OpenAIToAnthropicSSETranslator,
     anthropic_to_openai_chat as _modular_anthropic_to_openai_chat,
+    canonicalize_tools,
     estimate_request_tokens,
     estimate_tokens,
     openai_response_to_anthropic,
@@ -59,8 +61,10 @@ from clhub_bridge.agy_usage import (
     bucket_status_for_model,
     get_cached_or_probe_usage,
 )
+from clhub_bridge.telemetry import AnthropicSSEUsageTap, UsageTelemetry
 
 SESSION_USAGE_LRU = SessionUsageLRU(max_size=100)
+TELEMETRY = UsageTelemetry()
 
 
 def get_circuit_breaker():
@@ -539,7 +543,8 @@ def _canonical_system_digest(system_prompt):
 def _canonical_tools_digest(tools):
     if not tools:
         return hashlib.sha256(b"[]").hexdigest()
-    return hashlib.sha256(json.dumps(tools, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+    canon = canonicalize_tools(tools)
+    return hashlib.sha256(json.dumps(canon, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
 def _canonicalize_message_content(content):
@@ -658,24 +663,33 @@ class WarmAgyPool:
         self._lock = threading.Lock()
         self._sessions = []
         self._reaper_started = False
+        self._hits = 0
+        self._misses_by_reason = {}
+        self._evictions_by_reason = {}
 
     def _ttl(self):
         try:
-            return max(10.0, float(os.environ.get("CLHUB_AGY_WARM_TTL", "300")))
+            return max(10.0, float(os.environ.get("CLHUB_AGY_WARM_TTL", "900")))
         except ValueError:
-            return 300.0
+            return 900.0
 
     def _max_size(self):
         try:
-            return max(1, int(os.environ.get("CLHUB_AGY_MAX_POOL", "4")))
+            return max(1, int(os.environ.get("CLHUB_AGY_MAX_POOL", "6")))
         except ValueError:
-            return 4
+            return 6
 
     def _max_turns(self):
         try:
             return max(1, int(os.environ.get("CLHUB_AGY_MAX_WARM_TURNS", "40")))
         except ValueError:
             return 40
+
+    def _record_miss_locked(self, reason):
+        self._misses_by_reason[reason] = self._misses_by_reason.get(reason, 0) + 1
+
+    def _record_evict_locked(self, reason):
+        self._evictions_by_reason[reason] = self._evictions_by_reason.get(reason, 0) + 1
 
     def _start_reaper_locked(self):
         if self._reaper_started:
@@ -689,77 +703,231 @@ class WarmAgyPool:
             time.sleep(30)
             self.evict_expired()
 
-    def evict_expired(self):
+    def _matches_session(self, sess, key, agy_bin, system_digest, tools_digest, eff_messages, max_turns):
+        return (
+            sess.key == key
+            and os.path.realpath(sess.agy_bin) == os.path.realpath(agy_bin)
+            and sess.turns < max_turns
+            and sess.system_digest == system_digest
+            and sess.tools_digest == tools_digest
+            and len(eff_messages) == sess.msg_count + 2
+            and eff_messages[sess.msg_count].get("role") == "assistant"
+            and _messages_prefix_digest(eff_messages[:sess.msg_count]) == sess.prefix_digest
+            and _assistant_turn_sig_from_message(eff_messages[sess.msg_count]) == sess.last_assistant_sig
+        )
+
+    def has_matching_session(self, key, agy_bin, system_digest, tools_digest, eff_messages):
+        """Read-only check for an existing live warm session matching the exact turn continuation."""
+        if not eff_messages or len(eff_messages) < 3 or eff_messages[-1].get("role") != "user":
+            return False
         now = time.monotonic()
         ttl = self._ttl()
-        to_kill = []
+        max_turns = self._max_turns()
+        with self._lock:
+            for sess in self._sessions:
+                if not sess.is_alive() or (now - sess.last_used) > ttl:
+                    continue
+                if self._matches_session(sess, key, agy_bin, system_digest, tools_digest, eff_messages, max_turns):
+                    return True
+        return False
+
+    def evict_expired(self, log_fn=None):
+        now = time.monotonic()
+        ttl = self._ttl()
+        evicted = []
         with self._lock:
             kept = []
             for sess in self._sessions:
-                if not sess.is_alive() or (now - sess.last_used) > ttl:
-                    to_kill.append(sess.proc)
+                if not sess.is_alive():
+                    self._record_evict_locked("error")
+                    evicted.append(("error", sess))
+                elif (now - sess.last_used) > ttl:
+                    self._record_evict_locked("ttl")
+                    evicted.append(("ttl", sess))
                 else:
                     kept.append(sess)
             self._sessions = kept
-        for proc in to_kill:
-            kill_process_tree(proc)
+        for reason, sess in evicted:
+            if log_fn:
+                log_fn("warm_evict reason=%s account=%s model=%s", reason, sess.key[0], sess.key[1])
+            kill_process_tree(sess.proc)
 
-    def acquire(self, key, agy_bin, system_digest, tools_digest, eff_messages):
+    def acquire(self, key, agy_bin, system_digest, tools_digest, eff_messages, log_fn=None):
         """Pop an idle warm session matching the exact conversation prefix, or return None."""
-        if len(eff_messages) < 3 or eff_messages[-1].get("role") != "user":
-            return None
         now = time.monotonic()
         ttl = self._ttl()
         max_turns = self._max_turns()
         matched = None
-        to_kill = []
-        with self._lock:
-            remaining = []
-            for idx, sess in enumerate(self._sessions):
-                if not sess.is_alive() or (now - sess.last_used) > ttl:
-                    to_kill.append(sess.proc)
-                    continue
-                if (
-                    matched is None
-                    and sess.key == key
-                    and os.path.realpath(sess.agy_bin) == os.path.realpath(agy_bin)
-                    and sess.turns < max_turns
-                    and sess.system_digest == system_digest
-                    and sess.tools_digest == tools_digest
-                    and len(eff_messages) == sess.msg_count + 2
-                    and eff_messages[sess.msg_count].get("role") == "assistant"
-                    and _messages_prefix_digest(eff_messages[:sess.msg_count]) == sess.prefix_digest
-                    and _assistant_turn_sig_from_message(eff_messages[sess.msg_count]) == sess.last_assistant_sig
-                ):
-                    matched = sess
-                    continue
-                remaining.append(sess)
-            self._sessions = remaining
-        for proc in to_kill:
-            kill_process_tree(proc)
-        return matched
+        evicted = []
+        miss_reason = None
+        pool_size = 0
 
-    def release(self, sess):
+        with self._lock:
+            live = []
+            saw_expired_same_key = False
+            saw_dead_same_key = False
+            for sess in self._sessions:
+                if not sess.is_alive():
+                    self._record_evict_locked("error")
+                    evicted.append(("error", sess))
+                    if sess.key == key:
+                        saw_dead_same_key = True
+                    continue
+                if (now - sess.last_used) > ttl:
+                    self._record_evict_locked("ttl")
+                    evicted.append(("ttl", sess))
+                    if sess.key == key:
+                        saw_expired_same_key = True
+                    continue
+                live.append(sess)
+
+            if len(eff_messages) < 3 or eff_messages[-1].get("role") != "user":
+                self._sessions = live
+                miss_reason = "first_turn" if len(eff_messages) < 3 else "non_linear_turns"
+                self._record_miss_locked(miss_reason)
+                pool_size = len(self._sessions)
+            else:
+                remaining = []
+                same_key_reasons = []
+                for sess in live:
+                    if matched is None and self._matches_session(
+                        sess, key, agy_bin, system_digest, tools_digest, eff_messages, max_turns
+                    ):
+                        matched = sess
+                        continue
+                    if sess.key == key and os.path.realpath(sess.agy_bin) == os.path.realpath(agy_bin):
+                        if sess.turns >= max_turns:
+                            same_key_reasons.append("max_turns")
+                        elif sess.system_digest != system_digest:
+                            same_key_reasons.append("system_changed")
+                        elif sess.tools_digest != tools_digest:
+                            same_key_reasons.append("tools_changed")
+                        elif len(eff_messages) != sess.msg_count + 2:
+                            same_key_reasons.append("non_linear_turns")
+                        elif _messages_prefix_digest(eff_messages[:sess.msg_count]) != sess.prefix_digest:
+                            same_key_reasons.append("prefix_changed")
+                        else:
+                            same_key_reasons.append("assistant_mismatch")
+                    remaining.append(sess)
+                self._sessions = remaining
+                pool_size = len(self._sessions)
+                if matched is not None:
+                    self._hits += 1
+                else:
+                    if same_key_reasons:
+                        miss_reason = same_key_reasons[0]
+                    elif saw_expired_same_key:
+                        miss_reason = "ttl_expired"
+                    elif saw_dead_same_key:
+                        miss_reason = "dead_proc"
+                    elif remaining:
+                        miss_reason = "key_mismatch"
+                    else:
+                        miss_reason = "cold"
+                    self._record_miss_locked(miss_reason)
+
+        for reason, sess in evicted:
+            if log_fn:
+                log_fn("warm_evict reason=%s account=%s model=%s", reason, sess.key[0], sess.key[1])
+            kill_process_tree(sess.proc)
+
+        if matched is not None:
+            if log_fn:
+                log_fn(
+                    "warm_hit account=%s model=%s turns=%d pool_size=%d",
+                    key[0], key[1], matched.turns, pool_size,
+                )
+            return matched
+
+        if log_fn and miss_reason:
+            log_fn(
+                "warm_miss reason=%s account=%s model=%s pool_size=%d",
+                miss_reason, key[0], key[1], pool_size,
+            )
+        return None
+
+    def release(self, sess, log_fn=None):
         """Return a healthy warm session to the pool, evicting LRU if full."""
-        if not sess.is_alive() or sess.turns >= self._max_turns():
+        if not sess.is_alive():
+            with self._lock:
+                self._record_evict_locked("error")
+            if log_fn:
+                log_fn("warm_evict reason=error account=%s model=%s", sess.key[0], sess.key[1])
+            kill_process_tree(sess.proc)
+            return
+        if sess.turns >= self._max_turns():
+            with self._lock:
+                self._record_evict_locked("max_turns")
+            if log_fn:
+                log_fn("warm_evict reason=max_turns account=%s model=%s", sess.key[0], sess.key[1])
             kill_process_tree(sess.proc)
             return
         sess.last_used = time.monotonic()
-        to_kill = []
+        evicted = []
         max_size = self._max_size()
         with self._lock:
             self._start_reaper_locked()
-            self._sessions = [s for s in self._sessions if s.is_alive()]
+            kept = []
+            for s in self._sessions:
+                if not s.is_alive():
+                    self._record_evict_locked("error")
+                    evicted.append(("error", s))
+                else:
+                    kept.append(s)
+            self._sessions = kept
             while len(self._sessions) >= max_size:
                 oldest_idx = min(range(len(self._sessions)), key=lambda i: self._sessions[i].last_used)
-                to_kill.append(self._sessions.pop(oldest_idx).proc)
+                victim = self._sessions.pop(oldest_idx)
+                self._record_evict_locked("lru")
+                evicted.append(("lru", victim))
             self._sessions.append(sess)
-        for proc in to_kill:
-            kill_process_tree(proc)
+        for reason, victim in evicted:
+            if log_fn:
+                log_fn("warm_evict reason=%s account=%s model=%s", reason, victim.key[0], victim.key[1])
+            kill_process_tree(victim.proc)
+
+    def record_evict(self, reason, sess=None, log_fn=None):
+        with self._lock:
+            self._record_evict_locked(reason)
+        if log_fn and sess is not None:
+            log_fn("warm_evict reason=%s account=%s model=%s", reason, sess.key[0], sess.key[1])
 
     def size(self):
         with self._lock:
             return sum(1 for s in self._sessions if s.is_alive())
+
+    def stats(self):
+        now = time.monotonic()
+        with self._lock:
+            misses_by_reason = dict(self._misses_by_reason)
+            evictions_by_reason = dict(self._evictions_by_reason)
+            total_misses = sum(misses_by_reason.values())
+            cont_misses = sum(v for k, v in misses_by_reason.items() if k != "first_turn")
+            total_acquires = self._hits + total_misses
+            cont_acquires = self._hits + cont_misses
+            active = [
+                {
+                    "account": s.key[0],
+                    "model": s.key[1],
+                    "turns": s.turns,
+                    "age_sec": round(max(0.0, now - s.last_used), 1),
+                }
+                for s in self._sessions
+                if s.is_alive()
+            ]
+            return {
+                "pool_size": len(active),
+                "max_size": self._max_size(),
+                "ttl_seconds": self._ttl(),
+                "hits": self._hits,
+                "misses": total_misses,
+                "misses_by_reason": misses_by_reason,
+                "evictions": sum(evictions_by_reason.values()),
+                "evictions_by_reason": evictions_by_reason,
+                "hit_rate": round(self._hits / total_acquires, 4) if total_acquires else 0.0,
+                "continuation_hit_rate": round(self._hits / cont_acquires, 4) if cont_acquires else 0.0,
+                "active_sessions": active,
+            }
 
     def close_all(self):
         with self._lock:
@@ -770,6 +938,7 @@ class WarmAgyPool:
 
 
 WARM_POOL = WarmAgyPool()
+atexit.register(WARM_POOL.close_all)
 
 
 def agy_process_events(proc, prompt, connection, timeout_max, timeout_inactivity,
@@ -942,9 +1111,10 @@ def _compact_schema_node(node, depth=0):
 def _compact_tools_for_prompt(tools):
     if not tools or not isinstance(tools, list):
         return ""
-    raw_dump = json.dumps(tools, ensure_ascii=False)
+    tools = canonicalize_tools(tools)
+    raw_dump = json.dumps(tools, sort_keys=True, ensure_ascii=False)
     if len(raw_dump.encode("utf-8")) <= 6000:
-        return json.dumps(tools, indent=2, ensure_ascii=False)
+        return json.dumps(tools, indent=2, sort_keys=True, ensure_ascii=False)
     compact_list = []
     for t in tools:
         if not isinstance(t, dict):
@@ -1511,6 +1681,8 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 "pid": os.getpid(),
                 "active_requests": active_requests,
                 "warm_agy_sessions": WARM_POOL.size(),
+                "warm_pool": WARM_POOL.stats(),
+                "telemetry": TELEMETRY.snapshot(),
                 "supported_providers": providers
             }).encode())
             return
@@ -1615,7 +1787,16 @@ class ClagyHandler(BaseHTTPRequestHandler):
             if has_counter:
                 server.end_request()
 
-    def handle_openai_chat(self, provider, req_data, raise_prestream=False, cross_provider=False, session_id=None):
+    def _log_usage_summary(self, scenario, provider_id, model, in_tok, cache_read, cache_create, out_tok):
+        denom = max(0, int(in_tok or 0)) + max(0, int(cache_read or 0)) + max(0, int(cache_create or 0))
+        hit_pct = (cache_read / denom * 100.0) if denom > 0 else 0.0
+        self.log_message(
+            "Usage summary: scenario=%s provider=%s model=%s in=%d cache_read=%d cache_create=%d out=%d hit=%.1f%%",
+            scenario or "default", provider_id, model or "unknown",
+            int(in_tok or 0), int(cache_read or 0), int(cache_create or 0), int(out_tok or 0), hit_pct,
+        )
+
+    def handle_openai_chat(self, provider, req_data, raise_prestream=False, cross_provider=False, session_id=None, scenario="default", is_fallback_chain=False):
         auth_header = self.headers.get("Authorization") or self.headers.get("x-api-key")
         api_key = get_provider_key(provider, auth_header)
         pid = provider.get("id", "openai")
@@ -1637,10 +1818,17 @@ class ClagyHandler(BaseHTTPRequestHandler):
         ):
             target_model = provider.get("default_model")
 
+        paid_fallback = is_fallback_chain and provider.get("auth") == "api"
+        if paid_fallback:
+            self.log_message(
+                "WARN [PAID_FALLBACK] scenario=%s from=subscription -> provider=%s model=%s",
+                scenario, pid, target_model,
+            )
+
         base_url = provider.get("base_url", "").rstrip("/")
         endpoint = f"{base_url}/chat/completions"
         openai_payload = anthropic_to_openai_chat(req_data, target_model, provider_id=pid)
-        req_bytes = json.dumps(openai_payload).encode("utf-8")
+        req_bytes = json.dumps(openai_payload, sort_keys=True).encode("utf-8")
 
         headers = {
             "Content-Type": "application/json",
@@ -1683,37 +1871,60 @@ class ClagyHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
             translator = OpenAIToAnthropicSSETranslator(msg_id, target_model, est_input_tokens=est_in)
-            for ev_name, ev_data in translator.start_events():
-                self.send_sse_event(ev_name, ev_data)
-
-            for line in upstream_resp:
-                line_str = line.decode('utf-8', errors='ignore').strip()
-                if not line_str.startswith("data:"):
-                    continue
-                data_str = line_str[5:].strip()
-                if data_str == "[DONE]":
-                    break
-                try:
-                    chunk = json.loads(data_str)
-                except Exception:
-                    continue
-                for ev_name, ev_data in translator.feed_chunk(chunk):
+            try:
+                for ev_name, ev_data in translator.start_events():
                     self.send_sse_event(ev_name, ev_data)
 
-            for ev_name, ev_data in translator.finish_events():
-                self.send_sse_event(ev_name, ev_data)
-            self.end_chunks()
-            if session_id and translator.usage_input_tokens:
-                SESSION_USAGE_LRU.set(session_id, translator.usage_input_tokens + translator.usage_cached_tokens)
+                for line in upstream_resp:
+                    line_str = line.decode('utf-8', errors='ignore').strip()
+                    if not line_str.startswith("data:"):
+                        continue
+                    data_str = line_str[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                    except Exception:
+                        continue
+                    for ev_name, ev_data in translator.feed_chunk(chunk):
+                        self.send_sse_event(ev_name, ev_data)
+
+                for ev_name, ev_data in translator.finish_events():
+                    self.send_sse_event(ev_name, ev_data)
+                self.end_chunks()
+            finally:
+                in_tok = int(translator.usage_input_tokens or 0)
+                cache_read = int(translator.usage_cached_tokens or 0)
+                out_tok = int(translator.usage_output_tokens or 0)
+                if session_id and (in_tok + cache_read) > 0:
+                    SESSION_USAGE_LRU.set(session_id, in_tok + cache_read)
+                TELEMETRY.record(
+                    scenario, pid, target_model,
+                    input_tokens=in_tok or est_in,
+                    cache_read_tokens=cache_read,
+                    output_tokens=out_tok,
+                    paid_fallback=paid_fallback,
+                )
+                self._log_usage_summary(scenario, pid, target_model, in_tok or est_in, cache_read, 0, out_tok)
             breaker.record_success(pid)
         else:
             resp_data = json.loads(upstream_resp.read().decode("utf-8"))
             resp_body = openai_response_to_anthropic(resp_data, msg_id, target_model)
-            if session_id:
-                u = resp_body.get("usage") or {}
-                in_tok = int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0)
-                if in_tok > 1:
-                    SESSION_USAGE_LRU.set(session_id, in_tok)
+            u = resp_body.get("usage") or {}
+            in_tok_only = int(u.get("input_tokens") or 0)
+            cache_read = int(u.get("cache_read_input_tokens") or 0)
+            out_tok = int(u.get("output_tokens") or 0)
+            in_tok = in_tok_only + cache_read
+            if session_id and in_tok > 1:
+                SESSION_USAGE_LRU.set(session_id, in_tok)
+            TELEMETRY.record(
+                scenario, pid, target_model,
+                input_tokens=in_tok_only,
+                cache_read_tokens=cache_read,
+                output_tokens=out_tok,
+                paid_fallback=paid_fallback,
+            )
+            self._log_usage_summary(scenario, pid, target_model, in_tok_only, cache_read, 0, out_tok)
             breaker.record_success(pid)
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
@@ -1771,7 +1982,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
             breaker=get_circuit_breaker(),
         )
 
-    def handle_anthropic_proxy(self, provider, req_data, *, fallback=False, raise_prestream=False, ollama_num_ctx=None, session_id=None):
+    def handle_anthropic_proxy(self, provider, req_data, *, fallback=False, raise_prestream=False, ollama_num_ctx=None, session_id=None, scenario="default", is_fallback_chain=False):
         auth_header = self.headers.get("Authorization") or self.headers.get("x-api-key")
         api_key = get_provider_key(provider, auth_header)
         pid = provider.get("id", "anthropic")
@@ -1789,6 +2000,14 @@ class ClagyHandler(BaseHTTPRequestHandler):
         if target_model.startswith(("claude-", "gemini-")) or (provider_models and target_model not in provider_models):
             target_model = provider.get("default_model")
         payload["model"] = target_model
+
+        paid_fallback = is_fallback_chain and provider.get("auth") == "api"
+        if paid_fallback:
+            self.log_message(
+                "WARN [PAID_FALLBACK] scenario=%s from=subscription -> provider=%s model=%s",
+                scenario, pid, target_model,
+            )
+
         thinking_adjusted = deepseek_needs_non_thinking_history(provider, payload)
         if thinking_adjusted:
             payload["thinking"] = {"type": "disabled"}
@@ -1816,7 +2035,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 self.log_message("DeepSeek fallback context: %s; forwarded bytes=%d",
                                  context_adjustment, len(req_bytes))
         else:
-            req_bytes = json.dumps(payload).encode("utf-8")
+            req_bytes = json.dumps(payload, sort_keys=True).encode("utf-8")
         headers = {
             "Content-Type": "application/json",
             "anthropic-version": self.headers.get("anthropic-version") or "2023-06-01",
@@ -1861,22 +2080,52 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Connection", "close")
                 self.end_headers()
-                for raw_line in upstream_resp:
-                    if is_client_disconnected(self.connection):
-                        raise BrokenPipeError("Client disconnected")
-                    self.send_chunk(raw_line)
-                self.end_chunks()
+                tap = AnthropicSSEUsageTap()
+                try:
+                    for raw_line in upstream_resp:
+                        if is_client_disconnected(self.connection):
+                            raise BrokenPipeError("Client disconnected")
+                        self.send_chunk(raw_line)
+                        tap.feed(raw_line)
+                    self.end_chunks()
+                finally:
+                    in_tok, cache_read, cache_create, out_tok = tap.finish()
+                    total_in = in_tok + cache_read
+                    if session_id and total_in > 1:
+                        SESSION_USAGE_LRU.set(session_id, total_in)
+                    TELEMETRY.record(
+                        scenario, pid, target_model,
+                        input_tokens=in_tok,
+                        cache_read_tokens=cache_read,
+                        cache_creation_tokens=cache_create,
+                        output_tokens=out_tok,
+                        paid_fallback=paid_fallback,
+                    )
+                    self._log_usage_summary(scenario, pid, target_model, in_tok, cache_read, cache_create, out_tok)
             else:
                 raw_body = upstream_resp.read()
-                if session_id:
-                    try:
-                        parsed = json.loads(raw_body.decode("utf-8", errors="ignore"))
-                        u = parsed.get("usage") or {}
-                        in_tok = int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0)
-                        if in_tok > 1:
-                            SESSION_USAGE_LRU.set(session_id, in_tok)
-                    except Exception:
-                        pass
+                in_tok = cache_read = cache_create = out_tok = 0
+                try:
+                    parsed = json.loads(raw_body.decode("utf-8", errors="ignore"))
+                    u = parsed.get("usage") or {}
+                    in_tok = int(u.get("input_tokens") or 0)
+                    cache_read = int(u.get("cache_read_input_tokens") or 0)
+                    cache_create = int(u.get("cache_creation_input_tokens") or 0)
+                    out_tok = int(u.get("output_tokens") or 0)
+                    total_in = in_tok + cache_read
+                    if session_id and total_in > 1:
+                        SESSION_USAGE_LRU.set(session_id, total_in)
+                except Exception:
+                    pass
+                TELEMETRY.record(
+                    scenario, pid, target_model,
+                    input_tokens=in_tok,
+                    cache_read_tokens=cache_read,
+                    cache_creation_tokens=cache_create,
+                    output_tokens=out_tok,
+                    paid_fallback=paid_fallback,
+                )
+                self._log_usage_summary(scenario, pid, target_model, in_tok, cache_read, cache_create, out_tok)
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 if thinking_adjusted:
@@ -1890,15 +2139,17 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 self.wfile.write(raw_body)
         breaker.record_success(pid)
 
-    def dispatch_fallback(self, provider, req_data, *, raise_prestream=False, ollama_num_ctx=None, session_id=None):
+    def dispatch_fallback(self, provider, req_data, *, raise_prestream=False, ollama_num_ctx=None, session_id=None, scenario="default", is_fallback_chain=False):
         if provider.get("protocol") == "anthropic":
             self.handle_anthropic_proxy(
                 provider, req_data, fallback=True, raise_prestream=raise_prestream,
                 ollama_num_ctx=ollama_num_ctx, session_id=session_id,
+                scenario=scenario, is_fallback_chain=is_fallback_chain,
             )
         else:
             self.handle_openai_chat(
-                provider, req_data, raise_prestream=raise_prestream, cross_provider=True, session_id=session_id,
+                provider, req_data, raise_prestream=raise_prestream, cross_provider=True,
+                session_id=session_id, scenario=scenario, is_fallback_chain=is_fallback_chain,
             )
 
     def dispatch_fallback_chain(self, req_data, scenario, requested_model, *, session_id=None):
@@ -1921,6 +2172,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 self.dispatch_fallback(
                     cand.provider, cand_req, raise_prestream=True,
                     ollama_num_ctx=cand.ollama_num_ctx, session_id=session_id,
+                    scenario=scenario, is_fallback_chain=True,
                 )
                 return True, notes
             except PrestreamFailure as pf:
@@ -1964,7 +2216,8 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 )
                 try:
                     self.dispatch_fallback(
-                        routed_prov, req_data, raise_prestream=True, session_id=session_id
+                        routed_prov, req_data, raise_prestream=True, session_id=session_id,
+                        scenario=scenario, is_fallback_chain=False,
                     )
                     return
                 except PrestreamFailure as pf:
@@ -1986,7 +2239,8 @@ class ClagyHandler(BaseHTTPRequestHandler):
             self.send_error_json(400, "invalid_request_error", str(err))
             return
         accounts = get_agy_accounts()
-        candidates = []
+        preferred_acct = read_preferred_agy_account()
+        candidate_entries = []
         last_blocked = None
         earliest_reset_iso = None
         earliest_reset_epoch = None
@@ -2000,11 +2254,13 @@ class ClagyHandler(BaseHTTPRequestHandler):
         )
 
         try:
-            for acct in accounts:
+            for orig_idx, acct in enumerate(accounts):
                 try:
                     blocked = cached_quota_failure(agy_model, acct["id"])
                 except TypeError:
                     blocked = cached_quota_failure(agy_model)
+                rem_5h = None
+                rem_wk = None
                 if not blocked and usage_probe_enabled:
                     usage_doc = get_cached_or_probe_usage(
                         acct["id"], agy_bin, acct.get("home"), ttl_seconds=60
@@ -2036,11 +2292,11 @@ class ClagyHandler(BaseHTTPRequestHandler):
                     self.log_message("AGY account cooldown: account=%s model=%s remaining=%ss",
                                      acct["id"], agy_model, blocked.retry_after)
                 else:
-                    candidates.append(acct)
+                    candidate_entries.append((orig_idx, acct, rem_5h, rem_wk))
         except (ValueError, OSError, KeyError, TypeError) as err:
             self.send_error_json(503, "api_error", f"Cannot read AGY quota state: {err}", should_retry=False)
             return
-        if not candidates:
+        if not candidate_entries:
             handled, fb_notes = self.dispatch_fallback_chain(
                 req_data, scenario=scenario, requested_model=requested_model, session_id=session_id
             )
@@ -2069,6 +2325,32 @@ class ClagyHandler(BaseHTTPRequestHandler):
             seen_reminders=seen_reminders,
         )
 
+        # D4: Session-Sticky (prefer existing warm session) + High-Waterline Cold Start
+        warm_enabled = should_use_warm_pool(agy_bin) and eff_messages is not None
+        if len(candidate_entries) > 1:
+            agy_cwd = ensure_agy_workspace()
+            system_digest = _canonical_system_digest(req_data.get("system"))
+            tools_digest = _canonical_tools_digest(req_data.get("tools"))
+
+            def _acct_sort_key(entry):
+                orig_idx, acct, rem_5h, rem_wk = entry
+                aid = acct["id"]
+                sticky_rank = 0 if (
+                    warm_enabled and WARM_POOL.has_matching_session(
+                        (aid, agy_model, agy_cwd), agy_bin, system_digest, tools_digest, eff_messages
+                    )
+                ) else 1
+                waterline_low = 1 if (
+                    (rem_wk is not None and rem_wk <= 0.05) or (rem_5h is not None and rem_5h <= 0.05)
+                ) else 0
+                pref_rank = 0 if (preferred_acct and aid == preferred_acct) else 1
+                avail = [v for v in (rem_wk, rem_5h) if v is not None]
+                waterline_score = -min(avail) if avail else 1.0
+                return (sticky_rank, waterline_low, pref_rank, waterline_score, orig_idx)
+
+            candidate_entries.sort(key=_acct_sort_key)
+
+        candidates = [entry[1] for entry in candidate_entries]
         msg_id = f"msg_{uuid.uuid4().hex[:24]}"
         for idx, acct in enumerate(candidates):
             has_next = idx + 1 < len(candidates)
@@ -2080,7 +2362,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 return
 
     def _handle_agy_attempt(self, req_data, agy_model, requested_model, prompt, msg_id, stream, account, has_next_account,
-                            eff_messages=None, initial_seen_reminders=None, scenario="default", session_id=None):
+                            eff_messages=None, initial_seen_reminders=None, scenario="default", session_id=None, allow_warm_acquire=True):
         acct_id = account["id"]
         agy_bin = AGY_BIN if os.path.exists(AGY_BIN) else "agy"
         warm_enabled = should_use_warm_pool(agy_bin) and eff_messages is not None
@@ -2090,8 +2372,11 @@ class ClagyHandler(BaseHTTPRequestHandler):
         session_key = (acct_id, agy_model, agy_cwd)
 
         warm_session = None
-        if warm_enabled:
-            warm_session = WARM_POOL.acquire(session_key, agy_bin, system_digest, tools_digest, eff_messages)
+        if warm_enabled and allow_warm_acquire:
+            warm_session = WARM_POOL.acquire(
+                session_key, agy_bin, system_digest, tools_digest, eff_messages, log_fn=self.log_message
+            )
+        reused_warm = warm_session is not None
 
         proc = None
         if warm_session is not None:
@@ -2506,16 +2791,45 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(json.dumps(resp_body).encode())
                 completed_cleanly = True
+            if completed_cleanly:
+                TELEMETRY.record(
+                    scenario, "agy", agy_model,
+                    input_tokens=max(1, len(prompt)//4),
+                    output_tokens=max(1, total_output_tokens or len(full_text)//4),
+                )
             if completed_cleanly and warm_enabled and warm_session is not None and proc.poll() is None:
                 warm_session.msg_count = len(eff_messages)
                 warm_session.prefix_digest = _messages_prefix_digest(eff_messages)
                 warm_session.last_assistant_sig = _assistant_turn_sig_from_output(emitted_text_blocks, emitted_tools)
                 warm_session.turns += 1
                 warm_session.next_step_base = turn_stats.get("next_step_base", warm_session.next_step_base)
-                WARM_POOL.release(warm_session)
+                WARM_POOL.release(warm_session, log_fn=self.log_message)
                 proc = None
             return True
         except AgyFailure as failure:
+            raw_lower = (getattr(failure, 'raw', None) or str(failure)).lower()
+            is_account_failover = failure.status == 429 or "sign in" in raw_lower or "authentication" in raw_lower
+            is_zombie_warm_crash = (
+                reused_warm
+                and allow_warm_acquire
+                and not stream_started
+                and not failure.hard_quota
+                and not is_account_failover
+                and "maximum internal step limit" not in raw_lower
+                and not is_client_disconnected(self.connection)
+            )
+            if is_zombie_warm_crash:
+                if proc is not None:
+                    kill_process_tree(proc)
+                    proc = None
+                WARM_POOL.record_evict("error", warm_session, log_fn=self.log_message)
+                self.log_message("AGY warm retry: account=%s model=%s reason=%s -> retrying cold",
+                                 acct_id, agy_model, str(failure)[:120])
+                return self._handle_agy_attempt(
+                    req_data, agy_model, requested_model, prompt, msg_id, stream, account, has_next_account,
+                    eff_messages=eff_messages, initial_seen_reminders=initial_seen_reminders,
+                    scenario=scenario, session_id=session_id, allow_warm_acquire=False,
+                )
             self.log_message("AGY failure: account=%s model=%s status=%s hard_quota=%s retry_after=%s",
                              acct_id, agy_model, failure.status, failure.hard_quota, failure.retry_after)
             if failure.hard_quota:
@@ -2523,8 +2837,6 @@ class ClagyHandler(BaseHTTPRequestHandler):
                     remember_quota_failure(agy_model, failure.retry_after, acct_id)
                 except (OSError, ValueError, KeyError, TypeError) as err:
                     failure = AgyFailure(503, f"Cannot persist AGY quota cooldown: {err}")
-            raw_lower = (getattr(failure, 'raw', None) or str(failure)).lower()
-            is_account_failover = failure.status == 429 or "sign in" in raw_lower or "authentication" in raw_lower
             if not stream_started and has_next_account and is_account_failover:
                 self.log_message("AGY account failover: account=%s model=%s status=%s -> trying next AGY account",
                                  acct_id, agy_model, failure.status)
@@ -2549,9 +2861,19 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 pass
             return True
         except TimeoutError as te:
-            self.log_message("AGY timeout: account=%s model=%s reason=%s", acct_id, agy_model, te)
             if proc is not None:
                 kill_process_tree(proc)
+                proc = None
+            if reused_warm and allow_warm_acquire and not stream_started and not is_client_disconnected(self.connection):
+                WARM_POOL.record_evict("error", warm_session, log_fn=self.log_message)
+                self.log_message("AGY warm retry: account=%s model=%s reason=timeout -> retrying cold",
+                                 acct_id, agy_model)
+                return self._handle_agy_attempt(
+                    req_data, agy_model, requested_model, prompt, msg_id, stream, account, has_next_account,
+                    eff_messages=eff_messages, initial_seen_reminders=initial_seen_reminders,
+                    scenario=scenario, session_id=session_id, allow_warm_acquire=False,
+                )
+            self.log_message("AGY timeout: account=%s model=%s reason=%s", acct_id, agy_model, te)
             if not stream_started:
                 handled, _ = self.dispatch_fallback_chain(
                     req_data, scenario=scenario, requested_model=requested_model, session_id=session_id
@@ -2574,7 +2896,19 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
             return True
-        except (BrokenPipeError, ConnectionResetError, socket.error):
+        except (BrokenPipeError, ConnectionResetError, socket.error) as sock_err:
+            if reused_warm and allow_warm_acquire and not stream_started and not is_client_disconnected(self.connection):
+                if proc is not None:
+                    kill_process_tree(proc)
+                    proc = None
+                WARM_POOL.record_evict("error", warm_session, log_fn=self.log_message)
+                self.log_message("AGY warm retry: account=%s model=%s reason=%s -> retrying cold",
+                                 acct_id, agy_model, sock_err)
+                return self._handle_agy_attempt(
+                    req_data, agy_model, requested_model, prompt, msg_id, stream, account, has_next_account,
+                    eff_messages=eff_messages, initial_seen_reminders=initial_seen_reminders,
+                    scenario=scenario, session_id=session_id, allow_warm_acquire=False,
+                )
             return True
         finally:
             if proc is not None:

@@ -246,6 +246,151 @@ for line in sys.stdin:
             srv.server_close()
             t.join()
 
+    def test_warm_pool_defaults_tool_order_resilience_and_health_stats(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CLHUB_AGY_WARM_TTL", None)
+            os.environ.pop("CLHUB_AGY_MAX_POOL", None)
+            self.assertEqual(bridge.WARM_POOL._ttl(), 900.0)
+            self.assertEqual(bridge.WARM_POOL._max_size(), 6)
+
+        self.write_ndjson_stub()
+        tool_a = {"name": "Bash", "description": "Run cmd", "input_schema": {"type": "object", "properties": {"cmd": {"type": "string"}}}}
+        tool_b = {"name": "Read", "description": "Read file", "input_schema": {"type": "object", "properties": {"file_path": {"type": "string"}}}}
+
+        st1, body1 = self.post_messages({
+            "model": "gemini-4-hydrogen-medium",
+            "stream": False,
+            "system": "System A",
+            "tools": [tool_b, tool_a],
+            "messages": [{"role": "user", "content": "Hello"}],
+        })
+        self.assertEqual(st1, 200, body1)
+        data1 = json.loads(body1)
+
+        # Reordered tools [tool_a, tool_b] must still hit warm pool!
+        st2, body2 = self.post_messages({
+            "model": "gemini-4-hydrogen-medium",
+            "stream": False,
+            "system": "System A",
+            "tools": [tool_a, tool_b],
+            "messages": [
+                {"role": "user", "content": "Hello"},
+                {"role": "assistant", "content": data1["content"]},
+                {"role": "user", "content": "Next turn"},
+            ],
+        })
+        self.assertEqual(st2, 200, body2)
+        self.assertIn("_TURN=1", json.loads(body2)["content"][0]["text"])
+
+        # System change must miss with reason=system_changed
+        data2 = json.loads(body2)
+        st3, body3 = self.post_messages({
+            "model": "gemini-4-hydrogen-medium",
+            "stream": False,
+            "system": "System B",
+            "tools": [tool_a, tool_b],
+            "messages": [
+                {"role": "user", "content": "Hello"},
+                {"role": "assistant", "content": data1["content"]},
+                {"role": "user", "content": "Next turn"},
+                {"role": "assistant", "content": data2["content"]},
+                {"role": "user", "content": "Changed sys"},
+            ],
+        })
+        self.assertEqual(st3, 200, body3)
+        self.assertIn("_TURN=0", json.loads(body3)["content"][0]["text"])
+
+        with self.opener.open(f"{self.base_url}/health", timeout=5) as resp:
+            health = json.loads(resp.read().decode("utf-8"))
+        wp = health["warm_pool"]
+        self.assertGreaterEqual(wp["hits"], 1)
+        self.assertIn("system_changed", wp["misses_by_reason"])
+        self.assertIn("telemetry", health)
+
+    def test_zombie_warm_session_recovers_with_single_cold_retry(self):
+        fail_marker = self.root / "failed_once"
+        code = f"""#!/usr/bin/env python3
+import json, os, sys
+pid = os.getpid()
+with open({str(self.pid_log)!r}, "a") as f:
+    f.write(f"{{pid}}\\n")
+turn = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    if turn == 0:
+        print(json.dumps({{"event": "init", "init": {{"model": "gemini-4-hydrogen-medium"}}}}), flush=True)
+    if turn == 1 and not os.path.exists({str(fail_marker)!r}):
+        open({str(fail_marker)!r}, "w").close()
+        sys.stderr.write("broken warm pipe")
+        sys.exit(1)
+    print(json.dumps({{"event": "step_update", "step_update": {{"step_index": 0, "step_type": "user_input"}}}}), flush=True)
+    resp = f"RECOVERED_PID={{pid}}_TURN={{turn}}"
+    print(json.dumps({{"event": "step_update", "step_update": {{"step_index": 1, "step_type": "agent_response", "text_delta": resp}}}}), flush=True)
+    print(json.dumps({{"event": "result", "result": {{"status": "SUCCESS", "response": resp, "usage": {{"output_tokens": 4}}}}}}), flush=True)
+    turn += 1
+"""
+        self.fake.write_text(code)
+        self.fake.chmod(0o700)
+
+        st1, body1 = self.post_messages({
+            "model": "gemini-4-hydrogen-medium",
+            "stream": False,
+            "messages": [{"role": "user", "content": "First"}],
+        })
+        self.assertEqual(st1, 200, body1)
+        data1 = json.loads(body1)
+
+        st2, body2 = self.post_messages({
+            "model": "gemini-4-hydrogen-medium",
+            "stream": False,
+            "messages": [
+                {"role": "user", "content": "First"},
+                {"role": "assistant", "content": data1["content"]},
+                {"role": "user", "content": "Second"},
+            ],
+        })
+        self.assertEqual(st2, 200, body2)
+        self.assertIn("_TURN=0", json.loads(body2)["content"][0]["text"])
+        self.assertEqual(len(self.pid_log.read_text().splitlines()), 2)
+
+    def test_session_sticky_prefers_matching_warm_account_over_preferred(self):
+        self.write_ndjson_stub()
+        acc_dir = self.root / "accounts"
+        (acc_dir / "account2" / ".gemini" / "antigravity-cli").mkdir(parents=True)
+        pref_file = self.root / "preferred_account"
+        pref_file.write_text("account2\n")
+
+        with patch.dict(os.environ, {
+            "CLHUB_AGY_ACCOUNTS_DIR": str(acc_dir),
+            "CLHUB_AGY_PREFERRED_FILE": str(pref_file),
+        }):
+            # Seed warm pool directly with a session on 'default' (e.g. from earlier failover)
+            pref_file.write_text("default\n")
+            st1, body1 = self.post_messages({
+                "model": "gemini-4-hydrogen-medium",
+                "stream": False,
+                "messages": [{"role": "user", "content": "Start on default"}],
+            })
+            self.assertEqual(st1, 200, body1)
+            data1 = json.loads(body1)
+
+            # Switch preferred back to account2: continuation MUST stay sticky on default's warm session!
+            pref_file.write_text("account2\n")
+            st2, body2 = self.post_messages({
+                "model": "gemini-4-hydrogen-medium",
+                "stream": False,
+                "messages": [
+                    {"role": "user", "content": "Start on default"},
+                    {"role": "assistant", "content": data1["content"]},
+                    {"role": "user", "content": "Continue sticky"},
+                ],
+            })
+            self.assertEqual(st2, 200, body2)
+            self.assertIn("_TURN=1", json.loads(body2)["content"][0]["text"])
+            self.assertEqual(len(self.pid_log.read_text().splitlines()), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

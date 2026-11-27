@@ -146,6 +146,41 @@ def strip_cache_control(obj: Any) -> Any:
     return obj
 
 
+def _tool_sort_key(tool: Any) -> Tuple[str, str]:
+    if not isinstance(tool, dict):
+        return ("", str(tool))
+    fn = tool.get("function")
+    fn_name = fn.get("name") if isinstance(fn, dict) else None
+    name = tool.get("name") or fn_name or tool.get("type") or ""
+    return (str(name), json.dumps(tool, sort_keys=True, ensure_ascii=False))
+
+
+def canonicalize_tools(tools: Any) -> Any:
+    """Return a deterministically sorted copy of tools without mutating caller inputs.
+
+    If any tool carried a `cache_control` breakpoint, preserve it on the sorted tail tool
+    so re-ordering never leaves trailing tools outside the explicit cache boundary.
+    """
+    if not isinstance(tools, list) or not tools:
+        return tools
+    last_cc = None
+    cleaned: List[Any] = []
+    for item in tools:
+        if isinstance(item, dict):
+            if "cache_control" in item:
+                last_cc = copy.deepcopy(item["cache_control"])
+                copied = {k: v for k, v in item.items() if k != "cache_control"}
+            else:
+                copied = dict(item)
+            cleaned.append(copied)
+        else:
+            cleaned.append(item)
+    sorted_tools = sorted(cleaned, key=_tool_sort_key)
+    if last_cc is not None and isinstance(sorted_tools[-1], dict):
+        sorted_tools[-1] = dict(sorted_tools[-1], cache_control=last_cc)
+    return sorted_tools
+
+
 def cleanup_tool_schema(schema: Any) -> Any:
     """Clean JSON Schema nodes for strict OpenAI-compat / Gemini endpoints (strips $schema)."""
     if isinstance(schema, dict):
@@ -187,6 +222,9 @@ def rectify_anthropic_payload(
                     out["tools"] = filtered
                 else:
                     out.pop("tools", None)
+
+    if isinstance(out.get("tools"), list):
+        out["tools"] = canonicalize_tools(out["tools"])
 
     if cross_provider:
         # Strip redacted_thinking everywhere; for non-DeepSeek targets, also strip opaque foreign
@@ -344,7 +382,7 @@ def anthropic_to_openai_chat(
                 messages.append({"role": "user", "content": "\n".join(text_blocks)})
 
     tools = []
-    for t in strip_server_tools(anthropic_body.get("tools", [])):
+    for t in strip_server_tools(canonicalize_tools(anthropic_body.get("tools", []))):
         name = t.get("name")
         if not name:
             continue

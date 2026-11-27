@@ -607,5 +607,154 @@ class TestLiveLoopbackMultiHopFailover(unittest.TestCase):
         self.assertFalse(CircuitBreaker(state_path=breaker_file).evaluate("gemini")[0])
 
 
+class TestTelemetryAndCanonicalTools(unittest.TestCase):
+    def test_canonicalize_tools_sorts_deterministically_and_migrates_cache_control(self):
+        from clhub_bridge.transformers import canonicalize_tools
+
+        raw = [
+            {"name": "Write", "input_schema": {"type": "object"}},
+            {"type": "web_search_20250305"},
+            {"name": "Bash", "input_schema": {"type": "object"}, "cache_control": {"type": "ephemeral"}},
+        ]
+        orig_snapshot = json.dumps(raw)
+        canon = canonicalize_tools(raw)
+        # Caller input must not be mutated
+        self.assertEqual(json.dumps(raw), orig_snapshot)
+        # Built-in tool without 'name' sorts deterministically and cache_control moves to sorted tail tool
+        self.assertEqual([t.get("name") or t.get("type") for t in canon], ["Bash", "Write", "web_search_20250305"])
+        self.assertNotIn("cache_control", canon[0])
+        self.assertEqual(canon[-1]["cache_control"], {"type": "ephemeral"})
+
+        # Digest must match regardless of original tool order
+        d1 = bridge._canonical_tools_digest([
+            {"name": "Read", "input_schema": {"type": "object"}},
+            {"name": "Bash", "input_schema": {"type": "object"}},
+        ])
+        d2 = bridge._canonical_tools_digest([
+            {"name": "Bash", "input_schema": {"type": "object"}},
+            {"name": "Read", "input_schema": {"type": "object"}},
+        ])
+        self.assertEqual(d1, d2)
+
+    def test_anthropic_sse_usage_tap_handles_split_chunks_and_cumulative_output(self):
+        from clhub_bridge.telemetry import AnthropicSSEUsageTap
+
+        tap = AnthropicSSEUsageTap()
+        chunk1 = b'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":120,'
+        chunk2 = b'"cache_read_input_tokens":800,"cache_creation_input_tokens":40,"output_tokens":0}}}\n\n'
+        chunk3 = b'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":5}}\n\n'
+        chunk4 = b'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":18}}\n'
+        for ch in (chunk1, chunk2, chunk3, chunk4):
+            tap.feed(ch)
+        in_tok, cache_read, cache_create, out_tok = tap.finish()
+        self.assertEqual(in_tok, 120)
+        self.assertEqual(cache_read, 800)
+        self.assertEqual(cache_create, 40)
+        # output_tokens is cumulative in message_delta, must be overwritten (18), NOT summed (23)
+        self.assertEqual(out_tok, 18)
+
+    def test_streaming_deepseek_fallback_vs_background_telemetry_and_paid_alert(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        tmp = stack.enter_context(tempfile.TemporaryDirectory())
+        bridge.TELEMETRY.reset()
+
+        class FakeDeepSeekSSE(BaseHTTPRequestHandler):
+            def do_POST(self):
+                _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                events = (
+                    b'event: message_start\n'
+                    b'data: {"type":"message_start","message":{"id":"m1","role":"assistant","usage":{"input_tokens":10,"cache_read_input_tokens":90,"output_tokens":0}}}\n\n'
+                    b'event: content_block_start\n'
+                    b'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+                    b'event: content_block_delta\n'
+                    b'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"OK"}}\n\n'
+                    b'event: message_delta\n'
+                    b'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}\n\n'
+                    b'event: message_stop\n'
+                    b'data: {"type":"message_stop"}\n\n'
+                )
+                self.wfile.write(events)
+            def log_message(self, *a):
+                pass
+
+        ds_srv = HTTPServer(("127.0.0.1", 0), FakeDeepSeekSSE)
+        dt = threading.Thread(target=ds_srv.serve_forever, daemon=True)
+        dt.start()
+        stack.callback(ds_srv.server_close)
+        stack.callback(ds_srv.shutdown)
+
+        fake_providers = {
+            "agy": {"id": "agy", "name": "AGY", "protocol": "local-process", "auth": "subscription"},
+            "deepseek": {
+                "id": "deepseek", "name": "DeepSeek", "protocol": "anthropic", "auth": "api",
+                "base_url": f"http://127.0.0.1:{ds_srv.server_port}",
+                "default_model": "deepseek-chat", "models": ["deepseek-chat"],
+            },
+        }
+        breaker_file = os.path.join(tmp, "breaker.json")
+        stack.enter_context(patch.object(bridge, "get_or_create_bridge_token", return_value="tok"))
+        stack.enter_context(patch.object(bridge, "get_provider", side_effect=lambda p: fake_providers.get(p)))
+        stack.enter_context(patch.object(bridge, "get_provider_key", return_value="fake-key"))
+        stack.enter_context(patch.dict(os.environ, {
+            "CLHUB_FALLBACK_PROVIDER": "deepseek",
+            "CLHUB_BREAKER_STATE_FILE": breaker_file,
+            "CLHUB_AGY_USAGE_PROBE": "0",
+            "CLHUB_SMART_ROUTING": "1",
+        }))
+
+        bridge_srv = bridge.ThreadedHTTPServer(("127.0.0.1", 0), bridge.ClagyHandler)
+        bt = threading.Thread(target=bridge_srv.serve_forever, daemon=True)
+        bt.start()
+        stack.callback(bridge_srv.server_close)
+        stack.callback(bridge_srv.shutdown)
+
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+        # 1) Normal background route -> deepseek should NOT increment paid_fallbacks
+        req_bg = urllib.request.Request(
+            f"http://127.0.0.1:{bridge_srv.server_port}/v1/messages",
+            data=json.dumps({
+                "model": "claude-haiku-4-5",
+                "stream": True,
+                "messages": [{"role": "user", "content": "title"}],
+            }).encode(),
+            headers={"Authorization": "Bearer tok", "Content-Type": "application/json"},
+        )
+        with opener.open(req_bg, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            _ = resp.read()
+
+        snap1 = bridge.TELEMETRY.snapshot()
+        self.assertEqual(snap1["paid_fallbacks"], 0)
+        bg_bucket = snap1["buckets"]["background:deepseek:deepseek-chat"]
+        self.assertEqual(bg_bucket["input_tokens"], 10)
+        self.assertEqual(bg_bucket["cache_read_tokens"], 90)
+        self.assertEqual(bg_bucket["output_tokens"], 7)
+        self.assertAlmostEqual(bg_bucket["cache_hit_rate"], 0.9)
+
+        # 2) AGY cooled down -> fallback chain hits deepseek -> MUST increment paid_fallbacks
+        with patch.object(bridge, "cached_quota_failure", return_value=bridge.AgyFailure(429, "agy quota", retry_after=1800, hard_quota=True)):
+            req_fb = urllib.request.Request(
+                f"http://127.0.0.1:{bridge_srv.server_port}/v1/messages",
+                data=json.dumps({
+                    "model": "gemini-4-hydrogen-medium",
+                    "stream": True,
+                    "messages": [{"role": "user", "content": "hi"}],
+                }).encode(),
+                headers={"Authorization": "Bearer tok", "Content-Type": "application/json"},
+            )
+            with opener.open(req_fb, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                _ = resp.read()
+
+        snap2 = bridge.TELEMETRY.snapshot()
+        self.assertEqual(snap2["paid_fallbacks"], 1)
+        self.assertIn("default:deepseek:deepseek-chat", snap2["buckets"])
+
+
 if __name__ == "__main__":
     unittest.main()
