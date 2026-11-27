@@ -136,6 +136,80 @@ def repair_tool_json(raw: Any) -> Tuple[dict, str]:
     return {}, "{}"
 
 
+def find_tool_call_close(post_tag: str, close_tag: str = "</tool_call>", *, final: bool = False) -> int:
+    """Find the true closing `</tool_call>` outside JSON string literals and nested braces.
+
+    Prevents splitting inside Bash/Edit/Write tool arguments that literally contain `</tool_call>`.
+    When `final=True` (EOF flush), falls back to the last `</tool_call>` if JSON was truncated.
+    """
+    in_str = False
+    escaped = False
+    brace_depth = 0
+    seen_open_brace = False
+    n = len(post_tag)
+    close_len = len(close_tag)
+
+    i = 0
+    while i < n:
+        ch = post_tag[i]
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == "<" and i + close_len <= n and post_tag.startswith(close_tag, i):
+                if not seen_open_brace or brace_depth == 0:
+                    return i
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                brace_depth += 1
+                seen_open_brace = True
+            elif ch == "}" and brace_depth > 0:
+                brace_depth -= 1
+        i += 1
+
+    if final:
+        return post_tag.rfind(close_tag)
+    return -1
+
+
+def extract_tool_calls_balanced(
+    text: str,
+    open_tag: str = "<tool_call>",
+    close_tag: str = "</tool_call>",
+) -> Tuple[list, str]:
+    """Extract all `<tool_call>...</tool_call>` blocks using JSON-string-aware matching."""
+    tool_calls = []
+    clean_parts = []
+    cursor = 0
+    n = len(text)
+    open_len = len(open_tag)
+    close_len = len(close_tag)
+
+    while cursor < n:
+        start = text.find(open_tag, cursor)
+        if start < 0:
+            clean_parts.append(text[cursor:])
+            break
+        clean_parts.append(text[cursor:start])
+        post_start = start + open_len
+        rel_close = find_tool_call_close(text[post_start:], close_tag, final=True)
+        if rel_close < 0:
+            clean_parts.append(text[start:])
+            break
+        tc_raw = text[post_start:post_start + rel_close]
+        parsed = parse_tool_call_json(tc_raw)
+        if parsed:
+            tool_calls.append(parsed)
+        cursor = post_start + rel_close + close_len
+
+    return tool_calls, "".join(clean_parts).strip()
+
+
 def parse_tool_call_json(raw: str) -> dict | None:
     """Parse an AGY <tool_call>{name, arguments}</tool_call> JSON block with repair."""
     parsed, _ = repair_tool_json(raw)

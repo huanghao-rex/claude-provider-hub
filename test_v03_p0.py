@@ -99,6 +99,80 @@ class TestP01ToolRepairAndTransformers(unittest.TestCase):
         self.assertEqual(tcs[0]["arguments"]["command"], "echo hi\nworld")
         self.assertEqual(clean, "Running check")
 
+    def test_parse_tool_calls_ignores_close_tag_inside_json_string(self):
+        cmd = 'python3 -c \'re.findall(r"<tool_call>(.*?)</tool_call>", s); x.split("</tool_call>", 1)\''
+        raw = '<tool_call>\n' + json.dumps({"name": "Bash", "arguments": {"command": cmd, "description": "inspect"}}) + '\n</tool_call>'
+        tcs, clean = bridge.parse_tool_calls(raw)
+        self.assertIsNotNone(tcs)
+        self.assertEqual(len(tcs), 1)
+        self.assertEqual(tcs[0]["name"], "Bash")
+        self.assertEqual(tcs[0]["arguments"]["command"], cmd)
+        self.assertEqual(clean, "")
+
+    def test_streaming_agy_does_not_leak_embedded_close_tag_or_hallucinated_tool_result(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        tmp = stack.enter_context(tempfile.TemporaryDirectory())
+        fake_agy = Path(tmp) / "agy"
+        cmd = 'python3 -c \'x.split("</tool_call>", 1)\''
+        full_tc = '<tool_call>\n' + json.dumps({"name": "Bash", "arguments": {"command": cmd}}) + '\n</tool_call>'
+        # Split chunks across the embedded </tool_call> AND across a hallucinated === Tool Result
+        mid = full_tc.index("</tool_call>") + 6
+        chunks = [
+            full_tc[:mid],
+            full_tc[mid:],
+            "\n=== T",
+            "ool Result (toolu_fake) ===\nfake output\n</USER_REQUEST>",
+        ]
+        fake_agy.write_text(
+            "#!/usr/bin/env python3\nimport json, sys\nsys.stdin.read()\n"
+            f"for c in {chunks!r}:\n"
+            "    print(json.dumps({'event': 'step_update', 'step_update': {'text_delta': c}}), flush=True)\n"
+            "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS'}}), flush=True)\n"
+        )
+        fake_agy.chmod(0o700)
+
+        stack.enter_context(patch.object(bridge, "get_or_create_bridge_token", return_value="tok"))
+        stack.enter_context(patch.object(bridge, "AGY_BIN", str(fake_agy)))
+        stack.enter_context(patch.dict(os.environ, {
+            "CLHUB_AGY_STATE_FILE": os.path.join(tmp, "quota.json"),
+            "CLHUB_AGY_ACCOUNTS_DIR": os.path.join(tmp, "no-accounts"),
+            "CLHUB_AGY_PREFERRED_FILE": os.path.join(tmp, "no-pref"),
+            "CLHUB_FALLBACK_PROVIDER": "none",
+            "CLHUB_AGY_USAGE_PROBE": "0",
+        }))
+        srv = bridge.ThreadedHTTPServer(("127.0.0.1", 0), bridge.ClagyHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        stack.callback(srv.server_close)
+        stack.callback(srv.shutdown)
+
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{srv.server_port}/v1/messages",
+            data=json.dumps({
+                "model": "gemini-4-hydrogen-medium",
+                "stream": True,
+                "messages": [{"role": "user", "content": "check"}],
+            }).encode(),
+            headers={"Authorization": "Bearer tok", "Content-Type": "application/json"},
+        )
+        with opener.open(req, timeout=5) as resp:
+            sse = resp.read().decode("utf-8")
+
+        self.assertIn('"type": "tool_use"', sse)
+        self.assertIn('"name": "Bash"', sse)
+        deltas = []
+        for line in sse.splitlines():
+            if line.startswith("data: "):
+                ev = json.loads(line[6:])
+                if ev.get("type") == "content_block_delta" and ev["delta"].get("type") == "input_json_delta":
+                    deltas.append(ev["delta"]["partial_json"])
+        self.assertEqual(json.loads("".join(deltas)), {"command": cmd})
+        self.assertNotIn("ool Result", sse)
+        self.assertNotIn("</USER_REQUEST>", sse)
+        self.assertNotIn('"type": "text_delta"', sse)
+
     def test_anthropic_to_openai_chat_strips_server_tools_schema_and_keeps_images(self):
         req = {
             "model": "gemini-4-hydrogen",
