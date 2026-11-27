@@ -464,7 +464,7 @@ class AgyMultiAccountFailoverTests(unittest.TestCase):
 import json, os, sys
 home = os.environ.get("HOME", "")
 with open({str(log_file)!r}, "a") as f:
-    f.write(home + "\\n")
+    f.write(home + "|" + os.environ.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "") + "\\n")
 if "account2" in home:
     print(json.dumps({{"event": "result", "result": {{"status": "SUCCESS", "response": "FROM_ACCOUNT_2"}}}}))
     sys.exit(0)
@@ -477,12 +477,15 @@ sys.exit(1)
             token_file = tmp_path / 'bridge_token'
             token_file.write_text('test-token')
 
-            orig_env = {k: os.environ.get(k) for k in ('CLHUB_AGY_ACCOUNTS_DIR', 'CLHUB_AGY_STATE_FILE', 'CLHUB_FALLBACK_PROVIDER')}
+            pref_file = tmp_path / 'preferred_account'
+            orig_env = {k: os.environ.get(k) for k in ('CLHUB_AGY_ACCOUNTS_DIR', 'CLHUB_AGY_STATE_FILE', 'CLHUB_AGY_PREFERRED_FILE', 'CLHUB_FALLBACK_PROVIDER', 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE')}
             orig_agy_bin = bridge.AGY_BIN
             orig_token_file = bridge.TOKEN_FILE
             os.environ['CLHUB_AGY_ACCOUNTS_DIR'] = str(acc_dir)
             os.environ['CLHUB_AGY_STATE_FILE'] = str(state_file)
+            os.environ['CLHUB_AGY_PREFERRED_FILE'] = str(pref_file)
             os.environ['CLHUB_FALLBACK_PROVIDER'] = 'none'
+            os.environ.pop('AGY_CLI_FORCE_FILE_TOKEN_STORAGE', None)
             bridge.AGY_BIN = str(fake_agy)
             bridge.TOKEN_FILE = str(token_file)
 
@@ -512,8 +515,11 @@ sys.exit(1)
 
                 calls = log_file.read_text().strip().splitlines()
                 self.assertEqual(len(calls), 3)  # call1(default fail), call1(account2 ok), call2(account2 ok)
+                self.assertTrue(calls[0].endswith('|'))
                 self.assertIn('account2', calls[1])
+                self.assertTrue(calls[1].endswith('|1'))
                 self.assertIn('account2', calls[2])
+                self.assertTrue(calls[2].endswith('|1'))
             finally:
                 server.shutdown()
                 server.server_close()

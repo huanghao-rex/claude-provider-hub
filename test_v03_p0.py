@@ -361,6 +361,21 @@ class TestP04AgyUsageProbe(unittest.TestCase):
         self.assertIn("gem5h=60%", summary)
         self.assertIn("3pWk=0%", summary)
 
+    def test_probe_account_usage_forces_file_storage_only_for_isolated_home(self):
+        from clhub_bridge.agy_usage import probe_account_usage
+        seen_envs = []
+        def fake_run(cmd, env=None, **kwargs):
+            seen_envs.append(dict(env or {}))
+            return type("P", (), {"stdout": SAMPLE_USAGE_JSON, "returncode": 0})()
+        orig_home = os.environ.get("HOME", "")
+        with patch("clhub_bridge.agy_usage.subprocess.run", side_effect=fake_run):
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", None)
+                probe_account_usage("agy", orig_home)
+                probe_account_usage("agy", "/tmp/isolated-agy-account2")
+        self.assertNotIn("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", seen_envs[0])
+        self.assertEqual(seen_envs[1].get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"), "1")
+
 
 class TestLiveLoopbackMultiHopFailover(unittest.TestCase):
     def test_gemini_429_hops_to_deepseek_with_server_tools_stripped(self):

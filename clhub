@@ -562,7 +562,7 @@ case "$INVOKED" in
           chmod 700 "$HOME/.clhub-agy-accounts" "$ACC_HOME" 2>/dev/null || true
           echo "Launching Antigravity CLI for isolated account '$ACC_NAME' ($ACC_HOME)..."
           echo "Please complete sign-in in the CLI / browser, then exit (Ctrl+C or /exit)."
-          exec env HOME="$ACC_HOME" "$HOME/.local/bin/agy" ;;
+          exec env HOME="$ACC_HOME" AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 "$HOME/.local/bin/agy" ;;
         agy-use)
           shift
           ACC_NAME="${1:-default}"

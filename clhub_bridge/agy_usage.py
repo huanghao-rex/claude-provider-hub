@@ -86,7 +86,10 @@ def probe_account_usage(
     env.pop("GOOGLE_GEMINI_BASE_URL", None)
     env.pop("GOOGLE_API_KEY", None)
     if account_home:
+        orig_home = os.environ.get("HOME", "")
         env["HOME"] = account_home
+        if not orig_home or os.path.realpath(account_home) != os.path.realpath(orig_home):
+            env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
     cmd = [agy_bin, "--print", "/usage", "--output-format", "json"]
     try:
         proc = subprocess.run(

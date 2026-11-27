@@ -33,7 +33,12 @@ try:
 except ImportError:
     model_sync = None
 
-from clhub_bridge.tool_args import parse_tool_call_json, repair_tool_json
+from clhub_bridge.tool_args import (
+    extract_tool_calls_balanced,
+    find_tool_call_close,
+    parse_tool_call_json,
+    repair_tool_json,
+)
 from clhub_bridge.transformers import (
     OpenAIToAnthropicSSETranslator,
     anthropic_to_openai_chat as _modular_anthropic_to_openai_chat,
@@ -342,6 +347,9 @@ def build_agy_env(account):
         return None
     env = os.environ.copy()
     env["HOME"] = home
+    orig_home = os.environ.get("HOME", "")
+    if not orig_home or os.path.realpath(home) != os.path.realpath(orig_home):
+        env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
     return env
 
 
@@ -1098,21 +1106,28 @@ def format_anthropic_to_prompt(system_prompt, messages, tools, seen_reminders=No
 
 
 def _strip_hallucinated_next_turn(text):
-    for marker in ("\nUser: ", "\n\nUser: ", "\n=== Tool Result"):
-        if marker in text:
-            text = text.split(marker, 1)[0]
-    return text.strip()
+    markers = (
+        "\nUser: ",
+        "\n\nUser: ",
+        "\n=== Tool Result",
+        "=== Tool Result",
+        "</USER_REQUEST>",
+        "<ADDITIONAL_METADATA>",
+        "Bridge reminder:",
+    )
+    cut = len(text)
+    for marker in markers:
+        idx = text.find(marker)
+        if idx >= 0 and idx < cut:
+            cut = idx
+    result = text[:cut].strip()
+    if result.startswith("User: "):
+        return ""
+    return result
 
 
 def parse_tool_calls(text):
-    tool_calls = []
-    clean_text = text
-    matches = re.findall(r'<tool_call>(.*?)</tool_call>', text, re.DOTALL)
-    for m in matches:
-        clean_text = clean_text.replace(f"<tool_call>{m}</tool_call>", "").strip()
-        parsed = parse_tool_call_json(m)
-        if parsed:
-            tool_calls.append(parsed)
+    tool_calls, clean_text = extract_tool_calls_balanced(text)
     if tool_calls:
         clean_text = _strip_hallucinated_next_turn(clean_text)
 
@@ -2200,8 +2215,10 @@ class ClagyHandler(BaseHTTPRequestHandler):
                                         text_block_idx = None
 
                                     close_tag = "</tool_call>"
-                                    if close_tag in post_tag:
-                                        tc_json_str, after_close = post_tag.split(close_tag, 1)
+                                    close_pos = find_tool_call_close(post_tag, close_tag, final=False)
+                                    if close_pos >= 0:
+                                        tc_json_str = post_tag[:close_pos]
+                                        after_close = post_tag[close_pos + len(close_tag):]
                                         if tool_call_tag not in after_close:
                                             after_close = _strip_hallucinated_next_turn(after_close)
                                         pending_stream_text = after_close
@@ -2232,6 +2249,11 @@ class ClagyHandler(BaseHTTPRequestHandler):
                                         pending_stream_text = tool_call_tag + post_tag
                                         break
                                 else:
+                                    # Once a tool_call has been emitted in this turn, hold trailing text until
+                                    # either another <tool_call> appears or EOF so hallucinated tool results
+                                    # split across chunks never leak into visible assistant text.
+                                    if tool_calls_emitted:
+                                        break
                                     hold_back = 0
                                     for i in range(len(tool_call_tag) - 1, 0, -1):
                                         if pending_stream_text.endswith(tool_call_tag[:i]):
@@ -2296,22 +2318,27 @@ class ClagyHandler(BaseHTTPRequestHandler):
                             self.send_sse_event('content_block_stop', {"type": "content_block_stop", "index": b_idx})
                             tool_calls_emitted.append(tc)
                     elif clean_remainder:
-                        if not text_block_open and text_block_idx is None:
-                            text_block_idx = next_block_idx
-                            next_block_idx += 1
-                            self.send_sse_event('content_block_start', {
-                                "type": "content_block_start",
+                        if tool_calls_emitted:
+                            clean_remainder = _strip_hallucinated_next_turn(clean_remainder)
+                        if not clean_remainder:
+                            pass
+                        else:
+                            if not text_block_open and text_block_idx is None:
+                                text_block_idx = next_block_idx
+                                next_block_idx += 1
+                                self.send_sse_event('content_block_start', {
+                                    "type": "content_block_start",
+                                    "index": text_block_idx,
+                                    "content_block": {"type": "text", "text": ""}
+                                })
+                                text_block_open = True
+                                emitted_text_blocks.append("")
+                            emitted_text_blocks[-1] += clean_remainder
+                            self.send_sse_event('content_block_delta', {
+                                "type": "content_block_delta",
                                 "index": text_block_idx,
-                                "content_block": {"type": "text", "text": ""}
+                                "delta": {"type": "text_delta", "text": clean_remainder}
                             })
-                            text_block_open = True
-                            emitted_text_blocks.append("")
-                        emitted_text_blocks[-1] += clean_remainder
-                        self.send_sse_event('content_block_delta', {
-                            "type": "content_block_delta",
-                            "index": text_block_idx,
-                            "delta": {"type": "text_delta", "text": clean_remainder}
-                        })
 
                 if text_block_open:
                     self.send_sse_event('content_block_stop', {"type": "content_block_stop", "index": text_block_idx})
