@@ -28,6 +28,10 @@ class ApiFailures(unittest.TestCase):
             "CLHUB_AGY_TIMEOUT": "2", "CLHUB_AGY_INACTIVITY_TIMEOUT": "1",
             "CLHUB_AGY_PING_INTERVAL": "0.1",
             "CLHUB_AGY_STATE_FILE": str(self.root / "quota.json"),
+            "CLHUB_AGY_ACCOUNTS_DIR": str(self.root / "no-accounts"),
+            "CLHUB_AGY_PREFERRED_FILE": str(self.root / "no-pref"),
+            "CLHUB_FALLBACK_PROVIDER": "none",
+            "CLHUB_AGY_USAGE_PROBE": "0",
         })
         self.env_patch.start()
         self.server = bridge.ThreadedHTTPServer(("127.0.0.1", 0), bridge.ClagyHandler)

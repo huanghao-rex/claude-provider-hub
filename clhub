@@ -66,9 +66,33 @@ def fetch_health():
 def is_valid_active_count(val):
     return isinstance(val, int) and not isinstance(val, bool) and val >= 0
 
+def compute_expected_fingerprint(bridge_path):
+    abs_path = os.path.abspath(bridge_path)
+    base_dir = os.path.dirname(abs_path)
+    extra_files = []
+    pkg_dir = os.path.join(base_dir, 'clhub_bridge')
+    if os.path.isdir(pkg_dir):
+        for fname in sorted(os.listdir(pkg_dir)):
+            if fname.endswith('.py'):
+                extra_files.append((f'clhub_bridge/{fname}', os.path.join(pkg_dir, fname)))
+    ms_path = os.path.join(base_dir, 'model_sync.py')
+    if os.path.isfile(ms_path):
+        extra_files.append(('model_sync.py', ms_path))
+    with open(abs_path, 'rb') as f:
+        bridge_bytes = f.read()
+    if not extra_files:
+        return hashlib.sha256(bridge_bytes).hexdigest()
+    h = hashlib.sha256()
+    h.update(b'bridge.py\0')
+    h.update(bridge_bytes)
+    for rel, path in extra_files:
+        h.update(b'\0' + rel.encode('utf-8') + b'\0')
+        with open(path, 'rb') as f:
+            h.update(f.read())
+    return h.hexdigest()
+
 try:
-    with open(script, 'rb') as f:
-        expected = hashlib.sha256(f.read()).hexdigest()
+    expected = compute_expected_fingerprint(script)
     health = fetch_health()
     if health is None:
         raise RuntimeError(f'health check on 127.0.0.1:{port} failed')

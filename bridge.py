@@ -78,8 +78,34 @@ AGY_BIN = os.path.expanduser("~/.local/bin/agy")
 DEFAULT_AGY_BIN = AGY_BIN
 PROVIDERS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "providers.json")
 TOKEN_FILE = os.path.expanduser("~/.claude-agy/bridge_token")
-with open(__file__, "rb") as _source:
-    BRIDGE_FINGERPRINT = hashlib.sha256(_source.read()).hexdigest()
+def compute_bridge_fingerprint(bridge_path=__file__):
+    """Hash bridge.py plus clhub_bridge/*.py and model_sync.py when present."""
+    abs_path = os.path.abspath(bridge_path)
+    base_dir = os.path.dirname(abs_path)
+    extra_files = []
+    pkg_dir = os.path.join(base_dir, "clhub_bridge")
+    if os.path.isdir(pkg_dir):
+        for fname in sorted(os.listdir(pkg_dir)):
+            if fname.endswith(".py"):
+                extra_files.append((f"clhub_bridge/{fname}", os.path.join(pkg_dir, fname)))
+    ms_path = os.path.join(base_dir, "model_sync.py")
+    if os.path.isfile(ms_path):
+        extra_files.append(("model_sync.py", ms_path))
+    with open(abs_path, "rb") as f:
+        bridge_bytes = f.read()
+    if not extra_files:
+        return hashlib.sha256(bridge_bytes).hexdigest()
+    h = hashlib.sha256()
+    h.update(b"bridge.py\0")
+    h.update(bridge_bytes)
+    for rel, path in extra_files:
+        h.update(b"\0" + rel.encode("utf-8") + b"\0")
+        with open(path, "rb") as f:
+            h.update(f.read())
+    return h.hexdigest()
+
+
+BRIDGE_FINGERPRINT = compute_bridge_fingerprint(__file__)
 
 # Map standard Claude models to AGY models
 AGY_MODEL_MAP = {
@@ -1130,8 +1156,22 @@ def parse_tool_calls(text):
     tool_calls, clean_text = extract_tool_calls_balanced(text)
     if tool_calls:
         clean_text = _strip_hallucinated_next_turn(clean_text)
+        return tool_calls, clean_text
 
-    return tool_calls if tool_calls else None, clean_text
+    if text and "<tool_call>" not in text:
+        stripped = _strip_hallucinated_next_turn(text).strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            parsed, _ = repair_tool_json(stripped)
+            if (
+                isinstance(parsed, dict)
+                and isinstance(parsed.get("name"), str)
+                and parsed["name"].strip()
+                and isinstance(parsed.get("arguments"), dict)
+                and set(parsed.keys()) <= {"name", "arguments"}
+            ):
+                return [{"name": parsed["name"], "arguments": parsed["arguments"]}], ""
+
+    return None, clean_text
 
 def deepseek_needs_non_thinking_history(provider, payload):
     """Foreign tool history has no DeepSeek reasoning to return or recover.
@@ -2219,8 +2259,9 @@ class ClagyHandler(BaseHTTPRequestHandler):
                                     if close_pos >= 0:
                                         tc_json_str = post_tag[:close_pos]
                                         after_close = post_tag[close_pos + len(close_tag):]
-                                        if tool_call_tag not in after_close:
-                                            after_close = _strip_hallucinated_next_turn(after_close)
+                                        stripped_after = _strip_hallucinated_next_turn(after_close)
+                                        if tool_call_tag not in after_close or tool_call_tag not in stripped_after:
+                                            after_close = stripped_after
                                         pending_stream_text = after_close
                                         tc_obj = parse_tool_call_json(tc_json_str)
                                         if tc_obj:
@@ -2253,6 +2294,9 @@ class ClagyHandler(BaseHTTPRequestHandler):
                                     # either another <tool_call> appears or EOF so hallucinated tool results
                                     # split across chunks never leak into visible assistant text.
                                     if tool_calls_emitted:
+                                        break
+                                    # Hold potential unwrapped bare-JSON tool call until EOF
+                                    if next_block_idx == 0 and pending_stream_text.lstrip().startswith("{") and len(pending_stream_text) < 65536:
                                         break
                                     hold_back = 0
                                     for i in range(len(tool_call_tag) - 1, 0, -1):

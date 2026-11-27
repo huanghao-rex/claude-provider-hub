@@ -77,8 +77,21 @@ class Launcher(unittest.TestCase):
             result = subprocess.run(args, capture_output=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(b'running bridge differs', result.stderr)
-            server.fingerprint = hashlib.sha256((ROOT/'bridge.py').read_bytes()).hexdigest()
+            server.fingerprint = bridge.BRIDGE_FINGERPRINT
             self.assertEqual(subprocess.run(args, capture_output=True).returncode, 0)
+            with tempfile.TemporaryDirectory() as tmp:
+                root_copy = Path(tmp)
+                (root_copy / 'bridge.py').write_bytes((ROOT / 'bridge.py').read_bytes())
+                (root_copy / 'model_sync.py').write_bytes((ROOT / 'model_sync.py').read_bytes())
+                pkg = root_copy / 'clhub_bridge'
+                pkg.mkdir()
+                for p in (ROOT / 'clhub_bridge').glob('*.py'):
+                    (pkg / p.name).write_bytes(p.read_bytes())
+                fp_before = bridge.compute_bridge_fingerprint(str(root_copy / 'bridge.py'))
+                self.assertEqual(fp_before, bridge.BRIDGE_FINGERPRINT)
+                (pkg / 'tool_args.py').write_text('# modified\n')
+                fp_after = bridge.compute_bridge_fingerprint(str(root_copy / 'bridge.py'))
+                self.assertNotEqual(fp_after, fp_before)
         finally:
             server.shutdown()
             server.server_close()
@@ -164,7 +177,7 @@ class Launcher(unittest.TestCase):
 
                 with urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=3) as resp:
                     health = json.loads(resp.read().decode())
-                expected = hashlib.sha256((ROOT / 'bridge.py').read_bytes()).hexdigest()
+                expected = bridge.BRIDGE_FINGERPRINT
                 self.assertEqual(health['fingerprint'], expected)
                 self.assertEqual(health['active_requests'], 0)
             finally:

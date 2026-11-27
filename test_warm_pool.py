@@ -209,8 +209,7 @@ for line in sys.stdin:
 
         # Fake health-check responder on a dummy port so ensure_bridge exits fast
         from http.server import BaseHTTPRequestHandler, HTTPServer
-        import hashlib
-        fp = hashlib.sha256((ROOT / "bridge.py").read_bytes()).hexdigest()
+        fp = bridge.BRIDGE_FINGERPRINT
 
         class H(BaseHTTPRequestHandler):
             def do_GET(self):

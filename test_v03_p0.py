@@ -81,9 +81,13 @@ class TestP01ToolRepairAndTransformers(unittest.TestCase):
         self.assertEqual(d3["cmd"], "ls -la")
         self.assertEqual(d3["nested"]["ok"], True)
 
-        # Single-quoted Python dict
-        d4, _ = repair_tool_json("{'a': 1, 'b': true}")
-        self.assertEqual(d4, {"a": 1, "b": True})
+        # Single-quoted Python dict (must not corrupt true/false/null inside strings)
+        d4, _ = repair_tool_json("{'a': 1, 'b': true, 'msg': 'is true and null'}")
+        self.assertEqual(d4, {"a": 1, "b": True, "msg": "is true and null"})
+
+        # Invalid JSON backslash escapes (e.g. regexes / Windows paths)
+        d4b, _ = repair_tool_json('{"pattern": "\\d+\\w+", "path": "C:\\Users\\Projects"}')
+        self.assertEqual(d4b, {"pattern": "\\d+\\w+", "path": "C:\\Users\\Projects"})
 
         # Unrecoverable garbage falls back safely
         d5, s5 = repair_tool_json("<<<totally broken>>>")
@@ -171,6 +175,65 @@ class TestP01ToolRepairAndTransformers(unittest.TestCase):
         self.assertEqual(json.loads("".join(deltas)), {"command": cmd})
         self.assertNotIn("ool Result", sse)
         self.assertNotIn("</USER_REQUEST>", sse)
+        self.assertNotIn('"type": "text_delta"', sse)
+
+    def test_parse_tool_calls_handles_unclosed_tag_and_single_quoted_embedded_close(self):
+        tcs1, clean1 = bridge.parse_tool_calls('<tool_call>\n{"name": "Bash", "arguments": {"command": "ls"}}')
+        self.assertIsNotNone(tcs1)
+        self.assertEqual(tcs1[0]["name"], "Bash")
+        self.assertEqual(tcs1[0]["arguments"], {"command": "ls"})
+        self.assertEqual(clean1, "")
+
+        raw2 = "<tool_call>{'name': 'Bash', 'arguments': {'command': 'echo </tool_call>'}}</tool_call>"
+        tcs2, clean2 = bridge.parse_tool_calls(raw2)
+        self.assertIsNotNone(tcs2)
+        self.assertEqual(tcs2[0]["arguments"]["command"], "echo </tool_call>")
+        self.assertEqual(clean2, "")
+
+    def test_streaming_agy_handles_unwrapped_bare_json_tool_call(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        tmp = stack.enter_context(tempfile.TemporaryDirectory())
+        fake_agy = Path(tmp) / "agy"
+        chunks = ['{"name": "Read", ', '"arguments": {"file_path": "/tmp/x"}}']
+        fake_agy.write_text(
+            "#!/usr/bin/env python3\nimport json, sys\nsys.stdin.read()\n"
+            f"for c in {chunks!r}:\n"
+            "    print(json.dumps({'event': 'step_update', 'step_update': {'text_delta': c}}), flush=True)\n"
+            "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS'}}), flush=True)\n"
+        )
+        fake_agy.chmod(0o700)
+
+        stack.enter_context(patch.object(bridge, "get_or_create_bridge_token", return_value="tok"))
+        stack.enter_context(patch.object(bridge, "AGY_BIN", str(fake_agy)))
+        stack.enter_context(patch.dict(os.environ, {
+            "CLHUB_AGY_STATE_FILE": os.path.join(tmp, "quota.json"),
+            "CLHUB_AGY_ACCOUNTS_DIR": os.path.join(tmp, "no-accounts"),
+            "CLHUB_AGY_PREFERRED_FILE": os.path.join(tmp, "no-pref"),
+            "CLHUB_FALLBACK_PROVIDER": "none",
+            "CLHUB_AGY_USAGE_PROBE": "0",
+        }))
+        srv = bridge.ThreadedHTTPServer(("127.0.0.1", 0), bridge.ClagyHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        stack.callback(srv.server_close)
+        stack.callback(srv.shutdown)
+
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{srv.server_port}/v1/messages",
+            data=json.dumps({
+                "model": "gemini-4-hydrogen-medium",
+                "stream": True,
+                "messages": [{"role": "user", "content": "read"}],
+            }).encode(),
+            headers={"Authorization": "Bearer tok", "Content-Type": "application/json"},
+        )
+        with opener.open(req, timeout=5) as resp:
+            sse = resp.read().decode("utf-8")
+
+        self.assertIn('"type": "tool_use"', sse)
+        self.assertIn('"name": "Read"', sse)
         self.assertNotIn('"type": "text_delta"', sse)
 
     def test_anthropic_to_openai_chat_strips_server_tools_schema_and_keeps_images(self):
