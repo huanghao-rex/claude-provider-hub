@@ -2443,6 +2443,15 @@ class ClagyHandler(BaseHTTPRequestHandler):
             system_digest = _canonical_system_digest(req_data.get("system"))
             tools_digest = _canonical_tools_digest(req_data.get("tools"))
 
+            try:
+                from clhub_bridge.agy_rotation import get_active_waterline_fraction
+
+                configured_waterline = get_active_waterline_fraction(
+                    model_usage_group(agy_model), default=0.05
+                )
+            except Exception:
+                configured_waterline = 0.05
+
             def _acct_sort_key(entry):
                 orig_idx, acct, rem_5h, rem_wk = entry
                 aid = acct["id"]
@@ -2452,7 +2461,8 @@ class ClagyHandler(BaseHTTPRequestHandler):
                     )
                 ) else 1
                 waterline_low = 1 if (
-                    (rem_wk is not None and rem_wk <= 0.05) or (rem_5h is not None and rem_5h <= 0.05)
+                    (rem_wk is not None and rem_wk <= configured_waterline)
+                    or (rem_5h is not None and rem_5h <= configured_waterline)
                 ) else 0
                 pref_rank = 0 if (preferred_acct and aid == preferred_acct) else 1
                 avail = [v for v in (rem_wk, rem_5h) if v is not None]

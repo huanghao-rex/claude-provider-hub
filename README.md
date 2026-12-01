@@ -163,6 +163,18 @@ clhub agy-doctor
 # Preview / reclaim bloated bridge conversations & old logs (dry-run by default)
 clhub agy-clean account2 --older-than 3d --keep-recent 20 --logs-days 7
 clhub agy-clean account2 --older-than 3d --keep-recent 20 --logs-days 7 --yes
+
+# Unified usage snapshot (~/.claude-agy/usage-snapshot.json, mode 0600)
+clhub agy-snapshot refresh
+clhub agy-snapshot show --json
+
+# Claudepot-style rotation rules, confirm/auto modes, circuit breaker & audit log
+clhub agy-rotate init --mode confirm --threshold 15
+clhub agy-rotate status
+clhub agy-rotate eval --refresh
+clhub agy-rotate apply
+clhub agy-rotate mode auto
+clhub agy-rotate audit
 ```
 
 ### 4. Managing Background Bridge Daemon

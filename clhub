@@ -625,6 +625,18 @@ validate_account_id(sys.argv[1])
           shift
           PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m clhub_bridge.agy_accounts list "$@"
           exit $? ;;
+        agy-snapshot)
+          shift
+          PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m clhub_bridge.agy_rotation snapshot "$@"
+          exit $? ;;
+        agy-rotate)
+          shift
+          if [ $# -eq 0 ]; then
+            PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m clhub_bridge.agy_rotation status
+          else
+            PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m clhub_bridge.agy_rotation "$@"
+          fi
+          exit $? ;;
         agy-run)
           shift
           RUN_TARGET=""

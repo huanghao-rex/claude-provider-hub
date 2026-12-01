@@ -161,6 +161,12 @@ def get_cached_or_probe_usage(
         os.replace(tmp, path)
     except OSError:
         pass
+    try:
+        from clhub_bridge.agy_rotation import upsert_snapshot_account
+
+        upsert_snapshot_account(account_id, fresh, source="agy-usage-probe")
+    except Exception:
+        pass
     return fresh
 
 

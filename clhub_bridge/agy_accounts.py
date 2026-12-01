@@ -275,21 +275,34 @@ def read_quota_cooldowns() -> Dict[str, Dict[str, float]]:
 
 
 def read_cached_usage(account_id: str) -> Optional[Dict[str, Any]]:
+    """Read freshest cached usage from unified usage-snapshot.json or agy_usage_cache.json."""
+    best: Optional[Dict[str, Any]] = None
+    best_ts = -1.0
+    snap_file = os.path.abspath(
+        os.path.expanduser(
+            os.environ.get("CLHUB_AGY_SNAPSHOT_FILE")
+            or os.path.join(claude_agy_dir(), "usage-snapshot.json")
+        )
+    )
     cache_file = os.path.abspath(
         os.path.expanduser(
             os.environ.get("CLHUB_AGY_USAGE_CACHE")
             or os.path.join(claude_agy_dir(), "agy_usage_cache.json")
         )
     )
-    try:
-        with open(cache_file, "r", encoding="utf-8") as f:
-            doc = json.load(f)
-        acc = (doc.get("accounts") or {}).get(account_id)
-        if isinstance(acc, dict) and isinstance(acc.get("buckets"), dict):
-            return acc
-    except Exception:
-        pass
-    return None
+    for path in (snap_file, cache_file):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                doc = json.load(f)
+            acc = (doc.get("accounts") or {}).get(account_id)
+            if isinstance(acc, dict) and isinstance(acc.get("buckets"), dict) and acc["buckets"]:
+                ts = float(acc.get("fetched_at") or 0.0)
+                if best is None or ts > best_ts:
+                    best = acc
+                    best_ts = ts
+        except Exception:
+            continue
+    return best
 
 
 def _ensure_symlink(
@@ -481,6 +494,12 @@ def pick_account(
 
     cooldowns = read_quota_cooldowns()
     agy_bin = agy_bin_path()
+    try:
+        from clhub_bridge.agy_rotation import get_active_waterline_fraction
+
+        waterline_frac = get_active_waterline_fraction("gemini", default=0.05)
+    except Exception:
+        waterline_frac = 0.05
     scored: List[Tuple[Tuple[int, int, int, float, int], Dict[str, Any], Optional[float]]] = []
 
     for idx, acc in enumerate(candidates):
@@ -501,7 +520,7 @@ def pick_account(
             m for m in acc_cds.keys() if not m.lower().startswith(("claude-", "gpt-"))
         ]
         cooling = 1 if gemini_cooling else 0
-        waterline_low = 1 if (min_rem is not None and min_rem <= 0.05) else 0
+        waterline_low = 1 if (min_rem is not None and min_rem <= waterline_frac) else 0
         pref_rank = 0 if acc["preferred"] else 1
         rem_score = -min_rem if min_rem is not None else 1.0
         scored.append(((cooling, waterline_low, pref_rank, rem_score, idx), acc, min_rem))
