@@ -355,7 +355,7 @@ def read_preferred_agy_account():
 
 
 def get_agy_accounts():
-    """Return ordered AGY accounts: preferred account first (if present), then default and others."""
+    """Return ordered enabled AGY accounts: preferred first (if present), then default and others."""
     accounts = [{"id": "default", "home": None}]
     base = agy_accounts_dir()
     if os.path.isdir(base):
@@ -366,6 +366,24 @@ def get_agy_accounts():
             cli_dir = os.path.join(acc_home, ".gemini", "antigravity-cli")
             if os.path.isdir(acc_home) and os.path.isdir(cli_dir):
                 accounts.append({"id": name, "home": acc_home})
+    meta_file = os.environ.get(
+        "CLHUB_AGY_META_FILE",
+        os.path.join(os.path.dirname(os.path.abspath(quota_state_path())), "agy_accounts_meta.json"),
+    )
+    disabled_ids = set()
+    try:
+        with open(meta_file, "r", encoding="utf-8") as f:
+            mdoc = json.load(f)
+        if isinstance(mdoc, dict) and isinstance(mdoc.get("accounts"), dict):
+            for aid, entry in mdoc["accounts"].items():
+                if isinstance(entry, dict) and entry.get("disabled"):
+                    disabled_ids.add(str(aid))
+    except Exception:
+        pass
+    if disabled_ids:
+        enabled = [a for a in accounts if a["id"] not in disabled_ids]
+        if enabled:
+            accounts = enabled
     preferred = read_preferred_agy_account()
     if preferred:
         accounts.sort(key=lambda a: (0 if a["id"] == preferred else 1))

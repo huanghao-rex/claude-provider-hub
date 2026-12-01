@@ -134,7 +134,38 @@ clgr -p "Review this smart contract"
 CLHUB_MODEL="deepseek-reasoner" clds -p "Solve this mathematical puzzle"
 ```
 
-### 3. Managing Background Bridge Daemon
+### 3. Native AGY Multi-Account Management
+
+Manage 2+ isolated Antigravity (`agy`) accounts for both `clagy` and native `agy` CLI:
+
+```bash
+# Add and sign in a new isolated AGY account (auto-syncs shared rules/skills/MCP/git/ssh/gh)
+clhub agy-login account3
+
+# Launch native agy CLI with an explicit account or auto-pick the healthiest account
+# Automatically displays [AGY:<account> · 5h xx% wk xx%] in the bottom status bar
+clhub agy-run auto
+clhub agy-run account2
+clhub agy-run account2 -- --model gemini-4-neon-high
+
+# Switch default preferred account (shared by clagy, agy-run auto, and rex-quota)
+clhub agy-use account2
+
+# Annotate, disable, or re-enable an account in routing
+clhub agy-note account2 "备用号"
+clhub agy-note account2 --disable
+clhub agy-note account2 --enable
+
+# Inspect all accounts (auth, env sync, quota, cooldowns, disk bloat)
+clhub agy-accounts
+clhub agy-doctor
+
+# Preview / reclaim bloated bridge conversations & old logs (dry-run by default)
+clhub agy-clean account2 --older-than 3d --keep-recent 20 --logs-days 7
+clhub agy-clean account2 --older-than 3d --keep-recent 20 --logs-days 7 --yes
+```
+
+### 4. Managing Background Bridge Daemon
 
 ```bash
 # Check status

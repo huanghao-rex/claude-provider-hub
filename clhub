@@ -581,70 +581,131 @@ case "$INVOKED" in
         agy-login)
           shift
           ACC_NAME="${1:-account2}"
-          ACC_HOME="$HOME/.clhub-agy-accounts/$ACC_NAME"
-          mkdir -p "$ACC_HOME"
-          chmod 700 "$HOME/.clhub-agy-accounts" "$ACC_HOME" 2>/dev/null || true
+          PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -c '
+import sys
+from clhub_bridge.agy_accounts import validate_account_id, sync_account_env
+aid = validate_account_id(sys.argv[1], for_create=True)
+sync_account_env(aid)
+' "$ACC_NAME"
+          ACC_HOME="${CLHUB_AGY_ACCOUNTS_DIR:-$HOME/.clhub-agy-accounts}/$ACC_NAME"
+          AGY_BIN_CMD="${CLHUB_AGY_BIN:-$HOME/.local/bin/agy}"
           echo "Launching Antigravity CLI for isolated account '$ACC_NAME' ($ACC_HOME)..."
-          echo "Please complete sign-in in the CLI / browser, then exit (Ctrl+C or /exit)."
-          exec env HOME="$ACC_HOME" AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 "$HOME/.local/bin/agy" ;;
+          echo "Shared rules/skills/MCP/git/ssh/gh synced. Complete sign-in, then exit (Ctrl+C or /exit)."
+          exec env HOME="$ACC_HOME" CLHUB_AGY_REAL_HOME="$HOME" CLHUB_AGY_ACTIVE_ACCOUNT="$ACC_NAME" AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 "$AGY_BIN_CMD" ;;
         agy-use)
           shift
           ACC_NAME="${1:-default}"
+          PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -c '
+import sys
+from clhub_bridge.agy_accounts import validate_account_id
+validate_account_id(sys.argv[1])
+' "$ACC_NAME"
           PREF_FILE="${CLHUB_AGY_PREFERRED_FILE:-$HOME/.claude-agy/preferred_account}"
           mkdir -p "$(dirname "$PREF_FILE")"
           printf '%s\n' "$ACC_NAME" > "${PREF_FILE}.tmp.$$" && mv -f "${PREF_FILE}.tmp.$$" "$PREF_FILE"
           echo "Preferred AGY account set to '$ACC_NAME'."
           exit 0 ;;
+        agy-sync)
+          shift
+          PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m clhub_bridge.agy_accounts sync "$@"
+          exit $? ;;
+        agy-note)
+          shift
+          PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m clhub_bridge.agy_accounts note "$@"
+          exit $? ;;
+        agy-doctor)
+          shift
+          PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m clhub_bridge.agy_accounts doctor "$@"
+          exit $? ;;
+        agy-clean)
+          shift
+          PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m clhub_bridge.agy_accounts clean "$@"
+          exit $? ;;
         agy-accounts)
           shift
-          NO_LIVE="0"
-          for arg in "$@"; do
-            if [ "$arg" = "--no-live" ]; then NO_LIVE="1"; fi
+          PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m clhub_bridge.agy_accounts list "$@"
+          exit $? ;;
+        agy-run)
+          shift
+          RUN_TARGET=""
+          RUN_SYNC="1"
+          RUN_STATUSLINE="1"
+          RUN_LIVE="0"
+          RUN_DRY="0"
+          AGY_EXTRA_ARGS=()
+          while [ $# -gt 0 ]; do
+            case "$1" in
+              --)
+                shift
+                while [ $# -gt 0 ]; do AGY_EXTRA_ARGS+=("$1"); shift; done
+                break ;;
+              --no-sync) RUN_SYNC="0"; shift ;;
+              --no-statusline) RUN_STATUSLINE="0"; shift ;;
+              --live) RUN_LIVE="1"; shift ;;
+              --dry-run) RUN_DRY="1"; shift ;;
+              -*)
+                while [ $# -gt 0 ]; do AGY_EXTRA_ARGS+=("$1"); shift; done
+                break ;;
+              *)
+                if [ -z "$RUN_TARGET" ]; then
+                  RUN_TARGET="$1"; shift
+                else
+                  while [ $# -gt 0 ]; do AGY_EXTRA_ARGS+=("$1"); shift; done
+                  break
+                fi ;;
+            esac
           done
-          python3 - "$HOME" "$DIR" "$NO_LIVE" << 'EOF'
-import json, os, sys, time
-home, repo_dir, no_live = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
-if repo_dir not in sys.path:
-    sys.path.insert(0, repo_dir)
-try:
-    from clhub_bridge.agy_usage import format_usage_summary, get_cached_or_probe_usage
-except Exception:
-    format_usage_summary = None
-    get_cached_or_probe_usage = None
+          [ -z "$RUN_TARGET" ] && RUN_TARGET="auto"
 
-base = os.environ.get("CLHUB_AGY_ACCOUNTS_DIR", os.path.join(home, ".clhub-agy-accounts"))
-quota_path = os.environ.get("CLHUB_AGY_STATE_FILE", os.path.join(home, ".claude-agy", "quota.json"))
-agy_bin = os.path.join(home, ".local", "bin", "agy")
-accounts = [{"id": "default", "home": home}]
-if os.path.isdir(base):
-    for name in sorted(os.listdir(base)):
-        if name.startswith("."):
-            continue
-        p = os.path.join(base, name)
-        if os.path.isdir(p):
-            accounts.append({"id": name, "home": p})
-try:
-    qdoc = json.load(open(quota_path, encoding="utf-8"))
-except Exception:
-    qdoc = {}
-now = time.time()
-for a in accounts:
-    cli_dir = os.path.join(a["home"], ".gemini", "antigravity-cli")
-    state_ok = os.path.exists(os.path.join(cli_dir, "jetski_state.pbtxt"))
-    acc_q = (qdoc.get("accounts") or {}).get(a["id"])
-    if acc_q is None and a["id"] == "default":
-        acc_q = qdoc.get("models") or {}
-    active_cd = [m for m, v in (acc_q or {}).items() if isinstance(v, dict) and v.get("reset_at", 0) > now]
-    status = "ready" if state_ok else "not-initialized"
-    cd_info = f"cooldown={len(active_cd)} model(s)" if active_cd else "no cooldown"
-    live_info = ""
-    if not no_live and state_ok and get_cached_or_probe_usage and os.path.exists(agy_bin):
-        usage = get_cached_or_probe_usage(a["id"], agy_bin, a["home"], ttl_seconds=60)
-        if usage:
-            live_info = f"  [{format_usage_summary(usage)}]"
-    print(f"  - {a['id']:<12} [{status}] ({cd_info}){live_info}  home={a['home']}")
-EOF
-          exit 0 ;;
+          PICK_ARGS=(pick "$RUN_TARGET")
+          [ "$RUN_LIVE" = "1" ] && PICK_ARGS+=(--live)
+          [ "$RUN_STATUSLINE" = "1" ] && PICK_ARGS+=(--statusline-script "$DIR/agy-account-statusline.sh")
+          PICK_JSON="$(PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m clhub_bridge.agy_accounts "${PICK_ARGS[@]}")"
+
+          PICK_ID="$(printf '%s' "$PICK_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
+          PICK_HOME="$(printf '%s' "$PICK_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["home"])')"
+          PICK_ISOLATED="$(printf '%s' "$PICK_JSON" | python3 -c 'import json,sys; print("1" if json.load(sys.stdin)["isolated"] else "0")')"
+          PICK_REASON="$(printf '%s' "$PICK_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["reason"])')"
+          PICK_SETTINGS="$(printf '%s' "$PICK_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("settings_json",""))')"
+
+          if [ "$PICK_ISOLATED" = "1" ] && [ "$RUN_SYNC" = "1" ] && [ "$RUN_DRY" = "0" ]; then
+            PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m clhub_bridge.agy_accounts sync "$PICK_ID" >/dev/null
+          fi
+
+          USER_HAS_SETTINGS="0"
+          for arg in "${AGY_EXTRA_ARGS[@]+"${AGY_EXTRA_ARGS[@]}"}"; do
+            if [ "$arg" = "--settings" ] || [[ "$arg" == --settings=* ]]; then
+              USER_HAS_SETTINGS="1"
+              break
+            fi
+          done
+
+          AGY_BIN_CMD="${CLHUB_AGY_BIN:-$HOME/.local/bin/agy}"
+          CMD_ARGS=()
+          if [ "$RUN_STATUSLINE" = "1" ] && [ "$USER_HAS_SETTINGS" = "0" ] && [ -n "$PICK_SETTINGS" ]; then
+            CMD_ARGS+=(--settings "$PICK_SETTINGS")
+          fi
+          if [ "${#AGY_EXTRA_ARGS[@]}" -gt 0 ]; then
+            CMD_ARGS+=("${AGY_EXTRA_ARGS[@]}")
+          fi
+
+          if [ "$RUN_DRY" = "1" ]; then
+            echo "account=$PICK_ID"
+            echo "reason=$PICK_REASON"
+            echo "home=$PICK_HOME"
+            echo "isolated=$PICK_ISOLATED"
+            echo "agy_bin=$AGY_BIN_CMD"
+            [ -n "$PICK_SETTINGS" ] && [ "$USER_HAS_SETTINGS" = "0" ] && echo "statusline_settings=$PICK_SETTINGS"
+            exit 0
+          fi
+
+          REAL_HOME_VAL="${CLHUB_AGY_REAL_HOME:-$HOME}"
+          echo "clhub agy-run: account=$PICK_ID ($PICK_REASON)" >&2
+          if [ "$PICK_ISOLATED" = "1" ]; then
+            exec env HOME="$PICK_HOME" CLHUB_AGY_REAL_HOME="$REAL_HOME_VAL" CLHUB_AGY_ACTIVE_ACCOUNT="$PICK_ID" AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 "$AGY_BIN_CMD" "${CMD_ARGS[@]+"${CMD_ARGS[@]}"}"
+          else
+            exec env CLHUB_AGY_REAL_HOME="$REAL_HOME_VAL" CLHUB_AGY_ACTIVE_ACCOUNT="$PICK_ID" "$AGY_BIN_CMD" "${CMD_ARGS[@]+"${CMD_ARGS[@]}"}"
+          fi ;;
         doctor) shift; cmd_list "$@"; exit 0 ;;
         run) shift; TARGET_PROVIDER="${1:-agy}"; shift ;;
         agy|codex|deepseek|grok|zai|qwen|kimi|mimo|minimax|ollama|gemini)
