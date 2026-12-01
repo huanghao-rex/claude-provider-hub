@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -544,6 +545,105 @@ sys.exit(1)
                         os.environ.pop(k, None)
                     else:
                         os.environ[k] = v
+
+
+class BridgeStopTests(unittest.TestCase):
+    def test_stop_falls_back_to_health_pid_when_pid_file_missing(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(('127.0.0.1', 0))
+            port = s.getsockname()[1]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ready_file = Path(tmp) / 'ready'
+            fake_server = Path(tmp) / 'no_pidfile_bridge.py'
+            fake_server.write_text(
+                'import json, os, signal, sys\n'
+                'from http.server import BaseHTTPRequestHandler, HTTPServer\n'
+                'port, ready_path = int(sys.argv[1]), sys.argv[2]\n'
+                'class H(BaseHTTPRequestHandler):\n'
+                '    def do_GET(self):\n'
+                '        self.send_response(200)\n'
+                '        self.end_headers()\n'
+                '        self.wfile.write(json.dumps({"status":"clhub","pid":os.getpid(),"active_requests":0}).encode())\n'
+                '    def log_message(self, *args): pass\n'
+                'srv = HTTPServer(("127.0.0.1", port), H)\n'
+                'open(ready_path, "w").close()\n'
+                'signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))\n'
+                'try:\n'
+                '    srv.serve_forever()\n'
+                'except KeyboardInterrupt:\n'
+                '    pass\n'
+                'finally:\n'
+                '    srv.server_close()\n'
+            )
+            proc = subprocess.Popen([sys.executable, str(fake_server), str(port), str(ready_file)])
+            reaper = threading.Thread(target=proc.wait, daemon=True)
+            try:
+                for _ in range(40):
+                    if ready_file.exists():
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(ready_file.exists())
+                reaper.start()
+
+                env = dict(os.environ, HOME=tmp, CLHUB_STOP_TIMEOUT='1.0')
+                res = subprocess.run(
+                    [sys.executable, str(ROOT / 'bridge.py'), '--stop', '--port', str(port)],
+                    env=env, capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn('/health PID', res.stdout)
+                reaper.join(timeout=3)
+                self.assertEqual(proc.returncode, 0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                reaper.join(timeout=3)
+
+    def test_stop_escalates_to_sigkill_when_sigterm_ignored(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(('127.0.0.1', 0))
+            port = s.getsockname()[1]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / '.claude-agy'
+            state_dir.mkdir(mode=0o700)
+            pid_file = state_dir / f'bridge_{port}.pid'
+            ready_file = Path(tmp) / 'ready'
+            stubborn_server = Path(tmp) / 'stubborn_bridge.py'
+            stubborn_server.write_text(
+                'import os, signal, sys, time\n'
+                'pid_path, ready_path = sys.argv[1], sys.argv[2]\n'
+                'signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+                'with open(pid_path, "w") as f: f.write(str(os.getpid()))\n'
+                'open(ready_path, "w").close()\n'
+                'while True:\n'
+                '    time.sleep(1)\n'
+            )
+            proc = subprocess.Popen([sys.executable, str(stubborn_server), str(pid_file), str(ready_file)])
+            reaper = threading.Thread(target=proc.wait, daemon=True)
+            try:
+                for _ in range(40):
+                    if ready_file.exists():
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(ready_file.exists())
+                reaper.start()
+
+                env = dict(os.environ, HOME=tmp, CLHUB_STOP_TIMEOUT='0.3')
+                res = subprocess.run(
+                    [sys.executable, str(ROOT / 'bridge.py'), '--stop', '--port', str(port)],
+                    env=env, capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn('SIGKILL', res.stdout)
+                reaper.join(timeout=3)
+                self.assertEqual(proc.returncode, -signal.SIGKILL)
+                self.assertFalse(pid_file.exists())
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                reaper.join(timeout=3)
 
 
 if __name__ == '__main__': unittest.main()

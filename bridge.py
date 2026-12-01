@@ -3035,14 +3035,20 @@ class ClagyHandler(BaseHTTPRequestHandler):
             if proc is not None:
                 kill_process_tree(proc)
 
-def check_server_health(port):
+def fetch_server_health(port, timeout=2.0):
     try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         req = urllib.request.Request(f"http://127.0.0.1:{port}/health")
-        with urllib.request.urlopen(req, timeout=2) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode())
-            return data.get("status") in ("clhub", "clagy")
+            if isinstance(data, dict) and data.get("status") in ("clhub", "clagy"):
+                return data
     except Exception:
-        return False
+        pass
+    return None
+
+def check_server_health(port):
+    return fetch_server_health(port) is not None
 
 def _wait_for_pid_exit(pid, timeout=3.0):
     deadline = time.monotonic() + timeout
@@ -3053,6 +3059,21 @@ def _wait_for_pid_exit(pid, timeout=3.0):
             return True
         time.sleep(0.05)
     return False
+
+def _terminate_pid(pid, sigterm_timeout=3.0, sigkill_timeout=2.0):
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return True, "already_exited"
+    if _wait_for_pid_exit(pid, timeout=sigterm_timeout):
+        return True, "sigterm"
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return True, "sigterm"
+    if _wait_for_pid_exit(pid, timeout=sigkill_timeout):
+        return True, "sigkill"
+    return False, "timeout"
 
 def main():
     parser = argparse.ArgumentParser(description="clhub bridge - Universal Multi-Provider Gateway for Claude Code")
@@ -3074,25 +3095,71 @@ def main():
             sys.exit(1)
 
     if args.stop:
+        try:
+            stop_timeout = max(0.1, float(os.environ.get("CLHUB_STOP_TIMEOUT", "3.0")))
+        except ValueError:
+            stop_timeout = 3.0
+
+        def _cleanup_pid_file():
+            try:
+                os.unlink(pid_file)
+            except OSError:
+                pass
+
         stopped = False
+        pid_from_file = None
         if os.path.exists(pid_file):
             try:
                 with open(pid_file, "r") as f:
-                    pid = int(f.read().strip())
-                os.kill(pid, signal.SIGTERM)
-                _wait_for_pid_exit(pid)
-                print(f"Stopped clhub daemon on port {args.port} (PID {pid}).")
-                stopped = True
-            except ProcessLookupError:
-                stopped = True
+                    pid_from_file = int(f.read().strip())
             except Exception as e:
-                print(f"Process kill result: {e}")
+                print(f"Warning: invalid pid file {pid_file}: {e}", file=sys.stderr)
+                _cleanup_pid_file()
+
+        if pid_from_file is not None and pid_from_file > 1 and pid_from_file != os.getpid():
             try:
-                os.unlink(pid_file)
-            except Exception:
-                pass
-        if not stopped and check_server_health(args.port):
-            print(f"Warning: port {args.port} is responding to health checks, but no matching pid file found.")
+                exited, mode = _terminate_pid(pid_from_file, sigterm_timeout=stop_timeout)
+            except Exception as e:
+                print(f"Error: failed to stop clhub daemon on port {args.port} (PID {pid_from_file}): {e}", file=sys.stderr)
+                sys.exit(1)
+            if exited:
+                _cleanup_pid_file()
+                if mode != "already_exited":
+                    suffix = ", SIGKILL)." if mode == "sigkill" else ")."
+                    print(f"Stopped clhub daemon on port {args.port} (PID {pid_from_file}{suffix}")
+                    stopped = True
+            else:
+                print(f"Error: clhub daemon on port {args.port} (PID {pid_from_file}) did not exit.", file=sys.stderr)
+                sys.exit(1)
+
+        if not stopped:
+            health = fetch_server_health(args.port)
+            if health is not None:
+                health_pid = health.get("pid")
+                if (
+                    isinstance(health_pid, int)
+                    and not isinstance(health_pid, bool)
+                    and health_pid > 1
+                    and health_pid != os.getpid()
+                ):
+                    try:
+                        exited, mode = _terminate_pid(health_pid, sigterm_timeout=stop_timeout)
+                    except Exception as e:
+                        print(f"Error: failed to stop clhub daemon on port {args.port} via /health PID {health_pid}: {e}", file=sys.stderr)
+                        sys.exit(1)
+                    if exited:
+                        _cleanup_pid_file()
+                        suffix = " (SIGKILL)." if mode == "sigkill" else "."
+                        print(f"Stopped clhub daemon on port {args.port} via /health PID {health_pid}{suffix}")
+                        stopped = True
+                    else:
+                        print(f"Error: clhub daemon on port {args.port} (PID {health_pid}) did not exit.", file=sys.stderr)
+                        sys.exit(1)
+                else:
+                    print(f"Warning: port {args.port} is responding to health checks, but no matching pid was found.", file=sys.stderr)
+                    sys.exit(1)
+            else:
+                _cleanup_pid_file()
         sys.exit(0)
 
     if check_server_health(args.port):
