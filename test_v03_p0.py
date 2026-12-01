@@ -513,6 +513,135 @@ class TestP04AgyUsageProbe(unittest.TestCase):
         self.assertNotIn("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", seen_envs[0])
         self.assertEqual(seen_envs[1].get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"), "1")
 
+    def test_clear_quota_failure_scopes_by_account_and_usage_group(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            qpath = os.path.join(tmp, "quota.json")
+            future = time.time() + 36000
+            initial = {
+                "models": {
+                    "gemini-4-neon-high": {"reset_at": future},
+                    "gemini-3.8-flash-high": {"reset_at": future},
+                    "claude-sonnet-5-5-high": {"reset_at": future},
+                },
+                "accounts": {
+                    "default": {
+                        "gemini-4-neon-high": {"reset_at": future},
+                        "gemini-3.8-flash-high": {"reset_at": future},
+                        "claude-sonnet-5-5-high": {"reset_at": future},
+                    },
+                    "account2": {
+                        "gemini-4-neon-high": {"reset_at": future},
+                    },
+                },
+            }
+            with open(qpath, "w", encoding="utf-8") as f:
+                json.dump(initial, f)
+            with patch.dict(os.environ, {"CLHUB_AGY_STATE_FILE": qpath}):
+                cleared = bridge.clear_quota_failure(
+                    "default", model="gemini-4-neon-high", usage_group="gemini"
+                )
+                self.assertEqual(sorted(cleared), ["gemini-3.8-flash-high", "gemini-4-neon-high"])
+                self.assertIsNone(bridge.cached_quota_failure("gemini-4-neon-high", "default"))
+                self.assertIsNone(bridge.cached_quota_failure("gemini-3.8-flash-high", "default"))
+                self.assertIsNotNone(bridge.cached_quota_failure("claude-sonnet-5-5-high", "default"))
+                self.assertIsNotNone(bridge.cached_quota_failure("gemini-4-neon-high", "account2"))
+
+    def test_stale_cooldown_cleared_only_when_newer_live_usage_recovers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            qpath = os.path.join(tmp, "quota.json")
+            now = time.time()
+            future = now + 72000
+
+            def run_reconcile(recorded_at, usage_doc):
+                with open(qpath, "w", encoding="utf-8") as f:
+                    json.dump({
+                        "models": {
+                            "gemini-4-neon-high": {"reset_at": future, "recorded_at": recorded_at},
+                            "claude-sonnet-5-5-high": {"reset_at": future, "recorded_at": recorded_at},
+                        },
+                        "accounts": {
+                            "default": {
+                                "gemini-4-neon-high": {"reset_at": future, "recorded_at": recorded_at},
+                                "claude-sonnet-5-5-high": {"reset_at": future, "recorded_at": recorded_at},
+                            },
+                        },
+                    }, f)
+
+                sent_errors = []
+                called_agy = []
+
+                class DummyHandler(bridge.ClagyHandler):
+                    def __init__(self):
+                        self.headers = {}
+                        self.wfile = None
+                    def log_message(self, *args):
+                        pass
+                    def send_error_json(self, status, err_type, msg, retry_after=None, should_retry=False):
+                        sent_errors.append((status, msg))
+                    def dispatch_fallback_chain(self, *args, **kwargs):
+                        return False, ["fallback-disabled"]
+                    def _handle_agy_attempt(self, req_data, agy_model, requested_model, prompt, msg_id, stream, account, has_next_account, **kwargs):
+                        called_agy.append((account["id"], agy_model))
+                        return True
+
+                h = DummyHandler()
+                with patch.dict(os.environ, {
+                    "CLHUB_AGY_STATE_FILE": qpath,
+                    "CLHUB_AGY_USAGE_PROBE": "1",
+                }), \
+                    patch.object(bridge, "get_agy_accounts", return_value=[{"id": "default", "home": tmp}]), \
+                    patch.object(bridge, "read_preferred_agy_account", return_value="default"), \
+                    patch.object(bridge, "get_cached_or_probe_usage", return_value=usage_doc), \
+                    patch.object(bridge, "should_use_warm_pool", return_value=False):
+                    h.handle_agy({
+                        "model": "gemini-4-neon-high",
+                        "stream": False,
+                        "messages": [{"role": "user", "content": "hi"}],
+                    })
+                    still_blocked = bridge.cached_quota_failure("gemini-4-neon-high", "default")
+                    claude_blocked = bridge.cached_quota_failure("claude-sonnet-5-5-high", "default")
+                return sent_errors, called_agy, still_blocked, claude_blocked
+
+            recovered_usage = {
+                "fetched_at": now - 10,
+                "buckets": {
+                    "gemini-5h": {"remaining_fraction": 0.97, "disabled": False, "reset_time": None, "reset_epoch": None},
+                    "gemini-weekly": {"remaining_fraction": 0.985, "disabled": False, "reset_time": None, "reset_epoch": None},
+                },
+            }
+            # 1) Stale cooldown (recorded 1h ago) + newer recovered usage -> clears & succeeds
+            errs, ok, still_blocked, claude_blocked = run_reconcile(now - 3600, recovered_usage)
+            self.assertEqual(errs, [])
+            self.assertEqual(ok, [("default", "gemini-4-neon-high")])
+            self.assertIsNone(still_blocked)
+            self.assertIsNotNone(claude_blocked)
+
+            # 2) Fresh cooldown (recorded AFTER cached usage) -> must stay blocked
+            errs, ok, still_blocked, _ = run_reconcile(now, recovered_usage)
+            self.assertEqual(len(errs), 1)
+            self.assertEqual(errs[0][0], 429)
+            self.assertEqual(ok, [])
+            self.assertIsNotNone(still_blocked)
+
+            # 3) Live usage still exhausted -> must stay blocked
+            exhausted_usage = {
+                "fetched_at": now - 10,
+                "buckets": {
+                    "gemini-5h": {"remaining_fraction": 1.0, "disabled": False, "reset_time": None, "reset_epoch": None},
+                    "gemini-weekly": {"remaining_fraction": 0.005, "disabled": False, "reset_time": "2026-12-03T07:57:53Z", "reset_epoch": future},
+                },
+            }
+            errs, ok, still_blocked, _ = run_reconcile(now - 3600, exhausted_usage)
+            self.assertEqual(len(errs), 1)
+            self.assertEqual(errs[0][0], 429)
+            self.assertIsNotNone(still_blocked)
+
+            # 4) Live usage unavailable (None) -> fail-safe, must stay blocked
+            errs, ok, still_blocked, _ = run_reconcile(now - 3600, None)
+            self.assertEqual(len(errs), 1)
+            self.assertEqual(errs[0][0], 429)
+            self.assertIsNotNone(still_blocked)
+
 
 class TestLiveLoopbackMultiHopFailover(unittest.TestCase):
     def test_gemini_429_hops_to_deepseek_with_server_tools_stripped(self):

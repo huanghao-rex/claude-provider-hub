@@ -60,6 +60,7 @@ from clhub_bridge.breaker import (
 from clhub_bridge.agy_usage import (
     bucket_status_for_model,
     get_cached_or_probe_usage,
+    model_usage_group,
 )
 from clhub_bridge.telemetry import AnthropicSSEUsageTap, UsageTelemetry
 
@@ -424,6 +425,18 @@ def cached_quota_failure(model, account_id="default"):
     return None
 
 
+def quota_entry_recorded_at(model, account_id="default"):
+    entry = read_quota_state(account_id).get(model)
+    if isinstance(entry, dict):
+        rec = entry.get("recorded_at")
+        if isinstance(rec, (int, float)):
+            return float(rec)
+    try:
+        return float(os.path.getmtime(quota_state_path()))
+    except OSError:
+        return 0.0
+
+
 def remember_quota_failure(model, seconds, account_id="default"):
     """Persist only model/reset time per account, with a lock, backup and atomic replacement."""
     path = os.path.abspath(quota_state_path())
@@ -441,10 +454,11 @@ def remember_quota_failure(model, seconds, account_id="default"):
             else:
                 del accounts[aid]
         acct_models = accounts.setdefault(account_id, {})
-        acct_models[model] = {"reset_at": now + seconds}
+        entry = {"reset_at": now + seconds, "recorded_at": now}
+        acct_models[model] = dict(entry)
         if account_id == "default":
             models = {k: v for k, v in doc["models"].items() if v["reset_at"] > now}
-            models[model] = {"reset_at": now + seconds}
+            models[model] = dict(entry)
         else:
             models = {k: v for k, v in doc["models"].items() if v["reset_at"] > now}
         if os.path.exists(path):
@@ -459,6 +473,67 @@ def remember_quota_failure(model, seconds, account_id="default"):
         finally:
             if os.path.exists(tmp):
                 os.unlink(tmp)
+
+
+def clear_quota_failure(account_id="default", *, model=None, usage_group=None):
+    """Clear stale cooldown entries for an account (and mirrored top-level models for default)."""
+    path = os.path.abspath(quota_state_path())
+    if not os.path.exists(path):
+        return []
+    parent = os.path.dirname(path)
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    lock_fd = os.open(path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+    with os.fdopen(lock_fd, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        doc = _read_quota_doc()
+        now = time.time()
+        accounts = doc["accounts"]
+        models = doc["models"]
+        cleared = []
+
+        def _matches(m):
+            if model and m == model:
+                return True
+            if usage_group and model_usage_group(m) == usage_group:
+                return True
+            return False
+
+        acct_models = accounts.get(account_id)
+        if isinstance(acct_models, dict):
+            new_acct = {}
+            for k, v in acct_models.items():
+                if not isinstance(v, dict) or v.get("reset_at", 0) <= now or _matches(k):
+                    if _matches(k):
+                        cleared.append(k)
+                else:
+                    new_acct[k] = v
+            accounts[account_id] = new_acct
+
+        if account_id == "default":
+            new_models = {}
+            for k, v in models.items():
+                if not isinstance(v, dict) or v.get("reset_at", 0) <= now or _matches(k):
+                    if _matches(k) and k not in cleared:
+                        cleared.append(k)
+                else:
+                    new_models[k] = v
+            models = new_models
+
+        if not cleared:
+            return []
+
+        shutil.copy2(path, path + ".bak")
+        fd, tmp = tempfile.mkstemp(prefix=".quota-", dir=parent)
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump({"models": models, "accounts": accounts}, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        return cleared
 
 
 def ensure_agy_workspace():
@@ -2261,7 +2336,25 @@ class ClagyHandler(BaseHTTPRequestHandler):
                     blocked = cached_quota_failure(agy_model)
                 rem_5h = None
                 rem_wk = None
-                if not blocked and usage_probe_enabled:
+                if blocked and usage_probe_enabled:
+                    usage_doc = get_cached_or_probe_usage(
+                        acct["id"], agy_bin, acct.get("home"), ttl_seconds=300
+                    )
+                    exhausted, rem_5h, rem_wk, reset_ep, reset_iso = bucket_status_for_model(usage_doc, agy_model)
+                    fetched_at = float(usage_doc.get("fetched_at") or 0.0) if isinstance(usage_doc, dict) else 0.0
+                    recorded_at = quota_entry_recorded_at(agy_model, acct["id"])
+                    if not exhausted and (rem_5h is not None or rem_wk is not None) and fetched_at > recorded_at:
+                        grp = model_usage_group(agy_model)
+                        try:
+                            cleared = clear_quota_failure(acct["id"], model=agy_model, usage_group=grp)
+                        except Exception:
+                            cleared = []
+                        self.log_message(
+                            "AGY quota cooldown cleared by live usage: account=%s model=%s group=%s 5h=%s weekly=%s cleared=%s",
+                            acct["id"], agy_model, grp, rem_5h, rem_wk, ",".join(cleared) or agy_model,
+                        )
+                        blocked = None
+                elif not blocked and usage_probe_enabled:
                     usage_doc = get_cached_or_probe_usage(
                         acct["id"], agy_bin, acct.get("home"), ttl_seconds=60
                     )
