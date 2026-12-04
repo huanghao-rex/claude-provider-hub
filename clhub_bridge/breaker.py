@@ -1,4 +1,11 @@
-"""Error-classified circuit breaker, atomic store, and Carbon-approved cross-provider fallback chain (P0-3)."""
+"""Error-classified circuit breaker, atomic store, and Carbon-approved cross-provider fallback chain (P0-3).
+
+Formal model: specs/CircuitBreaker.tla (CLOSED / OPEN / HALF_OPEN_READY / HALF_OPEN_PROBING).
+Fixes verified by exhaustive state-space checking:
+  - B1: Single half-open probe lease under file lock (prevents half-open thundering herd)
+  - B2: Failed half-open RETRYABLE probe immediately re-opens breaker
+  - B3: Read-only evaluate() executes under _with_lock() to prevent unlocked corrupt-file race
+"""
 
 from __future__ import annotations
 
@@ -22,6 +29,7 @@ class ErrorKind:
 
 BACKOFF_SCHEDULE_SECONDS = (300, 600, 1200, 1800)  # 5m -> 10m -> 20m -> 30m
 DEFAULT_FAILURE_THRESHOLD = 3
+HALF_OPEN_PROBE_LEASE_SECONDS = 30
 DEEPSEEK_MAX_TOKENS = 128_000
 OLLAMA_MAX_TOKENS = 32_000
 
@@ -41,15 +49,21 @@ def classify_upstream_error(status_code: int, body: str = "") -> str:
 
 
 class CircuitBreaker:
-    """Per-provider sticky cooldown circuit breaker with forensic corrupt-file move-aside."""
+    """Per-provider sticky cooldown circuit breaker with explicit half-open single-probe FSM."""
 
-    def __init__(self, state_path: Optional[str] = None, failure_threshold: int = DEFAULT_FAILURE_THRESHOLD):
+    def __init__(
+        self,
+        state_path: Optional[str] = None,
+        failure_threshold: int = DEFAULT_FAILURE_THRESHOLD,
+        probe_lease_seconds: int = HALF_OPEN_PROBE_LEASE_SECONDS,
+    ):
         self.state_path = os.path.abspath(
             state_path
             or os.environ.get("CLHUB_BREAKER_STATE_FILE")
             or os.path.expanduser("~/.claude-agy/breaker.json")
         )
         self.failure_threshold = max(1, int(failure_threshold))
+        self.probe_lease_seconds = max(1, int(probe_lease_seconds))
 
     def _lock_path(self) -> str:
         return self.state_path + ".lock"
@@ -105,22 +119,52 @@ class CircuitBreaker:
             finally:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
-    def evaluate(self, provider_id: str, now: Optional[float] = None) -> Tuple[bool, int, str]:
-        """Read-only check: returns (allowed, remaining_cooldown_seconds, reason)."""
+    def evaluate(
+        self,
+        provider_id: str,
+        now: Optional[float] = None,
+        *,
+        acquire_probe: bool = False,
+    ) -> Tuple[bool, int, str]:
+        """Check breaker state under lock: returns (allowed, remaining_cooldown_seconds, reason).
+
+        When cooldown has elapsed (HALF_OPEN):
+        - If a single half-open probe lease is already active, returns
+          (False, remaining_lease, 'half-open-probe-in-flight') (TLA+ AtMostOneHalfOpenProbe).
+        - If acquire_probe=True, atomically claims the single half-open probe lease.
+        """
         ts = time.time() if now is None else now
-        doc = self._read_doc()
-        entry = (doc.get("providers") or {}).get(provider_id)
-        if not isinstance(entry, dict):
-            return True, 0, ""
-        cooldown_until = entry.get("cooldown_until", 0)
-        if not isinstance(cooldown_until, (int, float)) or cooldown_until <= 0:
-            # Fail-open on corrupt/missing timestamp
-            return True, 0, ""
-        if ts < cooldown_until:
-            rem = max(1, int(cooldown_until - ts))
-            return False, rem, str(entry.get("reason") or "cooldown")
-        # Cooldown elapsed -> allow single half-open probe
-        return True, 0, "half-open"
+
+        def _op(doc: Dict[str, Any]) -> Tuple[bool, int, str]:
+            providers = doc.setdefault("providers", {})
+            entry = providers.get(provider_id)
+            if not isinstance(entry, dict):
+                return True, 0, ""
+            cooldown_until = entry.get("cooldown_until", 0)
+            if not isinstance(cooldown_until, (int, float)) or cooldown_until <= 0:
+                return True, 0, ""
+            if ts < cooldown_until:
+                rem = max(1, int(cooldown_until - ts))
+                return False, rem, str(entry.get("reason") or "cooldown")
+
+            # Cooldown elapsed -> HALF_OPEN_READY or HALF_OPEN_PROBING
+            probe_until = entry.get("half_open_probe_until", 0)
+            if isinstance(probe_until, (int, float)) and ts < probe_until:
+                rem = max(1, int(probe_until - ts))
+                return False, rem, "half-open-probe-in-flight"
+
+            if acquire_probe:
+                updated = dict(entry)
+                updated["half_open_probe_until"] = ts + self.probe_lease_seconds
+                providers[provider_id] = updated
+                self._write_doc(doc)
+            return True, 0, "half-open"
+
+        return self._with_lock(_op)
+
+    def try_acquire_probe(self, provider_id: str, now: Optional[float] = None) -> Tuple[bool, int, str]:
+        """Atomically evaluate and claim the single half-open probe slot if in HALF_OPEN_READY."""
+        return self.evaluate(provider_id, now=now, acquire_probe=True)
 
     def record_success(self, provider_id: str) -> None:
         def _op(doc: Dict[str, Any]) -> None:
@@ -143,6 +187,8 @@ class CircuitBreaker:
         """Record upstream failure. Returns (tripped_now, cooldown_seconds).
 
         NON_RETRYABLE client errors are ignored and never poison the breaker.
+        Any failure while in HALF_OPEN (cooldown previously tripped and elapsed)
+        immediately re-opens the breaker (TLA+ B2 fix).
         """
         if kind == ErrorKind.NON_RETRYABLE:
             return False, 0
@@ -154,6 +200,13 @@ class CircuitBreaker:
             entry = dict(providers.get(provider_id) or {})
             consecutive = int(entry.get("consecutive") or 0) + 1
             backoff_step = int(entry.get("backoff_step") or 0)
+
+            prev_cooldown_until = entry.get("cooldown_until", 0)
+            was_half_open = (
+                isinstance(prev_cooldown_until, (int, float))
+                and prev_cooldown_until > 0
+                and ts >= prev_cooldown_until
+            )
 
             cooldown = 0
             tripped = False
@@ -169,7 +222,7 @@ class CircuitBreaker:
                 cooldown = 600
                 backoff_step = max(backoff_step, 1)
             else:  # RETRYABLE
-                if consecutive >= self.failure_threshold:
+                if was_half_open or consecutive >= self.failure_threshold:
                     tripped = True
                     cooldown = BACKOFF_SCHEDULE_SECONDS[min(backoff_step, len(BACKOFF_SCHEDULE_SECONDS) - 1)]
                     backoff_step += 1
@@ -180,7 +233,8 @@ class CircuitBreaker:
                 "last_failure": ts,
                 "kind": kind,
                 "reason": reason or kind,
-                "cooldown_until": ts + cooldown if tripped else float(entry.get("cooldown_until") or 0),
+                "cooldown_until": ts + cooldown if tripped else float(prev_cooldown_until or 0),
+                "half_open_probe_until": 0,
             })
             providers[provider_id] = entry
             self._write_doc(doc)
