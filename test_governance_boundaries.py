@@ -1,0 +1,76 @@
+"""Static governance & isolation boundary tests for claude-provider-hub (stdlib unittest)."""
+
+from __future__ import annotations
+
+import ast
+import json
+import pathlib
+import re
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parent
+HOST_CLAUDE_JSON_RE = re.compile(r"""(?:~|\$HOME|expanduser\([^)]*\))/?\.claude\.json""")
+
+
+def _py_non_docstring_strings(path: pathlib.Path) -> list[str]:
+    tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"), filename=str(path))
+    docstring_nodes: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            if (
+                node.body
+                and isinstance(node.body[0], ast.Expr)
+                and isinstance(node.body[0].value, ast.Constant)
+                and isinstance(node.body[0].value.value, str)
+            ):
+                docstring_nodes.add(id(node.body[0].value))
+    out: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstring_nodes:
+            out.append(node.value)
+    return out
+
+
+class TestGovernanceBoundaries(unittest.TestCase):
+    def test_no_host_claude_json_access(self) -> None:
+        for rel in ("bridge.py", "profile_sync.py", "model_sync.py"):
+            path = ROOT / rel
+            if not path.is_file():
+                continue
+            for literal in _py_non_docstring_strings(path):
+                self.assertFalse(
+                    HOST_CLAUDE_JSON_RE.search(literal),
+                    f"{rel} must never touch host ~/.claude.json in executable code: {literal!r}",
+                )
+
+        for rel in ("clhub", "install.sh"):
+            path = ROOT / rel
+            if not path.is_file():
+                continue
+            for idx, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                stripped = line.strip()
+                if stripped.startswith("#"):
+                    continue
+                self.assertFalse(
+                    HOST_CLAUDE_JSON_RE.search(stripped),
+                    f"{rel}:{idx} must never touch host ~/.claude.json: {stripped}",
+                )
+
+    def test_clhub_clears_host_oauth_and_api_env_vars(self) -> None:
+        clhub_text = (ROOT / "clhub").read_text(encoding="utf-8")
+        for var in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN"):
+            self.assertIn(var, clhub_text)
+        self.assertIn("unset ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN", clhub_text)
+
+    def test_providers_json_valid_schema(self) -> None:
+        data = json.loads((ROOT / "providers.json").read_text(encoding="utf-8"))
+        providers = data.get("providers")
+        self.assertIsInstance(providers, list)
+        self.assertGreater(len(providers), 0)
+        for p in providers:
+            self.assertIn("id", p)
+            self.assertIn("protocol", p)
+
+
+if __name__ == "__main__":
+    unittest.main()
