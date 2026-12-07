@@ -229,14 +229,93 @@ def write_cache(manifest: dict, source_url: str, cache_file: Path | None = None)
             os.unlink(tmp_name)
 
 
-def fetch_remote_manifest(url: str, timeout: float = 5.0) -> dict:
+def _parse_raw_github_url(url: str) -> tuple[str, str, str, str] | None:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or parsed.hostname != "raw.githubusercontent.com":
+        return None
+    parts = [seg for seg in parsed.path.split("/") if seg]
+    if len(parts) < 4 or any(seg in (".", "..") for seg in parts):
+        return None
+    owner, repo, ref = parts[0], parts[1], parts[2]
+    file_path = "/".join(parts[3:])
+    if not BRANCH_RE.match(ref):
+        return None
+    return owner, repo, ref, file_path
+
+
+def _fetch_github_manifest_via_gh(
+    owner: str, repo: str, ref: str, file_path: str, timeout: float
+) -> bytes | None:
+    gh_bin = shutil.which("gh")
+    if not gh_bin:
+        return None
+    endpoint = f"repos/{owner}/{repo}/contents/{file_path}?ref={urllib.parse.quote(ref, safe='')}"
+    try:
+        res = subprocess.run(
+            [gh_bin, "api", endpoint, "-H", "Accept: application/vnd.github.raw"],
+            capture_output=True,
+            timeout=max(timeout, 5.0),
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout:
+            return res.stdout[: 256 * 1024]
+    except Exception:
+        pass
+    return None
+
+
+def _fetch_github_manifest_via_git(
+    repo_dir: Path, ref: str, file_path: str, timeout: float
+) -> bytes | None:
+    git_bin = shutil.which("git")
+    if not git_bin or not (repo_dir / ".git").exists() or not BRANCH_RE.match(ref):
+        return None
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    try:
+        fetch = subprocess.run(
+            [git_bin, "-C", str(repo_dir), "fetch", "--quiet", "origin", ref],
+            capture_output=True,
+            timeout=max(timeout, 10.0),
+            env=env,
+            check=False,
+        )
+        if fetch.returncode != 0:
+            return None
+        show = subprocess.run(
+            [git_bin, "-C", str(repo_dir), "show", f"origin/{ref}:{file_path}"],
+            capture_output=True,
+            timeout=5.0,
+            env=env,
+            check=False,
+        )
+        if show.returncode == 0 and show.stdout:
+            return show.stdout[: 256 * 1024]
+    except Exception:
+        pass
+    return None
+
+
+def fetch_remote_manifest(url: str, timeout: float = 5.0, repo_dir: Path | None = REPO_DIR) -> dict:
     safe_url = validate_manifest_url(url)
-    req = urllib.request.Request(
-        safe_url,
-        headers={"User-Agent": f"clhub/{read_local_clhub_version()}"},
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read(256 * 1024)
+    gh_parts = _parse_raw_github_url(safe_url)
+    headers = {"User-Agent": f"clhub/{read_local_clhub_version()}"}
+    if gh_parts is not None:
+        token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(safe_url, headers=headers)
+    raw: bytes | None = None
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(256 * 1024)
+    except urllib.error.HTTPError as err:
+        if gh_parts is not None and err.code in (401, 403, 404):
+            raw = _fetch_github_manifest_via_gh(*gh_parts, timeout=timeout)
+            if raw is None and repo_dir is not None and safe_url == DEFAULT_MANIFEST_URL:
+                raw = _fetch_github_manifest_via_git(repo_dir, gh_parts[2], gh_parts[3], timeout=timeout)
+        if raw is None:
+            raise
     data = json.loads(raw.decode("utf-8"))
     return validate_manifest(data)
 
@@ -266,7 +345,7 @@ def load_manifest(
     fetch_error: str | None = None
     if allow_network and not offline and url:
         try:
-            remote = fetch_remote_manifest(url, timeout=timeout)
+            remote = fetch_remote_manifest(url, timeout=timeout, repo_dir=repo_dir)
             try:
                 write_cache(remote, url, cache_file)
             except OSError:

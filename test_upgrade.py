@@ -205,6 +205,62 @@ class TestManifestCacheAndRemoteFetch(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_private_github_manifest_falls_back_to_gh_and_git(self) -> None:
+        self.assertEqual(
+            upgrade._parse_raw_github_url(upgrade.DEFAULT_MANIFEST_URL),
+            ("huangzigen666", "claude-provider-hub", "main", "compatibility.json"),
+        )
+        self.assertIsNone(
+            upgrade._parse_raw_github_url("https://raw.githubusercontent.com/a/b/main/../secret.json")
+        )
+
+        raw_payload = json.dumps(_sample_manifest()).encode("utf-8")
+        err_404 = upgrade.urllib.error.HTTPError(
+            upgrade.DEFAULT_MANIFEST_URL, 404, "Not Found", hdrs=None, fp=None
+        )
+
+        captured_headers: dict[str, str] = {}
+
+        def fake_urlopen(req, timeout=5.0):
+            captured_headers.update(dict(req.header_items()))
+            raise err_404
+
+        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "test-tok"}, clear=False), mock.patch.object(
+            upgrade.urllib.request, "urlopen", side_effect=fake_urlopen
+        ), mock.patch.object(
+            upgrade, "_fetch_github_manifest_via_gh", return_value=raw_payload
+        ) as gh_mock, mock.patch.object(
+            upgrade, "_fetch_github_manifest_via_git", return_value=None
+        ) as git_mock:
+            m = upgrade.fetch_remote_manifest(upgrade.DEFAULT_MANIFEST_URL)
+            self.assertEqual(m["claude_cli"]["recommended"], "2.1.290")
+            self.assertEqual(captured_headers.get("Authorization"), "Bearer test-tok")
+            gh_mock.assert_called_once()
+            git_mock.assert_not_called()
+
+        with mock.patch.object(
+            upgrade.urllib.request, "urlopen", side_effect=err_404
+        ), mock.patch.object(
+            upgrade, "_fetch_github_manifest_via_gh", return_value=None
+        ), mock.patch.object(
+            upgrade, "_fetch_github_manifest_via_git", return_value=raw_payload
+        ) as git_mock:
+            m2 = upgrade.fetch_remote_manifest(upgrade.DEFAULT_MANIFEST_URL)
+            self.assertEqual(m2["claude_cli"]["recommended"], "2.1.290")
+            git_mock.assert_called_once()
+
+        other_url = "https://raw.githubusercontent.com/other/repo/main/compatibility.json"
+        with mock.patch.object(
+            upgrade.urllib.request, "urlopen", side_effect=err_404
+        ), mock.patch.object(
+            upgrade, "_fetch_github_manifest_via_gh", return_value=None
+        ), mock.patch.object(
+            upgrade, "_fetch_github_manifest_via_git", return_value=raw_payload
+        ) as git_mock:
+            with self.assertRaises(upgrade.urllib.error.HTTPError):
+                upgrade.fetch_remote_manifest(other_url)
+            git_mock.assert_not_called()
+
 
 class TestStartupNoticeAndUpgradeCommands(unittest.TestCase):
     def test_check_notice_warns_on_blocked_even_non_tty_and_respects_disable(self) -> None:
