@@ -150,7 +150,10 @@ class TestAgyModelsSync(unittest.TestCase):
                     },
                     f,
                 )
-            with mock.patch.object(bridge, "PROVIDERS_FILE", providers_path):
+            cache_path = os.path.join(tmp, "models_cache.json")
+            with mock.patch.dict(os.environ, {"CLHUB_MODELS_CACHE_FILE": cache_path}), mock.patch.object(
+                bridge, "PROVIDERS_FILE", providers_path
+            ):
                 self.assertEqual(bridge.resolve_agy_model("custom-partner-pro"), "custom-partner-pro")
                 self.assertEqual(bridge.resolve_agy_model("custom-partner-pro[1m]"), "custom-partner-pro")
                 with self.assertRaises(ValueError):
@@ -163,6 +166,7 @@ class TestBridgeAgyDispatch(unittest.TestCase):
         self.addCleanup(self.tmpdir.cleanup)
 
         self.quota_file = os.path.join(self.tmpdir.name, "quota.json")
+        self.models_cache_file = os.path.join(self.tmpdir.name, "models_cache.json")
         self.log_file = os.path.join(self.tmpdir.name, "agy_invocations.jsonl")
         self.stub_bin = os.path.join(self.tmpdir.name, "fake_agy.py")
 
@@ -179,7 +183,13 @@ class TestBridgeAgyDispatch(unittest.TestCase):
             f.write(stub_code)
         os.chmod(self.stub_bin, os.stat(self.stub_bin).st_mode | stat.S_IXUSR)
 
-        self.env_patch = mock.patch.dict(os.environ, {"CLHUB_AGY_STATE_FILE": self.quota_file})
+        self.env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "CLHUB_AGY_STATE_FILE": self.quota_file,
+                "CLHUB_MODELS_CACHE_FILE": self.models_cache_file,
+            },
+        )
         self.env_patch.start()
         self.addCleanup(self.env_patch.stop)
 

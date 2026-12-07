@@ -262,7 +262,11 @@ print("  <alias> [claude args...]                      # Run directly via alias 
 print("  clhub list [--json]                           # List providers and key status")
 print("  clhub key set <provider>                      # Configure API key for provider")
 print("  clhub check <provider> [--dry-run] [--json]   # Probe or inspect provider configuration")
-print("  clhub sync-models [provider|all]              # Sync live model lists into local cache\n")
+print("  clhub sync-models [provider|all]              # Sync live model lists into local cache")
+print("  clhub compat [--json] [--refresh]             # Check clhub & Claude CLI compatibility")
+print("  clhub upgrade [--dry-run] [--claude-only]     # Upgrade clhub & verified Claude CLI")
+print("  clhub rollback <version>                      # Roll back Claude CLI to a prior version")
+print("  clhub version                                 # Show clhub & Claude CLI versions\n")
 EOF
 }
 
@@ -578,6 +582,10 @@ case "$INVOKED" in
         sync-models) shift; python3 "$DIR/model_sync.py" sync "$@"; exit 0 ;;
         sync-profiles) python3 "$DIR/profile_sync.py" sync-all "$REGISTRY" "$DIR/clhub-statusline.sh"; exit 0 ;;
         update-plugins) python3 "$DIR/profile_sync.py" update-plugins "$REGISTRY" "$DIR/clhub-statusline.sh"; exit 0 ;;
+        compat) shift; python3 "$DIR/upgrade.py" status "$@"; exit $? ;;
+        upgrade) shift; python3 "$DIR/upgrade.py" upgrade "$@"; exit $? ;;
+        rollback) shift; python3 "$DIR/upgrade.py" rollback "$@"; exit $? ;;
+        version) shift; python3 "$DIR/upgrade.py" version "$@"; exit $? ;;
         agy-login)
           shift
           ACC_NAME="${1:-account2}"
@@ -861,6 +869,11 @@ run_claude() {
     exec claude "$@"
   fi
 }
+
+# Non-blocking compatibility & update notice (reads cache locally; refreshes in background)
+if [ "${CLHUB_DISABLE_UPDATE_CHECK:-0}" != "1" ] && [ -f "$DIR/upgrade.py" ]; then
+  python3 "$DIR/upgrade.py" check-notice || true
+fi
 
 # Route by provider / protocol
 if [ "$ID" = "codex" ] && [ "$AUTH_TYPE" = "subscription" ]; then

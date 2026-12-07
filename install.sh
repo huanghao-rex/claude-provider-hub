@@ -7,7 +7,7 @@ BIN_DIR="$HOME/.local/bin"
 
 mkdir -p "$BIN_DIR"
 
-chmod +x "$DIR/clhub" "$DIR/bridge.py" "$DIR/test_hub.py" 2>/dev/null || chmod +x "$DIR/clhub" "$DIR/bridge.py"
+chmod +x "$DIR/clhub" "$DIR/bridge.py" "$DIR/upgrade.py" "$DIR/test_hub.py" 2>/dev/null || chmod +x "$DIR/clhub" "$DIR/bridge.py" "$DIR/upgrade.py"
 
 # Master launcher
 ln -sf "$DIR/clhub" "$BIN_DIR/clhub"
@@ -67,6 +67,8 @@ echo "Quick Commands:"
 echo "  clhub list                           # View all 10+ providers and key status"
 echo "  clhub check <provider>               # Test connectivity to provider"
 echo "  clhub key set <provider>             # Configure provider API key"
+echo "  clhub compat                         # Check clhub & Claude CLI compatibility"
+echo "  clhub upgrade                        # Upgrade clhub & verified Claude CLI"
 echo "  clhub [provider] [claude args...]    # Run with provider (default: agy)"
 echo "  clds -p 'Hello'                      # Direct run DeepSeek via alias"
 echo "  clcd                                 # Direct run Codex / ChatGPT subscription"

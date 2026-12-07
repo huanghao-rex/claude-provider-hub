@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-07",
+  "clhub": {
+    "latest": "1.0.0",
+    "min_supported": "1.0.0",
+    "repo_url": "https://github.com/huangzigen666/claude-provider-hub.git",
+    "branch": "main",
+    "release_url": "https://github.com/huangzigen666/claude-provider-hub/releases",
+    "release_notes": "Initial compatibility manifest and clhub upgrade workflow."
+  },
+  "claude_cli": {
+    "package": "@anthropic-ai/claude-code",
+    "recommended": "2.1.287",
+    "min_supported": "2.1.200",
+    "blocked": [],
+    "blocked_reasons": {}
+  }
+}

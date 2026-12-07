@@ -177,7 +177,34 @@ clhub agy-rotate mode auto
 clhub agy-rotate audit
 ```
 
-### 4. Managing Background Bridge Daemon
+### 4. Compatibility Check & Safe Upgrades (`clhub` + Claude CLI)
+
+`clhub` tracks verified Claude Code CLI versions in `compatibility.json` and pulls official `@anthropic-ai/claude-code` packages directly from npm (never redistributing Anthropic binaries):
+
+```bash
+# Show local clhub and Claude Code CLI versions
+clhub version
+
+# Check compatibility against the manifest (add --refresh to force remote check)
+clhub compat
+clhub compat --json
+
+# Preview or execute coordinated upgrade (clhub + verified Claude CLI)
+clhub upgrade --dry-run
+clhub upgrade
+clhub upgrade --claude-only
+clhub upgrade --clhub-only
+
+# Roll back Claude Code CLI to a prior verified version
+clhub rollback 2.1.287
+```
+
+Optional environment variables:
+- `CLHUB_DISABLE_UPDATE_CHECK=1`: Disable the non-blocking startup update notice.
+- `CLHUB_OFFLINE=1`: Skip remote manifest fetches and use cached/local `compatibility.json`.
+- `CLHUB_COMPAT_URL`: Override the compatibility manifest URL (HTTPS or localhost only).
+
+### 5. Managing Background Bridge Daemon
 
 ```bash
 # Check status

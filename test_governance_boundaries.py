@@ -33,7 +33,7 @@ def _py_non_docstring_strings(path: pathlib.Path) -> list[str]:
 
 class TestGovernanceBoundaries(unittest.TestCase):
     def test_no_host_claude_json_access(self) -> None:
-        for rel in ("bridge.py", "profile_sync.py", "model_sync.py"):
+        for rel in ("bridge.py", "profile_sync.py", "model_sync.py", "upgrade.py"):
             path = ROOT / rel
             if not path.is_file():
                 continue
@@ -70,6 +70,14 @@ class TestGovernanceBoundaries(unittest.TestCase):
         for p in providers:
             self.assertIn("id", p)
             self.assertIn("protocol", p)
+
+    def test_compatibility_manifest_valid_schema(self) -> None:
+        import upgrade
+
+        manifest = upgrade.load_local_manifest(ROOT)
+        self.assertEqual(manifest["claude_cli"]["package"], "@anthropic-ai/claude-code")
+        self.assertTrue(upgrade.parse_semver(manifest["claude_cli"]["recommended"]))
+        self.assertTrue(upgrade.parse_semver(upgrade.read_local_clhub_version(ROOT)))
 
 
 if __name__ == "__main__":
