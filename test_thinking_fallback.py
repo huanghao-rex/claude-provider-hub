@@ -115,8 +115,17 @@ class ThinkingFallback(unittest.TestCase):
         self.stack.enter_context(patch.object(bridge, 'get_or_create_bridge_token', return_value='test-token'))
         self.stack.enter_context(patch.object(bridge, 'get_provider_key', return_value='synthetic-key'))
         self.stack.enter_context(patch.object(bridge, 'get_provider', side_effect=lambda p: self.provider if p == 'deepseek' else None))
+        tmp_dir = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
+        self.stack.enter_context(patch.object(bridge, 'AGY_BIN', str(tmp_dir / 'nonexistent-agy')))
         self.stack.enter_context(patch.object(bridge, 'cached_quota_failure', return_value=bridge.AgyFailure(429, 'synthetic quota')))
-        self.stack.enter_context(patch.dict(bridge.os.environ, {'CLHUB_FALLBACK_PROVIDER': 'deepseek'}))
+        self.stack.enter_context(patch.dict(bridge.os.environ, {
+            'CLHUB_FALLBACK_PROVIDER': 'deepseek',
+            'CLHUB_AGY_USAGE_PROBE': '0',
+            'CLHUB_AGY_STATE_FILE': str(tmp_dir / 'quota.json'),
+            'CLHUB_AGY_USAGE_CACHE': str(tmp_dir / 'agy_usage_cache.json'),
+            'CLHUB_AGY_ACCOUNTS_DIR': str(tmp_dir / 'no-accounts'),
+            'CLHUB_AGY_PREFERRED_FILE': str(tmp_dir / 'no-pref'),
+        }))
         self.server = bridge.ThreadedHTTPServer(('127.0.0.1', 0), bridge.ClagyHandler)
         self.start_server(self.server)
         self.url = 'http://127.0.0.1:%d/v1/messages' % self.server.server_port

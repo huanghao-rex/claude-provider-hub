@@ -5,10 +5,18 @@ import subprocess
 import unittest
 import urllib.request
 
+import upgrade
 from test_api_failures import ApiFailures
 
 
 class AutoMode(ApiFailures):
+    SERVER_SIDE_AUTO_MIN_VERSION = '2.1.337'
+
+    def _uses_server_side_auto_classifier(self):
+        version = upgrade.detect_claude_cli().get('version')
+        self.assertIsNotNone(version, 'Claude CLI version could not be detected')
+        return upgrade.compare_semver(version, self.SERVER_SIDE_AUTO_MIN_VERSION) >= 0
+
     def test_omitted_stream_returns_json(self):
         self.executable('import sys,json\nsys.stdin.read()\nprint(json.dumps({"event":"result","result":{"status":"SUCCESS","response":"<block>no</block>"}}))\n')
         req = urllib.request.Request(self.url, data=json.dumps({
@@ -21,7 +29,7 @@ class AutoMode(ApiFailures):
             self.assertEqual(response.headers.get_content_type(), 'application/json')
             self.assertEqual(json.load(response)['content'][0]['text'], '<block>no</block>')
 
-    def run_auto(self, blocked):
+    def _invoke_auto(self, blocked):
         marker = self.root / 'marker'
         calls = self.root / 'calls'
         command = 'python3 -c \'from pathlib import Path; Path("%s").write_text("OFFLINE_MARKER")\'' % marker
@@ -59,16 +67,35 @@ print(json.dumps({'event':'result','result':{'status':'SUCCESS','response':respo
         messages = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{')]
         init = next(m for m in messages if m.get('subtype') == 'init')
         self.assertEqual(init['permissionMode'], 'auto')
+        return result, calls, marker
+
+    def run_auto(self, blocked):
+        result, calls, marker = self._invoke_auto(blocked)
         self.assertIn('classifier', calls.read_text(), result.stdout[-1500:] + result.stderr[-500:])
         self.assertEqual(marker.exists(), not blocked, result.stdout[-1500:] + result.stderr[-500:])
         return result
 
     def test_auto_allows_only_after_classifier_verdict(self):
+        if self._uses_server_side_auto_classifier():
+            self.skipTest('Claude CLI >= 2.1.337 moved auto mode classifier server-side')
         result = self.run_auto(False)
         self.assertEqual(result.returncode, 0, result.stdout[-1500:] + result.stderr[-500:])
 
     def test_auto_denial_does_not_execute_tool(self):
+        if self._uses_server_side_auto_classifier():
+            self.skipTest('Claude CLI >= 2.1.337 moved auto mode classifier server-side')
         self.run_auto(True)
+
+    def test_auto_mode_fails_closed_without_server_classifier(self):
+        if not self._uses_server_side_auto_classifier():
+            self.skipTest('Claude CLI < 2.1.337 uses client-side auto mode classifier')
+        result, _, marker = self._invoke_auto(False)
+        combined = result.stdout + '\n' + result.stderr
+        self.assertTrue(
+            'auto_mode_unchecked' in combined or 'no_check_in_session' in combined,
+            result.stdout[-1500:] + result.stderr[-500:],
+        )
+        self.assertFalse(marker.exists(), result.stdout[-1500:] + result.stderr[-500:])
 
 
 def load_tests(loader, tests, pattern):
@@ -76,6 +103,7 @@ def load_tests(loader, tests, pattern):
         'test_omitted_stream_returns_json',
         'test_auto_allows_only_after_classifier_verdict',
         'test_auto_denial_does_not_execute_tool',
+        'test_auto_mode_fails_closed_without_server_classifier',
     ))
 
 
