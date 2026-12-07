@@ -462,6 +462,108 @@ class ProfileSyncTests(unittest.TestCase):
                                  input=payload, text=True, capture_output=True, env=env, check=True)
             self.assertIn('[AGY:account2]', res.stdout)
 
+    def test_statusline_shows_agy_quota_and_isolates_3p_cooldown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            agy_cfg = tmp_path / '.claude-agy'
+            agy_cfg.mkdir()
+            acc_dir = tmp_path / 'accounts'
+            (acc_dir / 'account2' / '.gemini' / 'antigravity-cli').mkdir(parents=True)
+
+            quota_path = agy_cfg / 'quota.json'
+            future = time.time() + 7200
+            # Both accounts have 3p (Claude) cooling, while Gemini is healthy
+            quota_path.write_text(json.dumps({
+                'models': {'claude-opus-5-5-high': {'reset_at': future}},
+                'accounts': {
+                    'default': {'claude-opus-5-5-high': {'reset_at': future}},
+                    'account2': {'claude-opus-5-5-high': {'reset_at': future}},
+                },
+            }))
+            (agy_cfg / 'agy_accounts_meta.json').write_text(json.dumps({
+                'version': 1,
+                'accounts': {
+                    'default': {'note': '主号'},
+                    'account2': {'note': '备用号'},
+                },
+            }))
+            (agy_cfg / 'usage-snapshot.json').write_text(json.dumps({
+                'schema_version': 1,
+                'accounts': {
+                    'default': {
+                        'status': 'ok',
+                        'disabled': False,
+                        'fetched_at': time.time(),
+                        'buckets': {
+                            'gemini-5h': {'remaining_fraction': 0.79, 'disabled': False},
+                            'gemini-weekly': {'remaining_fraction': 0.45, 'disabled': False},
+                            '3p-5h': {'remaining_fraction': 1.0, 'disabled': True},
+                            '3p-weekly': {'remaining_fraction': 0.0, 'disabled': False},
+                        },
+                    },
+                    'account2': {
+                        'status': 'ok',
+                        'disabled': False,
+                        'fetched_at': time.time(),
+                        'buckets': {
+                            'gemini-5h': {'remaining_fraction': 1.0, 'disabled': False},
+                            'gemini-weekly': {'remaining_fraction': 1.0, 'disabled': False},
+                            '3p-5h': {'remaining_fraction': 1.0, 'disabled': True},
+                            '3p-weekly': {'remaining_fraction': 0.0, 'disabled': False},
+                        },
+                    },
+                },
+            }))
+
+            env = dict(
+                os.environ,
+                CLAUDE_CONFIG_DIR=str(agy_cfg),
+                CLHUB_AGY_ACCOUNTS_DIR=str(acc_dir),
+                CLHUB_AGY_STATE_FILE=str(quota_path),
+                HOME=tmp,
+            )
+
+            # 1. Gemini model must NOT be falsely marked cooling by 3p cooldown, and must render quota
+            gem_payload = json.dumps({
+                'model': {'id': 'gemini-4-neon-high'},
+                'workspace': {'project_dir': '/tmp/demo-proj'},
+            })
+            r_gem = subprocess.run(
+                ['bash', str(ROOT / 'clhub-statusline.sh')],
+                input=gem_payload, text=True, capture_output=True, env=env, check=True,
+            )
+            self.assertIn('[AGY:default(主号) · 5h 79% wk 45%]', r_gem.stdout)
+            self.assertNotIn('全部冷却', r_gem.stdout)
+
+            # 2. 3p (Claude) model correctly shows all-cooling + 3p weekly 0%
+            p3_payload = json.dumps({
+                'model': {'id': 'claude-opus-5-5-high'},
+                'workspace': {'project_dir': '/tmp/demo-proj'},
+            })
+            r_3p = subprocess.run(
+                ['bash', str(ROOT / 'clhub-statusline.sh')],
+                input=p3_payload, text=True, capture_output=True, env=env, check=True,
+            )
+            self.assertIn('[AGY:全部冷却 (', r_3p.stdout)
+            self.assertIn('wk 0%', r_3p.stdout)
+
+            # 3. Low-watermark rotation hint appears when active account drops below trigger
+            (agy_cfg / 'rotation-rules.json').write_text(json.dumps({
+                'schema_version': 1,
+                'rules': [{
+                    'id': 'gemini-low-watermark',
+                    'enabled': True,
+                    'group': 'gemini',
+                    'trigger_remaining_lte': 50,
+                    'target_remaining_gte': 80,
+                }],
+            }))
+            r_hint = subprocess.run(
+                ['bash', str(ROOT / 'clhub-statusline.sh')],
+                input=gem_payload, text=True, capture_output=True, env=env, check=True,
+            )
+            self.assertIn('建议切→account2', r_hint.stdout)
+
 
 class AgyMultiAccountFailoverTests(unittest.TestCase):
     def test_failover_to_second_account_on_quota_exhaustion(self):
