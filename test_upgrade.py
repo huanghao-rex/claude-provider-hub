@@ -206,17 +206,19 @@ class TestManifestCacheAndRemoteFetch(unittest.TestCase):
             server.server_close()
 
     def test_private_github_manifest_falls_back_to_gh_and_git(self) -> None:
+        gh_url = upgrade.GITHUB_FALLBACK_MANIFEST_URL
         self.assertEqual(
-            upgrade._parse_raw_github_url(upgrade.DEFAULT_MANIFEST_URL),
+            upgrade._parse_raw_github_url(gh_url),
             ("huangzigen666", "claude-provider-hub", "main", "compatibility.json"),
         )
+        self.assertIsNone(upgrade._parse_raw_github_url(upgrade.DEFAULT_MANIFEST_URL))
         self.assertIsNone(
             upgrade._parse_raw_github_url("https://raw.githubusercontent.com/a/b/main/../secret.json")
         )
 
         raw_payload = json.dumps(_sample_manifest()).encode("utf-8")
         err_404 = upgrade.urllib.error.HTTPError(
-            upgrade.DEFAULT_MANIFEST_URL, 404, "Not Found", hdrs=None, fp=None
+            gh_url, 404, "Not Found", hdrs=None, fp=None
         )
 
         captured_headers: dict[str, str] = {}
@@ -232,7 +234,7 @@ class TestManifestCacheAndRemoteFetch(unittest.TestCase):
         ) as gh_mock, mock.patch.object(
             upgrade, "_fetch_github_manifest_via_git", return_value=None
         ) as git_mock:
-            m = upgrade.fetch_remote_manifest(upgrade.DEFAULT_MANIFEST_URL)
+            m = upgrade.fetch_remote_manifest(gh_url)
             self.assertEqual(m["claude_cli"]["recommended"], "2.1.290")
             self.assertEqual(captured_headers.get("Authorization"), "Bearer test-tok")
             gh_mock.assert_called_once()
@@ -245,7 +247,7 @@ class TestManifestCacheAndRemoteFetch(unittest.TestCase):
         ), mock.patch.object(
             upgrade, "_fetch_github_manifest_via_git", return_value=raw_payload
         ) as git_mock:
-            m2 = upgrade.fetch_remote_manifest(upgrade.DEFAULT_MANIFEST_URL)
+            m2 = upgrade.fetch_remote_manifest(gh_url)
             self.assertEqual(m2["claude_cli"]["recommended"], "2.1.290")
             git_mock.assert_called_once()
 
@@ -260,6 +262,48 @@ class TestManifestCacheAndRemoteFetch(unittest.TestCase):
             with self.assertRaises(upgrade.urllib.error.HTTPError):
                 upgrade.fetch_remote_manifest(other_url)
             git_mock.assert_not_called()
+
+    def test_load_manifest_falls_back_from_public_url_to_github_and_npm_registry(self) -> None:
+        sample = upgrade.validate_manifest(_sample_manifest())
+        tried: list[str] = []
+
+        def fake_fetch(url: str, timeout: float = 5.0, repo_dir=None):
+            tried.append(url)
+            if url == upgrade.DEFAULT_MANIFEST_URL:
+                raise RuntimeError("primary unavailable")
+            return sample
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = Path(tmp) / "compat_cache.json"
+            clean_env = {k: v for k, v in os.environ.items() if k != "CLHUB_COMPAT_URL"}
+            with mock.patch.dict(os.environ, clean_env, clear=True), mock.patch.object(
+                upgrade, "fetch_remote_manifest", side_effect=fake_fetch
+            ):
+                m, src, err = upgrade.load_manifest(refresh=True, cache_file=cache_path)
+                self.assertEqual(src, "remote")
+                self.assertIsNone(err)
+                self.assertEqual(m["claude_cli"]["recommended"], "2.1.290")
+                self.assertEqual(
+                    tried,
+                    [upgrade.DEFAULT_MANIFEST_URL, upgrade.GITHUB_FALLBACK_MANIFEST_URL],
+                )
+
+        with mock.patch.dict(
+            os.environ, {"CLHUB_NPM_REGISTRY": "https://registry.npmmirror.com"}, clear=False
+        ), mock.patch.object(upgrade, "_get_default_npm_prefix", return_value=os.path.realpath("/tmp")):
+            cmd = upgrade.build_npm_install_cmd(
+                "@anthropic-ai/claude-code", "2.1.337", {"npm_prefix": "/tmp"}
+            )
+            self.assertIn("--registry", cmd)
+            self.assertIn("https://registry.npmmirror.com", cmd)
+
+        with mock.patch.dict(
+            os.environ, {"CLHUB_NPM_REGISTRY": "http://evil.example"}, clear=False
+        ):
+            with self.assertRaises(ValueError):
+                upgrade.build_npm_install_cmd(
+                    "@anthropic-ai/claude-code", "2.1.337", {"npm_prefix": None}
+                )
 
 
 class TestStartupNoticeAndUpgradeCommands(unittest.TestCase):

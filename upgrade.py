@@ -20,7 +20,8 @@ from pathlib import Path
 REPO_DIR = Path(__file__).resolve().parent
 VERSION_FILE = REPO_DIR / "VERSION"
 LOCAL_MANIFEST_FILE = REPO_DIR / "compatibility.json"
-DEFAULT_MANIFEST_URL = (
+DEFAULT_MANIFEST_URL = "https://www.huanghao.ink/downloads/clhub/compatibility.json"
+GITHUB_FALLBACK_MANIFEST_URL = (
     "https://raw.githubusercontent.com/huangzigen666/claude-provider-hub/main/compatibility.json"
 )
 DEFAULT_CACHE_FILE = Path.home() / ".config" / "clhub" / "compatibility_cache.json"
@@ -155,6 +156,16 @@ def get_manifest_url() -> str:
     if "CLHUB_COMPAT_URL" in os.environ:
         return os.environ["CLHUB_COMPAT_URL"].strip()
     return DEFAULT_MANIFEST_URL
+
+
+def get_manifest_urls() -> list[str]:
+    if "CLHUB_COMPAT_URL" in os.environ:
+        override = os.environ["CLHUB_COMPAT_URL"].strip()
+        return [override] if override else []
+    urls = [DEFAULT_MANIFEST_URL]
+    if GITHUB_FALLBACK_MANIFEST_URL and GITHUB_FALLBACK_MANIFEST_URL not in urls:
+        urls.append(GITHUB_FALLBACK_MANIFEST_URL)
+    return urls
 
 
 def validate_manifest_url(url: str) -> str:
@@ -312,7 +323,11 @@ def fetch_remote_manifest(url: str, timeout: float = 5.0, repo_dir: Path | None 
     except urllib.error.HTTPError as err:
         if gh_parts is not None and err.code in (401, 403, 404):
             raw = _fetch_github_manifest_via_gh(*gh_parts, timeout=timeout)
-            if raw is None and repo_dir is not None and safe_url == DEFAULT_MANIFEST_URL:
+            if (
+                raw is None
+                and repo_dir is not None
+                and safe_url in (DEFAULT_MANIFEST_URL, GITHUB_FALLBACK_MANIFEST_URL)
+            ):
                 raw = _fetch_github_manifest_via_git(repo_dir, gh_parts[2], gh_parts[3], timeout=timeout)
         if raw is None:
             raise
@@ -330,7 +345,7 @@ def load_manifest(
     timeout: float = 5.0,
 ) -> tuple[dict, str, str | None]:
     """Return (manifest, source, fetch_error). source in {'remote', 'cache', 'local'}."""
-    url = get_manifest_url()
+    urls = get_manifest_urls()
     cached_manifest, fetched_at = read_cache(cache_file)
     ttl = get_ttl_seconds()
     cache_fresh = (
@@ -343,16 +358,19 @@ def load_manifest(
         return cached_manifest, "cache", None
 
     fetch_error: str | None = None
-    if allow_network and not offline and url:
-        try:
-            remote = fetch_remote_manifest(url, timeout=timeout, repo_dir=repo_dir)
+    if allow_network and not offline and urls:
+        errors: list[str] = []
+        for url in urls:
             try:
-                write_cache(remote, url, cache_file)
-            except OSError:
-                pass
-            return remote, "remote", None
-        except Exception as err:
-            fetch_error = str(err)
+                remote = fetch_remote_manifest(url, timeout=timeout, repo_dir=repo_dir)
+                try:
+                    write_cache(remote, url, cache_file)
+                except OSError:
+                    pass
+                return remote, "remote", None
+            except Exception as err:
+                errors.append(f"{url}: {err}")
+        fetch_error = "; ".join(errors)
 
     if cached_manifest is not None:
         return cached_manifest, "cache", fetch_error
@@ -478,6 +496,9 @@ def build_npm_install_cmd(package: str, target_version: str, claude_info: dict) 
         default_prefix = _get_default_npm_prefix()
         if not default_prefix or os.path.realpath(detected_prefix) != default_prefix:
             cmd.extend(["--prefix", detected_prefix])
+    registry = os.environ.get("CLHUB_NPM_REGISTRY", "").strip()
+    if registry:
+        cmd.extend(["--registry", validate_manifest_url(registry)])
     cmd.append(f"{package}@{norm}")
     return cmd
 
@@ -587,15 +608,17 @@ def _spawn_background_refresh() -> None:
 def cmd_refresh_cache(args: argparse.Namespace) -> int:
     if os.environ.get("CLHUB_OFFLINE") == "1":
         return 0
-    url = get_manifest_url()
-    if not url:
+    urls = get_manifest_urls()
+    if not urls:
         return 0
-    try:
-        manifest = fetch_remote_manifest(url, timeout=args.timeout)
-        write_cache(manifest, url)
-        return 0
-    except Exception:
-        return 1
+    for url in urls:
+        try:
+            manifest = fetch_remote_manifest(url, timeout=args.timeout)
+            write_cache(manifest, url)
+            return 0
+        except Exception:
+            continue
+    return 1
 
 
 def cmd_check_notice(_args: argparse.Namespace) -> int:
@@ -609,7 +632,7 @@ def cmd_check_notice(_args: argparse.Namespace) -> int:
         or fetched_at is None
         or (time.time() - fetched_at) > ttl
     )
-    if needs_refresh and os.environ.get("CLHUB_OFFLINE") != "1" and get_manifest_url():
+    if needs_refresh and os.environ.get("CLHUB_OFFLINE") != "1" and get_manifest_urls():
         _spawn_background_refresh()
 
     if cached_manifest is not None:

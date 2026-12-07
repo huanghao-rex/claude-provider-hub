@@ -179,7 +179,7 @@ clhub agy-rotate audit
 
 ### 4. Compatibility Check & Safe Upgrades (`clhub` + Claude CLI)
 
-`clhub` tracks verified Claude Code CLI versions in `compatibility.json` and pulls official `@anthropic-ai/claude-code` packages directly from npm (never redistributing Anthropic binaries):
+`clhub` tracks verified Claude Code CLI versions in `compatibility.json` and pulls official `@anthropic-ai/claude-code` packages directly from npm (never redistributing Anthropic binaries). Remote manifest lookup checks `https://www.huanghao.ink/downloads/clhub/compatibility.json` first and automatically falls back to the GitHub raw manifest (`https://raw.githubusercontent.com/huangzigen666/claude-provider-hub/main/compatibility.json`), then to the local cache or bundled `compatibility.json`.
 
 ```bash
 # Show local clhub and Claude Code CLI versions
@@ -203,6 +203,9 @@ Optional environment variables:
 - `CLHUB_DISABLE_UPDATE_CHECK=1`: Disable the non-blocking startup update notice.
 - `CLHUB_OFFLINE=1`: Skip remote manifest fetches and use cached/local `compatibility.json`.
 - `CLHUB_COMPAT_URL`: Override the compatibility manifest URL (HTTPS or localhost only).
+- `CLHUB_NPM_REGISTRY`: Override the npm registry used by `clhub upgrade` / `clhub rollback` (e.g., `https://registry.npmmirror.com`; HTTPS or localhost only).
+
+> **Claude CLI `2.1.337` note**: Upstream Claude CLI `2.1.337` moved the `--permission-mode auto` classifier server-side, so `--permission-mode auto` fails closed over third-party bridges. Use standard interactive prompts or explicit `CLHUB_SKIP_PERMISSIONS=1` for daily use, or run `clhub rollback 2.1.287` if you rely on the client-side auto-mode classifier.
 
 ### 5. Managing Background Bridge Daemon
 
