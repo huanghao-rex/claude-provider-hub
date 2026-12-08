@@ -197,6 +197,7 @@ for line in sys.stdin:
             "keys = [\n"
             "  'CLAUDE_CODE_MAX_CONTEXT_TOKENS',\n"
             "  'CLAUDE_CODE_AUTO_COMPACT_WINDOW',\n"
+            "  'DISABLE_PROMPT_CACHING',\n"
             "  'ANTHROPIC_MODEL',\n"
             "  'ANTHROPIC_DEFAULT_SONNET_MODEL',\n"
             "  'ANTHROPIC_DEFAULT_OPUS_MODEL',\n"
@@ -232,15 +233,50 @@ for line in sys.stdin:
             clhub_copy.chmod(0o700)
 
             env = dict(os.environ, PATH=f"{fake_bin}:{os.environ['PATH']}", HOME=str(self.root), CLHUB_AUTO_SYNC_MODELS="0")
+            env.pop("DISABLE_PROMPT_CACHING", None)
+            env.pop("CLHUB_MODEL", None)
+            env.pop("CLAGY_MODEL", None)
+            env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = "39000"
             res = subprocess.run([str(clhub_copy), "agy"], env=env, capture_output=True, text=True, check=True)
             exported = json.loads(res.stdout)
             self.assertEqual(exported["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "52000")
-            self.assertEqual(exported["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "39000")
-            self.assertEqual(exported["ANTHROPIC_MODEL"], "gemini-4-hydrogen-medium")
+            self.assertIsNone(exported["CLAUDE_CODE_AUTO_COMPACT_WINDOW"])
+            self.assertIsNone(exported["DISABLE_PROMPT_CACHING"])
+            self.assertIsNone(exported["ANTHROPIC_MODEL"])
             self.assertEqual(exported["ANTHROPIC_DEFAULT_SONNET_MODEL"], "gemini-4-carbon-medium")
             self.assertEqual(exported["ANTHROPIC_DEFAULT_OPUS_MODEL"], "gemini-4-hydrogen-high")
             self.assertEqual(exported["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "gemini-3.8-flash-medium")
             self.assertEqual(exported["CLAUDE_CODE_SUBAGENT_MODEL"], "gemini-3.8-flash-high")
+            settings = json.loads((self.root / ".claude-agy" / "settings.json").read_text())
+            self.assertEqual(settings["model"], "gemini-4-hydrogen-medium")
+
+            # --bare ignores settings.json so clhub must fall back to ANTHROPIC_MODEL
+            res_bare = subprocess.run([str(clhub_copy), "agy", "--bare"], env=env, capture_output=True, text=True, check=True)
+            exported_bare = json.loads(res_bare.stdout)
+            self.assertEqual(exported_bare["ANTHROPIC_MODEL"], "gemini-4-hydrogen-medium")
+
+            # Explicit CLHUB_MODEL still overrides via ANTHROPIC_MODEL
+            res_override = subprocess.run(
+                [str(clhub_copy), "agy"],
+                env=dict(env, CLHUB_MODEL="gemini-4-neon-high"),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            exported_override = json.loads(res_override.stdout)
+            self.assertEqual(exported_override["ANTHROPIC_MODEL"], "gemini-4-neon-high")
+
+            # Large-context provider (>=100k compact window) keeps CLAUDE_CODE_AUTO_COMPACT_WINDOW
+            res_ds = subprocess.run(
+                [str(clhub_copy), "deepseek"],
+                env=dict(env, DEEPSEEK_API_KEY="sk-test"),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            exported_ds = json.loads(res_ds.stdout)
+            self.assertEqual(exported_ds["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "750000")
+            self.assertIsNone(exported_ds["DISABLE_PROMPT_CACHING"])
         finally:
             srv.shutdown()
             srv.server_close()

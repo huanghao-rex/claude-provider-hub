@@ -355,9 +355,17 @@ proto = p.get("protocol")
 auth = p.get("auth")
 base_url = (p.get("base_url") or "").rstrip("/")
 default_model = p.get("default_model", "")
-effective_model = os.environ.get("CLHUB_MODEL") or os.environ.get("CLAGY_MODEL") or default_model
 profile_name = p.get("profile", f".claude-{pid}")
 profile_dir = os.path.expanduser(f"~/{profile_name}")
+saved_model = ""
+try:
+    with open(os.path.join(profile_dir, "settings.json"), "r", encoding="utf-8") as sf:
+        sdoc = json.load(sf)
+    if isinstance(sdoc, dict) and isinstance(sdoc.get("model"), str):
+        saved_model = sdoc["model"].strip()
+except Exception:
+    pass
+effective_model = os.environ.get("CLHUB_MODEL") or os.environ.get("CLAGY_MODEL") or saved_model or default_model
 
 # Find key
 key = None
@@ -846,22 +854,70 @@ if [ "$AUTH_TYPE" = "api" ]; then
 fi
 
 # Clean environment
-unset ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_OAUTH_REFRESH_TOKEN CLAUDE_CODE_OAUTH_SCOPES
+unset ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_OAUTH_REFRESH_TOKEN CLAUDE_CODE_OAUTH_SCOPES ANTHROPIC_MODEL
 unset CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY CLAUDE_CODE_USE_ANTHROPIC_AWS
 
 export CLAUDE_CONFIG_DIR="$PROFILE"
 export CLAUDE_CODE_MAX_CONTEXT_TOKENS="$CONTEXT"
+# Claude Code enforces a 100k floor on CLAUDE_CODE_AUTO_COMPACT_WINDOW;
+# smaller contexts rely on CLAUDE_CODE_MAX_CONTEXT_TOKENS directly.
 COMPACT_WINDOW=$(( CONTEXT * 3 / 4 ))
-export CLAUDE_CODE_AUTO_COMPACT_WINDOW="$COMPACT_WINDOW"
+if [ "$COMPACT_WINDOW" -ge 100000 ]; then
+  export CLAUDE_CODE_AUTO_COMPACT_WINDOW="$COMPACT_WINDOW"
+else
+  unset CLAUDE_CODE_AUTO_COMPACT_WINDOW
+fi
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
-export DISABLE_PROMPT_CACHING=1
+
+ensure_profile_default_model() {
+  local fallback_model="$1"
+  [ -z "$fallback_model" ] && return 0
+  python3 - "$PROFILE" "$fallback_model" << 'EOF'
+import fcntl, json, os, shutil, sys, tempfile
+profile_dir, fallback_model = sys.argv[1], sys.argv[2]
+os.makedirs(profile_dir, mode=0o700, exist_ok=True)
+settings_path = os.path.join(profile_dir, "settings.json")
+fd_lock = os.open(settings_path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+with os.fdopen(fd_lock, "w", encoding="utf-8") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+        with open(settings_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            data = {}
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        data = {}
+    current = data.get("model")
+    if isinstance(current, str) and current.strip():
+        print(current.strip())
+    else:
+        data["model"] = fallback_model
+        if os.path.exists(settings_path):
+            shutil.copy2(settings_path, settings_path + ".bak")
+        fd, tmp = tempfile.mkstemp(prefix=".settings-", dir=profile_dir)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, settings_path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        print(fallback_model)
+EOF
+}
 
 # Optional permission skip flag (explicit opt-in only)
 run_claude() {
-  # Current Claude --bare deliberately ignores AUTH_TOKEN/keychain auth.
+  # Current Claude --bare deliberately ignores AUTH_TOKEN/keychain auth and settings.json.
   for arg in "$@"; do
     if [ "$arg" = "--bare" ]; then
       export ANTHROPIC_API_KEY="$ANTHROPIC_AUTH_TOKEN"
+      if [ -z "${ANTHROPIC_MODEL:-}" ] && [ -n "${BARE_FALLBACK_MODEL:-}" ]; then
+        export ANTHROPIC_MODEL="$BARE_FALLBACK_MODEL"
+      fi
       break
     fi
   done
@@ -876,6 +932,8 @@ run_claude() {
 if [ "${CLHUB_DISABLE_UPDATE_CHECK:-0}" != "1" ] && [ -f "$DIR/upgrade.py" ]; then
   python3 "$DIR/upgrade.py" check-notice || true
 fi
+
+EXPLICIT_MODEL="${CLHUB_MODEL:-${CLAGY_MODEL:-}}"
 
 # Route by provider / protocol
 if [ "$ID" = "codex" ] && [ "$AUTH_TYPE" = "subscription" ]; then
@@ -908,37 +966,48 @@ elif [ "$PROTOCOL" = "local-process" ]; then
   FAST_MODEL="${CLHUB_AGY_FAST_MODEL:-gemini-3.8-flash-high}"
   HAIKU_MODEL="${CLHUB_AGY_HAIKU_MODEL:-gemini-3.8-flash-medium}"
   SUBAGENT_MODEL="${CLHUB_SUBAGENT_MODEL:-$FAST_MODEL}"
+  PROFILE_MODEL=$(ensure_profile_default_model "$MAIN_MODEL" 2>/dev/null || echo "$MAIN_MODEL")
+  BARE_FALLBACK_MODEL="${EXPLICIT_MODEL:-$PROFILE_MODEL}"
   export ANTHROPIC_BASE_URL="http://127.0.0.1:$BRIDGE_PORT"
   export ANTHROPIC_AUTH_TOKEN="${BRIDGE_TOKEN:-clhub-local-auth}"
   export ANTHROPIC_DEFAULT_SONNET_MODEL="$SONNET_MODEL"
   export ANTHROPIC_DEFAULT_OPUS_MODEL="$OPUS_MODEL"
   export ANTHROPIC_DEFAULT_HAIKU_MODEL="$HAIKU_MODEL"
   export CLAUDE_CODE_SUBAGENT_MODEL="$SUBAGENT_MODEL"
-  USER_MODEL="${CLHUB_MODEL:-${CLAGY_MODEL:-$MAIN_MODEL}}"
-  export ANTHROPIC_MODEL="$USER_MODEL"
+  if [ -n "$EXPLICIT_MODEL" ]; then
+    export ANTHROPIC_MODEL="$EXPLICIT_MODEL"
+  fi
   run_claude "$@"
 elif [ "$PROTOCOL" = "anthropic" ]; then
   # Native Anthropic-compatible HTTPS endpoints (DeepSeek, z.ai, Kimi, MiniMax, Ollama)
-  MODEL="${CLHUB_MODEL:-${CLAGY_MODEL:-$DEFAULT_MODEL}}"
+  PROFILE_MODEL=$(ensure_profile_default_model "$DEFAULT_MODEL" 2>/dev/null || echo "$DEFAULT_MODEL")
+  MODEL="${EXPLICIT_MODEL:-$PROFILE_MODEL}"
+  BARE_FALLBACK_MODEL="$MODEL"
   export ANTHROPIC_BASE_URL="$BASE_URL"
   export ANTHROPIC_AUTH_TOKEN="${API_KEY:-ollama-local-key}"
-  export ANTHROPIC_MODEL="$MODEL"
   export ANTHROPIC_DEFAULT_OPUS_MODEL="$MODEL"
   export ANTHROPIC_DEFAULT_SONNET_MODEL="$MODEL"
   export ANTHROPIC_DEFAULT_HAIKU_MODEL="$MODEL"
   export CLAUDE_CODE_SUBAGENT_MODEL="$MODEL"
+  if [ -n "$EXPLICIT_MODEL" ]; then
+    export ANTHROPIC_MODEL="$EXPLICIT_MODEL"
+  fi
   run_claude "$@"
 elif [ "$PROTOCOL" = "openai-chat" ]; then
   # OpenAI Chat-compatible endpoints translated via local bridge (Qwen, Grok, MiMo)
   ensure_bridge
-  MODEL="${CLHUB_MODEL:-${CLAGY_MODEL:-$DEFAULT_MODEL}}"
+  PROFILE_MODEL=$(ensure_profile_default_model "$DEFAULT_MODEL" 2>/dev/null || echo "$DEFAULT_MODEL")
+  MODEL="${EXPLICIT_MODEL:-$PROFILE_MODEL}"
+  BARE_FALLBACK_MODEL="$MODEL"
   export ANTHROPIC_BASE_URL="http://127.0.0.1:$BRIDGE_PORT/providers/$ID"
   export ANTHROPIC_AUTH_TOKEN="$API_KEY"
-  export ANTHROPIC_MODEL="$MODEL"
   export ANTHROPIC_DEFAULT_OPUS_MODEL="$MODEL"
   export ANTHROPIC_DEFAULT_SONNET_MODEL="$MODEL"
   export ANTHROPIC_DEFAULT_HAIKU_MODEL="$MODEL"
   export CLAUDE_CODE_SUBAGENT_MODEL="$MODEL"
+  if [ -n "$EXPLICIT_MODEL" ]; then
+    export ANTHROPIC_MODEL="$EXPLICIT_MODEL"
+  fi
   run_claude "$@"
 else
   echo "clhub error: unsupported protocol '$PROTOCOL' for provider '$ID'" >&2
