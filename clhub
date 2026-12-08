@@ -266,6 +266,7 @@ print("  clhub sync-models [provider|all]              # Sync live model lists i
 print("  clhub compat [--json] [--refresh]             # Check clhub & Claude CLI compatibility")
 print("  clhub upgrade [--dry-run] [--claude-only]     # Upgrade clhub & verified Claude CLI")
 print("  clhub rollback <version>                      # Roll back Claude CLI to a prior version")
+print("  clhub snapshot <create|list|show|restore>     # Snapshot & roll back isolated configs")
 print("  clhub auto-update <install|status|run|uninstall> # Daily Claude CLI auto-update with rollback")
 print("  clhub version                                 # Show clhub & Claude CLI versions\n")
 EOF
@@ -594,6 +595,7 @@ case "$INVOKED" in
         compat) shift; python3 "$DIR/upgrade.py" status "$@"; exit $? ;;
         upgrade) shift; python3 "$DIR/upgrade.py" upgrade "$@"; exit $? ;;
         rollback) shift; python3 "$DIR/upgrade.py" rollback "$@"; exit $? ;;
+        snapshot) shift; python3 "$DIR/config_snapshot.py" "$@"; exit $? ;;
         auto-update) shift; python3 "$DIR/upgrade.py" auto-update "$@"; exit $? ;;
         version) shift; python3 "$DIR/upgrade.py" version "$@"; exit $? ;;
         agy-login)

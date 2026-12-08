@@ -853,6 +853,25 @@ def _verify_after_upgrade(expected_claude: str | None, repo_dir: Path = REPO_DIR
     return ok, checks
 
 
+def _create_pre_upgrade_snapshot(
+    label: str,
+    claude_version: str | None = None,
+    repo_dir: Path = REPO_DIR,
+) -> str | None:
+    try:
+        import config_snapshot
+
+        snap = config_snapshot.create_snapshot(
+            label=label,
+            repo_dir=repo_dir,
+            claude_cli_version=claude_version,
+        )
+        return str(snap.get("id") or "") or None
+    except Exception as err:
+        print(f"Warning: failed to create {label} config snapshot ({err}).", file=sys.stderr)
+        return None
+
+
 def cmd_upgrade(args: argparse.Namespace) -> int:
     if args.clhub_only and args.claude_only:
         print("clhub upgrade error: --clhub-only and --claude-only are mutually exclusive.", file=sys.stderr)
@@ -866,6 +885,16 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
     print(f"Manifest loaded from {source} (updated {manifest.get('updated_at', 'unknown')}).")
     if fetch_error:
         print(f"Warning: remote manifest fetch failed ({fetch_error}); using {source} manifest.", file=sys.stderr)
+
+    snapshot_id: str | None = None
+    if not getattr(args, "no_snapshot", False):
+        if args.dry_run:
+            print("[dry-run] create config snapshot (label=pre-upgrade)")
+        else:
+            cur_claude = detect_claude_cli(fast=True).get("version")
+            snapshot_id = _create_pre_upgrade_snapshot("pre-upgrade", cur_claude)
+            if snapshot_id:
+                print(f"Saved pre-upgrade config snapshot: {snapshot_id} (restore: clhub snapshot restore {snapshot_id})")
 
     if not args.claude_only:
         ok_repo, repo_msgs = _upgrade_clhub_repo(manifest, dry_run=args.dry_run)
@@ -962,6 +991,8 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
                     f"(or: npm install -g {manifest['claude_cli']['package']}@{previous_version})",
                     file=sys.stderr,
                 )
+            if snapshot_id:
+                print(f"Restore config snapshot with: clhub snapshot restore {snapshot_id}", file=sys.stderr)
             return 1
 
     return 0
@@ -996,6 +1027,7 @@ def cmd_rollback(args: argparse.Namespace) -> int:
         version=args.version,
         force=args.force,
         no_verify=args.no_verify,
+        no_snapshot=getattr(args, "no_snapshot", False),
     )
     return cmd_upgrade(upgrade_args)
 
@@ -1339,6 +1371,7 @@ def run_auto_update(
 
         install_cmd = build_npm_install_cmd(package, latest_version, claude_info)
         if dry_run:
+            print(f"[{ts}] [dry-run] create config snapshot (label=pre-auto-update)")
             print(f"[{ts}] [dry-run] install: {' '.join(install_cmd)}")
             if not skip_tests:
                 print(f"[{ts}] [dry-run] self-check: {', '.join(CORE_REGRESSION_TESTS)}")
@@ -1350,6 +1383,10 @@ def run_auto_update(
                 "installed_version": previous_version,
                 "latest_npm_version": latest_version,
             }
+
+        snap_id = _create_pre_upgrade_snapshot("pre-auto-update", previous_version, repo_dir=repo_dir)
+        if snap_id:
+            print(f"[{ts}] clhub auto-update: saved pre-auto-update config snapshot {snap_id}.")
 
         print(f"[{ts}] clhub auto-update: upgrading {package} {previous_version or 'none'} -> {latest_version}...")
         install_res = subprocess.run(install_cmd, capture_output=True, text=True, check=False)
@@ -1699,6 +1736,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_upgrade.add_argument("--version", help="Explicit Claude Code CLI version to install")
     p_upgrade.add_argument("--force", action="store_true", help="Reinstall even if already at target or blocked")
     p_upgrade.add_argument("--no-verify", action="store_true", help="Skip post-upgrade self-check")
+    p_upgrade.add_argument("--no-snapshot", action="store_true", help="Skip automatic pre-upgrade config snapshot")
     p_upgrade.set_defaults(func=cmd_upgrade)
 
     p_rollback = sub.add_parser("rollback", help="Roll back Claude Code CLI to a specific version")
@@ -1706,6 +1744,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rollback.add_argument("--dry-run", action="store_true")
     p_rollback.add_argument("--force", action="store_true")
     p_rollback.add_argument("--no-verify", action="store_true")
+    p_rollback.add_argument("--no-snapshot", action="store_true")
     p_rollback.set_defaults(func=cmd_rollback)
 
     p_auto = sub.add_parser("auto-update", help="Manage daily Claude CLI auto-update with self-check and rollback")

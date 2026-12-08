@@ -458,7 +458,8 @@ class TestAutoUpdate(unittest.TestCase):
                 calls.append(list(cmd))
                 return subprocess.CompletedProcess(cmd, 0, stdout="installed", stderr="")
 
-            env = {"CLHUB_OFFLINE": "1"}
+            snap_dir = Path(tmp) / "snapshots"
+            env = {"CLHUB_OFFLINE": "1", "CLHUB_SNAPSHOT_DIR": str(snap_dir)}
             with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(
                 upgrade, "detect_claude_cli", return_value=self._fake_claude("2.1.337")
             ), mock.patch.object(
@@ -485,6 +486,7 @@ class TestAutoUpdate(unittest.TestCase):
             saved = upgrade.read_auto_update_state(state_file)
             self.assertEqual(saved["last_outcome"], "upgraded")
             self.assertEqual(saved["installed_version"], "2.1.338")
+            self.assertTrue(any(p.is_dir() and "pre-auto-update" in p.name for p in snap_dir.iterdir()))
 
     def test_auto_update_rolls_back_on_test_failure_and_skips_next_run(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -502,7 +504,7 @@ class TestAutoUpdate(unittest.TestCase):
                 installed_ver[0] = target
                 return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
 
-            env = {"CLHUB_OFFLINE": "1"}
+            env = {"CLHUB_OFFLINE": "1", "CLHUB_SNAPSHOT_DIR": str(Path(tmp) / "snapshots")}
             with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(
                 upgrade, "detect_claude_cli", side_effect=lambda **_kw: self._fake_claude(installed_ver[0])
             ), mock.patch.object(

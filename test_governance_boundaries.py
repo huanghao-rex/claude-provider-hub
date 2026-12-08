@@ -33,7 +33,7 @@ def _py_non_docstring_strings(path: pathlib.Path) -> list[str]:
 
 class TestGovernanceBoundaries(unittest.TestCase):
     def test_no_host_claude_json_access(self) -> None:
-        for rel in ("bridge.py", "profile_sync.py", "model_sync.py", "upgrade.py", "package_release.py"):
+        for rel in ("bridge.py", "profile_sync.py", "model_sync.py", "upgrade.py", "package_release.py", "config_snapshot.py"):
             path = ROOT / rel
             if not path.is_file():
                 continue
@@ -78,6 +78,15 @@ class TestGovernanceBoundaries(unittest.TestCase):
         self.assertEqual(manifest["claude_cli"]["package"], "@anthropic-ai/claude-code")
         self.assertTrue(upgrade.parse_semver(manifest["claude_cli"]["recommended"]))
         self.assertTrue(upgrade.parse_semver(upgrade.read_local_clhub_version(ROOT)))
+
+    def test_config_snapshot_never_allowlists_secrets(self) -> None:
+        import config_snapshot
+
+        combined = set(config_snapshot.CONFIG_ALLOWLIST) | set(config_snapshot.PROFILE_ALLOWLIST)
+        for forbidden in (".claude.json", "bridge_token", "keys"):
+            self.assertNotIn(forbidden, combined)
+        for item in combined:
+            self.assertFalse(item.endswith((".key", ".token")), f"Secret-like filename allowlisted: {item}")
 
 
 if __name__ == "__main__":
