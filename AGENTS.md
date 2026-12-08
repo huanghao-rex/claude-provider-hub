@@ -1,12 +1,38 @@
-# claude-provider-hub (`clhub`)
+# claude-provider-hub (`clhub`) · L1 项目地图
 
 遵循 `/Users/huanghao/governance/constitutions/REX-PRODUCER-001.md` 与 `/Users/huanghao/governance/policies/GOV-AI-001-independent-verification.md`。
 
+- **定位**：面向 Claude Code CLI 的零依赖、本地优先多 Provider 启动器与协议桥（Python 3.8+ stdlib + Shell）。
+- **版本与兼容真源**：`VERSION`、`compatibility.json`、`providers.json`。
+
 ## 不可自动化替代的边界
+
 - 入口：`clhub`（多 Provider 启动器，含 `clagy` 等别名）+ `bridge.py`（本地回环 `127.0.0.1:58488`）。
-- 严禁读取、保存或外发 Google / Claude 账号私有 token 或凭据；配置隔离至对应 `~/.claude-*` profile（静态边界由 `test_governance_boundaries.py` 执法）。
+- 严禁读取、保存或外发 Google / Claude 账号私有 token 或凭据；配置隔离至对应 `~/.claude-*` profile，严禁触碰宿主 `~/.claude.json`（静态边界由 `test_governance_boundaries.py` 执法）。
+
+## 源码与目录拓扑
+
+| 路径 | 职责边界 | 核心文件 |
+|---|---|---|
+| 根目录启动与运维 | CLI 入口、安装卸载、自升级、模型与 Profile 同步、状态栏 | `clhub`（`clagy -> clhub`）、`install.sh`、`uninstall.sh`、`upgrade.py`、`model_sync.py`、`profile_sync.py`、`clhub-statusline.sh`、`agy-account-statusline.sh` |
+| `bridge.py` + `clhub_bridge/` | 本地回环协议桥与核心模块：AGY 多账号/轮换/额度探针、熔断器与跨 Provider 回退、场景路由、SSE 遥测、工具参数 JSON 修复、协议转换 | `bridge.py`、`clhub_bridge/agy_accounts.py`、`agy_rotation.py`、`agy_usage.py`、`breaker.py`、`router.py`、`telemetry.py`、`tool_args.py`、`transformers.py` |
+| `specs/` | 熔断器状态机 TLA+ 形式化规约 | `CircuitBreaker.tla`、`CircuitBreaker.cfg` |
+| 根目录配置与测试 | Provider 清单、兼容矩阵、治理边界与单元回归测试 | `providers.json`、`compatibility.json`、`VERSION`、`test_governance_boundaries.py` 及各模块 `test_*.py`（`test_clagy.py -> test_hub.py`） |
 
 ## 验收命令
+
 ```bash
+# 静态治理与隔离边界检查（隔离沙箱内可直接运行）
 python3 -m unittest test_governance_boundaries.py
+
+# 无端口绑定核心单测（隔离沙箱内可直接运行）
+python3 -m unittest test_governance_boundaries test_agy_accounts test_agy_rotation test_breaker_fsm test_model_sync
+
+# 全量单元测试（含 127.0.0.1 回环桥与 ~/.config/clhub，需宿主机环境）
+python3 -m unittest discover -s . -p 'test_*.py'
+
+# 端到端联调脚本（依赖真实本地桥与 Claude CLI，需宿主机环境）
+python3 test_hub.py
 ```
+
+- 地图维护：增删核心入口、模块或配置真源时同步更新本文件；`CLAUDE.md` 保持指向 `AGENTS.md` 的软链，不另建副本。
