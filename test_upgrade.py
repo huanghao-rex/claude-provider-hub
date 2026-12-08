@@ -178,7 +178,10 @@ class TestManifestCacheAndRemoteFetch(unittest.TestCase):
             def log_message(self, _fmt: str, *_args: object) -> None:
                 return
 
-        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        try:
+            server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        except PermissionError:
+            self.skipTest("loopback socket bind not permitted in sandbox")
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -366,11 +369,30 @@ class TestStartupNoticeAndUpgradeCommands(unittest.TestCase):
                 self.assertIn("is blocked", err_buf.getvalue())
 
                 out_buf = io.StringIO()
-                with redirect_stdout(out_buf):
+                err_dry = io.StringIO()
+                with mock.patch.object(upgrade.shutil, "which", return_value=None), redirect_stdout(out_buf), redirect_stderr(err_dry):
                     rc_dry = upgrade.main(["upgrade", "--offline", "--claude-only", "--dry-run"])
                 self.assertEqual(rc_dry, 0)
                 self.assertIn("@anthropic-ai/claude-code@2.1.290", out_buf.getvalue())
                 self.assertIn("clhub rollback 2.1.287", out_buf.getvalue())
+                self.assertIn("npm not found in PATH", err_dry.getvalue())
+
+    def test_non_git_install_upgrade_guidance(self) -> None:
+        manifest = upgrade.validate_manifest(_sample_manifest())
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg_dir = Path(tmp)
+            (pkg_dir / "VERSION").write_text("0.4.1\n", encoding="utf-8")
+            ok_old, msgs_old = upgrade._upgrade_clhub_repo(manifest, dry_run=False, repo_dir=pkg_dir)
+            self.assertTrue(ok_old)
+            joined = "\n".join(msgs_old)
+            self.assertIn("v1.1.0", joined)
+            self.assertIn("./install.sh", joined)
+            self.assertIn("Test release", joined)
+
+            (pkg_dir / "VERSION").write_text("1.1.0\n", encoding="utf-8")
+            ok_cur, msgs_cur = upgrade._upgrade_clhub_repo(manifest, dry_run=False, repo_dir=pkg_dir)
+            self.assertTrue(ok_cur)
+            self.assertIn("already up to date", "\n".join(msgs_cur))
 
     def test_clhub_cli_subcommands_end_to_end(self) -> None:
         clhub_bin = str(ROOT / "clhub")

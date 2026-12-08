@@ -748,8 +748,11 @@ def _upgrade_clhub_repo(manifest: dict, dry_run: bool, repo_dir: Path = REPO_DIR
             release_url = manifest["clhub"].get("release_url") or manifest["clhub"].get("repo_url", "")
             messages.append(
                 f"Non-git installation detected (current clhub {current}, latest {latest}). "
-                f"Download the latest clhub package from {release_url} and run ./install.sh."
+                f"Download clhub v{latest} from {release_url}, extract it, and run ./install.sh."
             )
+            notes = manifest["clhub"].get("release_notes", "").strip()
+            if notes:
+                messages.append(f"Release notes (v{latest}): {notes}")
         else:
             messages.append(f"clhub {current} is already up to date (non-git installation).")
         return True, messages
@@ -907,7 +910,8 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         if previous_version == target_version and not args.force:
             print(f"Claude Code CLI is already at verified version {target_version}.")
         elif method in ("npm", "missing"):
-            if not shutil.which("npm"):
+            npm_available = bool(shutil.which("npm"))
+            if not npm_available and not args.dry_run:
                 print(
                     "clhub upgrade error: npm not found in PATH. Install Node.js/npm first, "
                     f"then run: npm install -g {cc['package']}@{target_version}",
@@ -916,6 +920,11 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
                 return 1
             cmd = build_npm_install_cmd(cc["package"], target_version, claude_info)
             if args.dry_run:
+                if not npm_available:
+                    print(
+                        "Warning: npm not found in PATH; install Node.js/npm before running without --dry-run.",
+                        file=sys.stderr,
+                    )
                 print(f"[dry-run] {' '.join(cmd)}")
                 if previous_version:
                     print(f"[dry-run] rollback command if needed: clhub rollback {previous_version}")

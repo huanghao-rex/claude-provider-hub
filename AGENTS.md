@@ -14,7 +14,7 @@
 
 | 路径 | 职责边界 | 核心文件 |
 |---|---|---|
-| 根目录启动与运维 | CLI 入口、安装卸载、自升级、模型与 Profile 同步、状态栏 | `clhub`（`clagy -> clhub`）、`install.sh`、`uninstall.sh`、`upgrade.py`、`model_sync.py`、`profile_sync.py`、`clhub-statusline.sh`、`agy-account-statusline.sh` |
+| 根目录启动与运维 | CLI 入口、安装卸载、自升级、白名单发版打包、模型与 Profile 同步、状态栏 | `clhub`（`clagy -> clhub`）、`install.sh`、`uninstall.sh`、`upgrade.py`、`package_release.py`、`model_sync.py`、`profile_sync.py`、`clhub-statusline.sh`、`agy-account-statusline.sh` |
 | `bridge.py` + `clhub_bridge/` | 本地回环协议桥与核心模块：AGY 多账号/轮换/额度探针、熔断器与跨 Provider 回退、场景路由、SSE 遥测、工具参数 JSON 修复、协议转换 | `bridge.py`、`clhub_bridge/agy_accounts.py`、`agy_rotation.py`、`agy_usage.py`、`breaker.py`、`router.py`、`telemetry.py`、`tool_args.py`、`transformers.py` |
 | `specs/` | 熔断器状态机 TLA+ 形式化规约 | `CircuitBreaker.tla`、`CircuitBreaker.cfg` |
 | 根目录配置与测试 | Provider 清单、兼容矩阵、治理边界与单元回归测试 | `providers.json`、`compatibility.json`、`VERSION`、`test_governance_boundaries.py` 及各模块 `test_*.py`（`test_clagy.py -> test_hub.py`） |
@@ -26,7 +26,10 @@
 python3 -m unittest test_governance_boundaries.py
 
 # 无端口绑定核心单测（隔离沙箱内可直接运行）
-python3 -m unittest test_governance_boundaries test_agy_accounts test_agy_rotation test_breaker_fsm test_model_sync
+python3 -m unittest test_governance_boundaries test_agy_accounts test_agy_rotation test_breaker_fsm test_model_sync test_upgrade test_package_release
+
+# 离线白名单打包与隔离安装冒烟校验（产物输出至 dist/v<VERSION>/）
+python3 package_release.py
 
 # 全量单元测试（含 127.0.0.1 回环桥与 ~/.config/clhub，需宿主机环境）
 python3 -m unittest discover -s . -p 'test_*.py'
