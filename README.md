@@ -230,9 +230,30 @@ clhub auto-update uninstall
 ```
 
 How it protects your environment:
+- Creates a non-credential `pre-auto-update` configuration snapshot before making changes.
 - Checks `compatibility.json` blocked list and active bridge requests before touching Claude CLI (defers if sessions are active).
 - Upgrades via npm, then runs `clhub`'s offline core regression suite (`test_governance_boundaries`, `test_cli_transport`, `test_thinking_fallback`, `test_auto_mode`, `test_v03_p0`).
 - If any check fails, automatically rolls back to the previous Claude CLI version, records the failed version so future runs skip it (until `--force` or a newer version releases), writes logs to `~/Library/Logs/clhub-auto-update.log`, and sends a macOS notification.
+
+#### Configuration Snapshots & Rollback (Non-Credential)
+
+`clhub` automatically snapshots non-credential config (`~/.config/clhub/` caches/state and isolated `~/.claude-<provider>/settings.json`, `preferred_account`, `rotation-rules.json`) before `clhub upgrade` and `clhub auto-update run`. It never touches host `~/.claude.json`, API keys, or OAuth/bridge tokens, enforces `0700`/`0600` permissions, and verifies SHA-256 checksums before restoring:
+
+```bash
+# Create a manual snapshot
+clhub snapshot create --label before-model-change
+
+# List or inspect snapshots
+clhub snapshot list
+clhub snapshot show latest
+
+# Preview or restore a snapshot (automatically creates a pre-restore safety backup)
+clhub snapshot restore latest --dry-run
+clhub snapshot restore <snapshot_id>
+
+# Delete an obsolete snapshot
+clhub snapshot delete <snapshot_id>
+```
 
 ### 5. Managing Background Bridge Daemon
 
