@@ -207,6 +207,33 @@ Optional environment variables:
 
 > **Claude CLI `2.1.337` note**: Upstream Claude CLI `2.1.337` moved the `--permission-mode auto` classifier server-side, so `--permission-mode auto` fails closed over third-party bridges. Use standard interactive prompts or explicit `CLHUB_SKIP_PERMISSIONS=1` for daily use, or run `clhub rollback 2.1.287` if you rely on the client-side auto-mode classifier.
 
+#### Automated Daily Claude CLI Updates with Rollback (macOS `launchd`)
+
+To track upstream `@anthropic-ai/claude-code` automatically without breaking `clhub`:
+
+```bash
+# Install and enable the daily LaunchAgent (default: 04:15 local time)
+clhub auto-update install
+
+# Customize schedule (e.g., 05:30 daily)
+clhub auto-update install --hour 5 --minute 30
+
+# Inspect schedule, last check result, and skipped failed versions
+clhub auto-update status
+
+# Run an immediate check (or dry-run)
+clhub auto-update run --dry-run
+clhub auto-update run
+
+# Disable and remove the LaunchAgent
+clhub auto-update uninstall
+```
+
+How it protects your environment:
+- Checks `compatibility.json` blocked list and active bridge requests before touching Claude CLI (defers if sessions are active).
+- Upgrades via npm, then runs `clhub`'s offline core regression suite (`test_governance_boundaries`, `test_cli_transport`, `test_thinking_fallback`, `test_auto_mode`, `test_v03_p0`).
+- If any check fails, automatically rolls back to the previous Claude CLI version, records the failed version so future runs skip it (until `--force` or a newer version releases), writes logs to `~/Library/Logs/clhub-auto-update.log`, and sends a macOS notification.
+
 ### 5. Managing Background Bridge Daemon
 
 ```bash

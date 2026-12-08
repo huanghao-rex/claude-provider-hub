@@ -4,8 +4,11 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
+import fcntl
 import json
 import os
+import plistlib
 import re
 import shutil
 import subprocess
@@ -27,6 +30,22 @@ GITHUB_FALLBACK_MANIFEST_URL = (
 DEFAULT_CACHE_FILE = Path.home() / ".config" / "clhub" / "compatibility_cache.json"
 DEFAULT_TTL_SECONDS = 24 * 3600
 ALLOWED_CLAUDE_PACKAGES = {"@anthropic-ai/claude-code"}
+
+AUTO_UPDATE_LABEL = "com.clhub.auto-update"
+DEFAULT_AUTO_UPDATE_STATE_FILE = Path.home() / ".config" / "clhub" / "auto_update_state.json"
+DEFAULT_AUTO_UPDATE_LOCK_FILE = Path.home() / ".config" / "clhub" / "auto_update.lock"
+DEFAULT_AUTO_UPDATE_LOG_FILE = Path.home() / "Library" / "Logs" / "clhub-auto-update.log"
+DEFAULT_LAUNCH_AGENT_PLIST = Path.home() / "Library" / "LaunchAgents" / f"{AUTO_UPDATE_LABEL}.plist"
+DEFAULT_AUTO_UPDATE_HOUR = 4
+DEFAULT_AUTO_UPDATE_MINUTE = 15
+DEFAULT_BRIDGE_PORT = 58488
+CORE_REGRESSION_TESTS = (
+    "test_governance_boundaries",
+    "test_cli_transport",
+    "test_thinking_fallback",
+    "test_auto_mode",
+    "test_v03_p0",
+)
 
 SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$")
 VERSION_IN_OUTPUT_RE = re.compile(r"\b(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b")
@@ -972,6 +991,675 @@ def cmd_rollback(args: argparse.Namespace) -> int:
     return cmd_upgrade(upgrade_args)
 
 
+def _now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def get_auto_update_state_file() -> Path:
+    override = os.environ.get("CLHUB_AUTO_UPDATE_STATE_FILE", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return DEFAULT_AUTO_UPDATE_STATE_FILE
+
+
+def get_auto_update_lock_file() -> Path:
+    override = os.environ.get("CLHUB_AUTO_UPDATE_LOCK_FILE", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return DEFAULT_AUTO_UPDATE_LOCK_FILE
+
+
+def get_auto_update_log_file() -> Path:
+    override = os.environ.get("CLHUB_AUTO_UPDATE_LOG_FILE", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return DEFAULT_AUTO_UPDATE_LOG_FILE
+
+
+def get_launch_agent_plist_path() -> Path:
+    override = os.environ.get("CLHUB_LAUNCH_AGENT_PLIST", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return DEFAULT_LAUNCH_AGENT_PLIST
+
+
+def read_auto_update_state(state_file: Path | None = None) -> dict:
+    path = state_file or get_auto_update_state_file()
+    default = {
+        "schema_version": 1,
+        "last_checked_at": None,
+        "last_outcome": None,
+        "installed_version": None,
+        "latest_npm_version": None,
+        "failed_versions": {},
+        "history": [],
+    }
+    if not path.is_file():
+        return default
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return default
+        merged = dict(default)
+        merged.update(data)
+        if not isinstance(merged.get("failed_versions"), dict):
+            merged["failed_versions"] = {}
+        if not isinstance(merged.get("history"), list):
+            merged["history"] = []
+        return merged
+    except Exception:
+        return default
+
+
+def write_auto_update_state(state: dict, state_file: Path | None = None) -> None:
+    path = state_file or get_auto_update_state_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    fd, tmp_name = tempfile.mkstemp(prefix=".auto-update-state-", dir=str(path.parent))
+    try:
+        os.chmod(tmp_name, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+
+
+def query_npm_latest_version(package: str = "@anthropic-ai/claude-code", timeout: float = 20.0) -> str:
+    if package not in ALLOWED_CLAUDE_PACKAGES:
+        raise ValueError(f"Disallowed package: {package!r}")
+    npm_bin = shutil.which("npm")
+    if not npm_bin:
+        raise RuntimeError("npm not found in PATH")
+    cmd = [npm_bin, "view", package, "version"]
+    registry = os.environ.get("CLHUB_NPM_REGISTRY", "").strip()
+    if registry:
+        cmd.extend(["--registry", validate_manifest_url(registry)])
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout).strip()
+        raise RuntimeError(f"npm view failed (exit {res.returncode}): {detail}")
+    lines = [line.strip() for line in (res.stdout or "").splitlines() if line.strip()]
+    for line in reversed(lines):
+        norm = normalize_semver(line)
+        if norm:
+            return norm
+        m = VERSION_IN_OUTPUT_RE.search(line)
+        if m:
+            norm = normalize_semver(m.group(1))
+            if norm:
+                return norm
+    raise RuntimeError(f"Unable to parse version from npm view output: {res.stdout!r}")
+
+
+def _bridge_has_active_requests(port: int = DEFAULT_BRIDGE_PORT) -> int:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(f"http://127.0.0.1:{port}/health", timeout=2.0) as resp:
+            data = json.loads(resp.read(64 * 1024).decode("utf-8"))
+        active = data.get("active_requests", 0)
+        if isinstance(active, int) and not isinstance(active, bool) and active > 0:
+            return active
+    except Exception:
+        pass
+    return 0
+
+
+def _send_macos_notification(title: str, message: str) -> None:
+    if sys.platform != "darwin" or os.environ.get("CLHUB_DISABLE_NOTIFICATIONS") == "1":
+        return
+    osascript = shutil.which("osascript")
+    if not osascript:
+        return
+    try:
+        subprocess.run(
+            [
+                osascript,
+                "-e",
+                "on run argv",
+                "-e",
+                "display notification (item 2 of argv) with title (item 1 of argv)",
+                "-e",
+                "end run",
+                "--",
+                title,
+                message,
+            ],
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
+def run_core_regression_tests(
+    expected_claude: str | None,
+    repo_dir: Path = REPO_DIR,
+    tests: tuple[str, ...] = CORE_REGRESSION_TESTS,
+    timeout: float = 180.0,
+) -> tuple[bool, list[str]]:
+    ok, checks = _verify_after_upgrade(expected_claude, repo_dir=repo_dir)
+    if not ok:
+        return False, checks
+
+    suite_modules = [
+        mod
+        for mod in tests
+        if mod != "test_governance_boundaries" and (repo_dir / f"{mod}.py").is_file()
+    ]
+    if not suite_modules:
+        return True, checks
+
+    try:
+        res = subprocess.run(
+            [sys.executable, "-m", "unittest", *suite_modules],
+            cwd=str(repo_dir),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        checks.append(f"[FAIL] core regression tests timed out after {int(timeout)}s")
+        return False, checks
+
+    combined = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()
+    ran_line = next((ln.strip() for ln in combined.splitlines() if ln.strip().startswith("Ran ")), "")
+    if res.returncode == 0:
+        summary = f" ({ran_line})" if ran_line else ""
+        checks.append(f"[OK] core regression suite passed: {', '.join(suite_modules)}{summary}")
+        return True, checks
+
+    tail = "\n".join(combined.splitlines()[-20:])
+    checks.append(f"[FAIL] core regression suite failed (exit {res.returncode}):\n{tail}")
+    return False, checks
+
+
+def _record_auto_update_event(state: dict, event: dict) -> None:
+    history = list(state.get("history", []))
+    history.append(event)
+    state["history"] = history[-20:]
+    state["last_checked_at"] = event["at"]
+    state["last_outcome"] = event["outcome"]
+    if "installed_version" in event:
+        state["installed_version"] = event["installed_version"]
+    if "latest_npm_version" in event:
+        state["latest_npm_version"] = event["latest_npm_version"]
+
+
+def run_auto_update(
+    *,
+    dry_run: bool = False,
+    force: bool = False,
+    notify: bool = True,
+    skip_tests: bool = False,
+    repo_dir: Path = REPO_DIR,
+    state_file: Path | None = None,
+    lock_file: Path | None = None,
+) -> tuple[int, dict]:
+    lpath = lock_file or get_auto_update_lock_file()
+    lpath.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(lpath.parent, 0o700)
+    except OSError:
+        pass
+    lock_fh = open(lpath, "a+", encoding="utf-8")
+    try:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            ts = _now_iso()
+            print(f"[{ts}] clhub auto-update: skipped (another auto-update is already running).")
+            return 0, {"at": ts, "outcome": "skipped_locked"}
+
+        ts = _now_iso()
+        state = read_auto_update_state(state_file)
+        offline = os.environ.get("CLHUB_OFFLINE") == "1"
+        manifest, _, _ = load_manifest(
+            refresh=False,
+            offline=offline,
+            allow_network=not offline,
+            repo_dir=repo_dir,
+            timeout=5.0,
+        )
+        cc = manifest["claude_cli"]
+        package = cc["package"]
+        blocked = set(cc.get("blocked", []))
+        blocked_reasons = cc.get("blocked_reasons", {})
+
+        claude_info = detect_claude_cli()
+        previous_version = claude_info.get("version")
+        method = claude_info.get("install_method")
+
+        if method not in ("npm", "missing"):
+            event = {
+                "at": ts,
+                "outcome": "unsupported_install_method",
+                "installed_version": previous_version,
+                "detail": f"install_method={method}",
+            }
+            print(f"[{ts}] clhub auto-update: unsupported install method '{method}' ({claude_info.get('real_path')}).", file=sys.stderr)
+            if not dry_run:
+                _record_auto_update_event(state, event)
+                write_auto_update_state(state, state_file)
+            return 2, event
+
+        try:
+            latest_version = query_npm_latest_version(package)
+        except Exception as err:
+            event = {
+                "at": ts,
+                "outcome": "check_failed",
+                "installed_version": previous_version,
+                "detail": str(err),
+            }
+            print(f"[{ts}] clhub auto-update: failed to query npm latest: {err}", file=sys.stderr)
+            if not dry_run:
+                _record_auto_update_event(state, event)
+                write_auto_update_state(state, state_file)
+            return 1, event
+
+        if latest_version in blocked and not force:
+            reason = blocked_reasons.get(latest_version, "blocked in compatibility.json")
+            event = {
+                "at": ts,
+                "outcome": "skipped_blocked",
+                "installed_version": previous_version,
+                "latest_npm_version": latest_version,
+                "detail": reason,
+            }
+            print(f"[{ts}] clhub auto-update: skipping blocked {latest_version} ({reason}).")
+            if not dry_run:
+                _record_auto_update_event(state, event)
+                write_auto_update_state(state, state_file)
+            return 0, event
+
+        if previous_version and compare_semver(previous_version, latest_version) >= 0 and not force:
+            event = {
+                "at": ts,
+                "outcome": "up_to_date",
+                "installed_version": previous_version,
+                "latest_npm_version": latest_version,
+            }
+            print(f"[{ts}] clhub auto-update: up to date (installed {previous_version}, npm latest {latest_version}).")
+            if not dry_run:
+                _record_auto_update_event(state, event)
+                write_auto_update_state(state, state_file)
+            return 0, event
+
+        failed_versions = state.get("failed_versions", {})
+        if latest_version in failed_versions and not force:
+            prev_fail = failed_versions[latest_version]
+            event = {
+                "at": ts,
+                "outcome": "skipped_failed_version",
+                "installed_version": previous_version,
+                "latest_npm_version": latest_version,
+                "detail": f"previously failed at {prev_fail.get('failed_at', 'unknown')}",
+            }
+            print(
+                f"[{ts}] clhub auto-update: skipping {latest_version} (previously failed self-check at "
+                f"{prev_fail.get('failed_at', 'unknown')}; pass --force to retry)."
+            )
+            if not dry_run:
+                _record_auto_update_event(state, event)
+                write_auto_update_state(state, state_file)
+            return 0, event
+
+        if not dry_run and not force:
+            active_reqs = _bridge_has_active_requests()
+            if active_reqs > 0:
+                event = {
+                    "at": ts,
+                    "outcome": "skipped_busy",
+                    "installed_version": previous_version,
+                    "latest_npm_version": latest_version,
+                    "detail": f"{active_reqs} active bridge request(s)",
+                }
+                print(f"[{ts}] clhub auto-update: deferred ({active_reqs} active bridge request(s) in flight).")
+                _record_auto_update_event(state, event)
+                write_auto_update_state(state, state_file)
+                return 0, event
+
+        install_cmd = build_npm_install_cmd(package, latest_version, claude_info)
+        if dry_run:
+            print(f"[{ts}] [dry-run] install: {' '.join(install_cmd)}")
+            if not skip_tests:
+                print(f"[{ts}] [dry-run] self-check: {', '.join(CORE_REGRESSION_TESTS)}")
+            if previous_version:
+                print(f"[{ts}] [dry-run] rollback on failure: {package}@{previous_version}")
+            return 0, {
+                "at": ts,
+                "outcome": "dry_run",
+                "installed_version": previous_version,
+                "latest_npm_version": latest_version,
+            }
+
+        print(f"[{ts}] clhub auto-update: upgrading {package} {previous_version or 'none'} -> {latest_version}...")
+        install_res = subprocess.run(install_cmd, capture_output=True, text=True, check=False)
+        if install_res.returncode != 0:
+            detail = (install_res.stderr or install_res.stdout).strip()[-500:]
+            print(f"[{ts}] clhub auto-update: npm install failed (exit {install_res.returncode}): {detail}", file=sys.stderr)
+            after_fail = detect_claude_cli().get("version")
+            if previous_version and after_fail != previous_version:
+                rb_cmd = build_npm_install_cmd(package, previous_version, claude_info)
+                subprocess.run(rb_cmd, capture_output=True, text=True, check=False)
+            event = {
+                "at": ts,
+                "outcome": "install_failed",
+                "installed_version": detect_claude_cli().get("version"),
+                "latest_npm_version": latest_version,
+                "detail": detail,
+            }
+            _record_auto_update_event(state, event)
+            write_auto_update_state(state, state_file)
+            if notify:
+                _send_macos_notification("clhub 自动更新失败", f"安装 Claude CLI {latest_version} 失败，已保留 {previous_version or '原状态'}")
+            return install_res.returncode, event
+
+        if skip_tests:
+            ok_verify, checks = _verify_after_upgrade(latest_version, repo_dir=repo_dir)
+        else:
+            ok_verify, checks = run_core_regression_tests(latest_version, repo_dir=repo_dir)
+        for line in checks:
+            print(line)
+
+        if ok_verify:
+            state.get("failed_versions", {}).pop(latest_version, None)
+            event = {
+                "at": ts,
+                "outcome": "upgraded",
+                "from_version": previous_version,
+                "installed_version": latest_version,
+                "latest_npm_version": latest_version,
+            }
+            _record_auto_update_event(state, event)
+            write_auto_update_state(state, state_file)
+            print(f"[{ts}] clhub auto-update: upgraded {previous_version or 'none'} -> {latest_version} (all checks passed).")
+            if notify:
+                _send_macos_notification(
+                    "clhub 自动更新完成",
+                    f"Claude CLI 已更新 {previous_version or '无'} -> {latest_version}（核心回归自检通过）",
+                )
+            return 0, event
+
+        fail_detail = "\n".join(checks)[-1200:]
+        print(f"[{ts}] clhub auto-update: self-check failed for {latest_version}; initiating automatic rollback...", file=sys.stderr)
+        if not previous_version:
+            state.setdefault("failed_versions", {})[latest_version] = {
+                "failed_at": ts,
+                "reason": fail_detail,
+                "rolled_back_to": None,
+            }
+            event = {
+                "at": ts,
+                "outcome": "rollback_failed",
+                "installed_version": detect_claude_cli().get("version"),
+                "latest_npm_version": latest_version,
+                "detail": "no previous version to roll back to",
+            }
+            _record_auto_update_event(state, event)
+            write_auto_update_state(state, state_file)
+            if notify:
+                _send_macos_notification("clhub 自动更新告警", f"Claude CLI {latest_version} 自检失败且无可回滚旧版，请查看日志")
+            return 2, event
+
+        rb_cmd = build_npm_install_cmd(package, previous_version, claude_info)
+        rb_res = subprocess.run(rb_cmd, capture_output=True, text=True, check=False)
+        restored = detect_claude_cli().get("version")
+        if rb_res.returncode == 0 and restored == previous_version:
+            state.setdefault("failed_versions", {})[latest_version] = {
+                "failed_at": ts,
+                "reason": fail_detail,
+                "rolled_back_to": previous_version,
+            }
+            event = {
+                "at": ts,
+                "outcome": "rolled_back",
+                "installed_version": previous_version,
+                "latest_npm_version": latest_version,
+                "rolled_back_from": latest_version,
+                "rolled_back_to": previous_version,
+            }
+            _record_auto_update_event(state, event)
+            write_auto_update_state(state, state_file)
+            print(f"[{ts}] clhub auto-update: rolled back {latest_version} -> {previous_version}.", file=sys.stderr)
+            if notify:
+                _send_macos_notification(
+                    "clhub 自动回滚",
+                    f"Claude CLI {latest_version} 自检未通过，已自动回滚到 {previous_version}（详见日志）",
+                )
+            return 1, event
+
+        rb_err = (rb_res.stderr or rb_res.stdout).strip()[-500:]
+        state.setdefault("failed_versions", {})[latest_version] = {
+            "failed_at": ts,
+            "reason": fail_detail,
+            "rolled_back_to": None,
+            "rollback_error": rb_err,
+        }
+        event = {
+            "at": ts,
+            "outcome": "rollback_failed",
+            "installed_version": restored,
+            "latest_npm_version": latest_version,
+            "detail": rb_err,
+        }
+        _record_auto_update_event(state, event)
+        write_auto_update_state(state, state_file)
+        print(f"[{ts}] clhub auto-update: CRITICAL rollback to {previous_version} failed: {rb_err}", file=sys.stderr)
+        if notify:
+            _send_macos_notification(
+                "clhub 自动回滚失败",
+                f"Claude CLI {latest_version} 自检失败且回滚 {previous_version} 失败，请手动执行 clhub rollback {previous_version}",
+            )
+        return 2, event
+    finally:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        lock_fh.close()
+
+
+def _build_launchd_path() -> str:
+    candidates: list[str] = [str(Path.home() / ".local" / "bin")]
+    for tool in ("claude", "npm", "node", "git"):
+        found = shutil.which(tool)
+        if found:
+            candidates.append(str(Path(found).parent))
+            real_parent = str(Path(os.path.realpath(found)).parent)
+            if os.path.basename(real_parent) == "bin":
+                candidates.append(real_parent)
+    node_lts = Path.home() / ".local" / "opt" / "node-lts" / "bin"
+    if node_lts.is_dir():
+        candidates.append(str(node_lts))
+    candidates.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"])
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for entry in candidates:
+        if entry and entry not in seen and os.path.isdir(entry):
+            seen.add(entry)
+            ordered.append(entry)
+    return ":".join(ordered)
+
+
+def build_launchd_plist(
+    hour: int = DEFAULT_AUTO_UPDATE_HOUR,
+    minute: int = DEFAULT_AUTO_UPDATE_MINUTE,
+    *,
+    repo_dir: Path = REPO_DIR,
+    log_file: Path | None = None,
+    registry: str | None = None,
+    python_bin: str | None = None,
+    path_env: str | None = None,
+) -> dict:
+    if not (0 <= hour <= 23):
+        raise ValueError(f"hour must be 0..23, got {hour}")
+    if not (0 <= minute <= 59):
+        raise ValueError(f"minute must be 0..59, got {minute}")
+    log_path = str(log_file or get_auto_update_log_file())
+    env_vars = {
+        "PATH": path_env or _build_launchd_path(),
+        "HOME": str(Path.home()),
+        "LANG": "en_US.UTF-8",
+        "LC_ALL": "en_US.UTF-8",
+    }
+    if registry:
+        env_vars["CLHUB_NPM_REGISTRY"] = validate_manifest_url(registry)
+    return {
+        "Label": AUTO_UPDATE_LABEL,
+        "ProgramArguments": [
+            python_bin or sys.executable,
+            str((repo_dir / "upgrade.py").resolve()),
+            "auto-update",
+            "run",
+        ],
+        "StartCalendarInterval": {"Hour": hour, "Minute": minute},
+        "RunAtLoad": False,
+        "ProcessType": "Background",
+        "EnvironmentVariables": env_vars,
+        "StandardOutPath": log_path,
+        "StandardErrorPath": log_path,
+    }
+
+
+def _launchd_domain_target() -> str:
+    return f"gui/{os.getuid()}"
+
+
+def _is_launchd_loaded() -> bool:
+    if sys.platform != "darwin":
+        return False
+    res = subprocess.run(
+        ["launchctl", "print", f"{_launchd_domain_target()}/{AUTO_UPDATE_LABEL}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return res.returncode == 0
+
+
+def cmd_auto_update_run(args: argparse.Namespace) -> int:
+    rc, _ = run_auto_update(
+        dry_run=args.dry_run,
+        force=args.force,
+        notify=not args.no_notify,
+        skip_tests=args.skip_tests,
+    )
+    return rc
+
+
+def cmd_auto_update_install(args: argparse.Namespace) -> int:
+    if sys.platform != "darwin":
+        print("clhub auto-update install: launchd is only supported on macOS.", file=sys.stderr)
+        return 1
+    try:
+        plist_data = build_launchd_plist(
+            hour=args.hour,
+            minute=args.minute,
+            registry=args.registry,
+        )
+    except ValueError as err:
+        print(f"clhub auto-update install: {err}", file=sys.stderr)
+        return 2
+    plist_path = get_launch_agent_plist_path()
+    log_path = Path(plist_data["StandardOutPath"])
+    plist_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    fd, tmp_name = tempfile.mkstemp(prefix=".clhub-plist-", dir=str(plist_path.parent))
+    try:
+        os.chmod(tmp_name, 0o644)
+        with os.fdopen(fd, "wb") as f:
+            f.write(plistlib.dumps(plist_data, fmt=plistlib.FMT_XML, sort_keys=False))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, plist_path)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+
+    domain = _launchd_domain_target()
+    subprocess.run(["launchctl", "bootout", f"{domain}/{AUTO_UPDATE_LABEL}"], capture_output=True, check=False)
+    boot = subprocess.run(["launchctl", "bootstrap", domain, str(plist_path)], capture_output=True, text=True, check=False)
+    if boot.returncode != 0:
+        detail = (boot.stderr or boot.stdout).strip()
+        print(f"clhub auto-update install: launchctl bootstrap failed: {detail}", file=sys.stderr)
+        return boot.returncode
+
+    print(f"Installed and loaded LaunchAgent: {plist_path}")
+    print(f"Schedule : daily at {args.hour:02d}:{args.minute:02d} (local time)")
+    print(f"Log file : {log_path}")
+    return 0
+
+
+def cmd_auto_update_uninstall(_args: argparse.Namespace) -> int:
+    if sys.platform != "darwin":
+        print("clhub auto-update uninstall: launchd is only supported on macOS.", file=sys.stderr)
+        return 1
+    domain = _launchd_domain_target()
+    subprocess.run(["launchctl", "bootout", f"{domain}/{AUTO_UPDATE_LABEL}"], capture_output=True, check=False)
+    plist_path = get_launch_agent_plist_path()
+    if plist_path.exists():
+        plist_path.unlink()
+        print(f"Unloaded and removed LaunchAgent: {plist_path}")
+    else:
+        print(f"LaunchAgent already absent: {plist_path}")
+    return 0
+
+
+def cmd_auto_update_status(args: argparse.Namespace) -> int:
+    plist_path = get_launch_agent_plist_path()
+    schedule = None
+    if plist_path.is_file():
+        try:
+            pdata = plistlib.loads(plist_path.read_bytes())
+            cal = pdata.get("StartCalendarInterval")
+            if isinstance(cal, dict) and "Hour" in cal and "Minute" in cal:
+                schedule = f"{int(cal['Hour']):02d}:{int(cal['Minute']):02d}"
+        except Exception:
+            pass
+    loaded = _is_launchd_loaded()
+    state = read_auto_update_state()
+    claude_info = detect_claude_cli(fast=True)
+    payload = {
+        "label": AUTO_UPDATE_LABEL,
+        "plist_path": str(plist_path),
+        "plist_installed": plist_path.is_file(),
+        "launchd_loaded": loaded,
+        "schedule": schedule,
+        "log_file": str(get_auto_update_log_file()),
+        "state_file": str(get_auto_update_state_file()),
+        "installed_claude_version": claude_info.get("version"),
+        "last_checked_at": state.get("last_checked_at"),
+        "last_outcome": state.get("last_outcome"),
+        "latest_npm_version": state.get("latest_npm_version"),
+        "failed_versions": sorted(state.get("failed_versions", {}).keys()),
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+
+    print("=== CLHUB AUTO-UPDATE STATUS ===")
+    print(f"LaunchAgent     : {AUTO_UPDATE_LABEL} ({'loaded' if loaded else 'not loaded'})")
+    print(f"Schedule        : {'daily ' + schedule if schedule else 'not installed'}")
+    print(f"Installed CLI   : {payload['installed_claude_version'] or 'missing'}")
+    print(f"Last checked    : {payload['last_checked_at'] or 'never'}")
+    print(f"Last outcome    : {payload['last_outcome'] or 'none'} (npm latest: {payload['latest_npm_version'] or 'unknown'})")
+    if payload["failed_versions"]:
+        print(f"Skipped failed  : {', '.join(payload['failed_versions'])}")
+    print(f"Log file        : {payload['log_file']}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="clhub upgrade", description="clhub compatibility and upgrade manager")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1010,6 +1698,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_rollback.add_argument("--force", action="store_true")
     p_rollback.add_argument("--no-verify", action="store_true")
     p_rollback.set_defaults(func=cmd_rollback)
+
+    p_auto = sub.add_parser("auto-update", help="Manage daily Claude CLI auto-update with self-check and rollback")
+    auto_sub = p_auto.add_subparsers(dest="auto_command", required=True)
+
+    p_auto_run = auto_sub.add_parser("run", help="Check npm latest, upgrade if newer, test, and auto-rollback on failure")
+    p_auto_run.add_argument("--dry-run", action="store_true", help="Show planned upgrade and checks without changing anything")
+    p_auto_run.add_argument("--force", action="store_true", help="Retry even if already up to date, blocked, or previously failed")
+    p_auto_run.add_argument("--no-notify", action="store_true", help="Disable macOS desktop notifications")
+    p_auto_run.add_argument("--skip-tests", action="store_true", help="Run only basic version/governance check instead of full regression suite")
+    p_auto_run.set_defaults(func=cmd_auto_update_run)
+
+    p_auto_install = auto_sub.add_parser("install", help="Install and load daily macOS launchd auto-update job")
+    p_auto_install.add_argument("--hour", type=int, default=DEFAULT_AUTO_UPDATE_HOUR, help="Local hour (0-23, default 4)")
+    p_auto_install.add_argument("--minute", type=int, default=DEFAULT_AUTO_UPDATE_MINUTE, help="Local minute (0-59, default 15)")
+    p_auto_install.add_argument("--registry", help="Optional npm registry URL override (HTTPS or localhost)")
+    p_auto_install.set_defaults(func=cmd_auto_update_install)
+
+    p_auto_uninstall = auto_sub.add_parser("uninstall", help="Unload and remove daily macOS launchd auto-update job")
+    p_auto_uninstall.set_defaults(func=cmd_auto_update_uninstall)
+
+    p_auto_status = auto_sub.add_parser("status", help="Show LaunchAgent schedule and last auto-update result")
+    p_auto_status.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    p_auto_status.set_defaults(func=cmd_auto_update_status)
 
     return parser
 

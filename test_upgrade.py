@@ -397,6 +397,197 @@ class TestStartupNoticeAndUpgradeCommands(unittest.TestCase):
             )
             self.assertEqual(dry.returncode, 0, dry.stderr)
 
+            auto_st = subprocess.run(
+                [clhub_bin, "auto-update", "status", "--json"],
+                env=dict(
+                    env,
+                    CLHUB_AUTO_UPDATE_STATE_FILE=str(Path(tmp) / "auto_state.json"),
+                    CLHUB_LAUNCH_AGENT_PLIST=str(Path(tmp) / "com.clhub.auto-update.plist"),
+                ),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(auto_st.returncode, 0, auto_st.stderr)
+            adata = json.loads(auto_st.stdout)
+            self.assertEqual(adata["label"], upgrade.AUTO_UPDATE_LABEL)
+            self.assertFalse(adata["plist_installed"])
+
+
+class TestAutoUpdate(unittest.TestCase):
+    def _fake_claude(self, version: str) -> dict:
+        return {
+            "installed": True,
+            "bin_path": "/tmp/bin/claude",
+            "real_path": "/tmp/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe",
+            "version": version,
+            "install_method": "npm",
+            "npm_prefix": "/tmp",
+        }
+
+    def test_auto_update_upgrades_and_records_success(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "state.json"
+            lock_file = Path(tmp) / "lock"
+            calls: list[list[str]] = []
+            notifications: list[tuple[str, str]] = []
+
+            def fake_run(cmd, **_kwargs):
+                calls.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, stdout="installed", stderr="")
+
+            env = {"CLHUB_OFFLINE": "1"}
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(
+                upgrade, "detect_claude_cli", return_value=self._fake_claude("2.1.337")
+            ), mock.patch.object(
+                upgrade, "query_npm_latest_version", return_value="2.1.338"
+            ), mock.patch.object(
+                upgrade, "_bridge_has_active_requests", return_value=0
+            ), mock.patch.object(
+                upgrade, "build_npm_install_cmd", return_value=["npm", "install", "-g", "@anthropic-ai/claude-code@2.1.338"]
+            ), mock.patch.object(
+                upgrade.subprocess, "run", side_effect=fake_run
+            ), mock.patch.object(
+                upgrade, "run_core_regression_tests", return_value=(True, ["[OK] all green"])
+            ), mock.patch.object(
+                upgrade, "_send_macos_notification", side_effect=lambda t, m: notifications.append((t, m))
+            ), redirect_stdout(io.StringIO()):
+                rc, event = upgrade.run_auto_update(state_file=state_file, lock_file=lock_file)
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(event["outcome"], "upgraded")
+            self.assertEqual(event["from_version"], "2.1.337")
+            self.assertEqual(event["installed_version"], "2.1.338")
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(notifications), 1)
+            saved = upgrade.read_auto_update_state(state_file)
+            self.assertEqual(saved["last_outcome"], "upgraded")
+            self.assertEqual(saved["installed_version"], "2.1.338")
+
+    def test_auto_update_rolls_back_on_test_failure_and_skips_next_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "state.json"
+            lock_file = Path(tmp) / "lock"
+            installed_ver = ["2.1.337"]
+            npm_cmds: list[list[str]] = []
+
+            def fake_build(pkg, ver, _info):
+                return ["npm", "install", "-g", f"{pkg}@{ver}"]
+
+            def fake_run(cmd, **_kwargs):
+                npm_cmds.append(list(cmd))
+                target = cmd[-1].split("@")[-1]
+                installed_ver[0] = target
+                return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+            env = {"CLHUB_OFFLINE": "1"}
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(
+                upgrade, "detect_claude_cli", side_effect=lambda **_kw: self._fake_claude(installed_ver[0])
+            ), mock.patch.object(
+                upgrade, "query_npm_latest_version", return_value="2.1.339"
+            ), mock.patch.object(
+                upgrade, "_bridge_has_active_requests", return_value=0
+            ), mock.patch.object(
+                upgrade, "build_npm_install_cmd", side_effect=fake_build
+            ), mock.patch.object(
+                upgrade.subprocess, "run", side_effect=fake_run
+            ), mock.patch.object(
+                upgrade, "run_core_regression_tests", return_value=(False, ["[FAIL] test_cli_transport failed"])
+            ), mock.patch.object(
+                upgrade, "_send_macos_notification"
+            ), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                rc, event = upgrade.run_auto_update(state_file=state_file, lock_file=lock_file)
+                self.assertEqual(rc, 1)
+                self.assertEqual(event["outcome"], "rolled_back")
+                self.assertEqual(installed_ver[0], "2.1.337")
+                self.assertEqual(len(npm_cmds), 2)
+                self.assertTrue(npm_cmds[0][-1].endswith("@2.1.339"))
+                self.assertTrue(npm_cmds[1][-1].endswith("@2.1.337"))
+
+                # Next scheduled run must skip the known-failed 2.1.339 without reinstalling.
+                rc2, event2 = upgrade.run_auto_update(state_file=state_file, lock_file=lock_file)
+                self.assertEqual(rc2, 0)
+                self.assertEqual(event2["outcome"], "skipped_failed_version")
+                self.assertEqual(len(npm_cmds), 2)
+
+                # Explicit --force retries 2.1.339.
+                with mock.patch.object(
+                    upgrade, "run_core_regression_tests", return_value=(True, ["[OK] passed on retry"])
+                ):
+                    rc3, event3 = upgrade.run_auto_update(force=True, state_file=state_file, lock_file=lock_file)
+                self.assertEqual(rc3, 0)
+                self.assertEqual(event3["outcome"], "upgraded")
+                self.assertEqual(installed_ver[0], "2.1.339")
+                self.assertNotIn("2.1.339", upgrade.read_auto_update_state(state_file)["failed_versions"])
+
+    def test_auto_update_skips_blocked_up_to_date_busy_and_locked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "state.json"
+            lock_file = Path(tmp) / "lock"
+            manifest = {
+                "schema_version": 1,
+                "updated_at": "2026-12-08T00:00:00Z",
+                "clhub": {"latest": "0.4.2", "min_supported": "0.4.0", "branch": "main", "repo_url": "https://example.com"},
+                "claude_cli": {
+                    "package": "@anthropic-ai/claude-code",
+                    "recommended": "2.1.337",
+                    "min_supported": "2.1.280",
+                    "verified": ["2.1.337"],
+                    "blocked": ["2.1.340"],
+                    "blocked_reasons": {"2.1.340": "broken stream parser"},
+                },
+            }
+            with mock.patch.object(upgrade, "load_manifest", return_value=(manifest, "local", None)), mock.patch.object(
+                upgrade, "detect_claude_cli", return_value=self._fake_claude("2.1.337")
+            ), redirect_stdout(io.StringIO()):
+                with mock.patch.object(upgrade, "query_npm_latest_version", return_value="2.1.340"):
+                    rc, ev = upgrade.run_auto_update(state_file=state_file, lock_file=lock_file)
+                    self.assertEqual((rc, ev["outcome"]), (0, "skipped_blocked"))
+
+                with mock.patch.object(upgrade, "query_npm_latest_version", return_value="2.1.337"):
+                    rc, ev = upgrade.run_auto_update(state_file=state_file, lock_file=lock_file)
+                    self.assertEqual((rc, ev["outcome"]), (0, "up_to_date"))
+
+                with mock.patch.object(upgrade, "query_npm_latest_version", return_value="2.1.341"), mock.patch.object(
+                    upgrade, "_bridge_has_active_requests", return_value=2
+                ):
+                    rc, ev = upgrade.run_auto_update(state_file=state_file, lock_file=lock_file)
+                    self.assertEqual((rc, ev["outcome"]), (0, "skipped_busy"))
+
+                # Contended flock skips cleanly.
+                import fcntl
+
+                with open(lock_file, "a+", encoding="utf-8") as holder:
+                    fcntl.flock(holder.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    try:
+                        rc, ev = upgrade.run_auto_update(state_file=state_file, lock_file=lock_file)
+                        self.assertEqual((rc, ev["outcome"]), (0, "skipped_locked"))
+                    finally:
+                        fcntl.flock(holder.fileno(), fcntl.LOCK_UN)
+
+    def test_build_launchd_plist_validation_and_contents(self) -> None:
+        plist = upgrade.build_launchd_plist(
+            hour=4,
+            minute=15,
+            repo_dir=ROOT,
+            log_file=Path("/tmp/test-clhub.log"),
+            registry="https://registry.npmmirror.com",
+            python_bin="/usr/bin/python3",
+            path_env="/Users/test/.local/bin:/usr/bin:/bin",
+        )
+        self.assertEqual(plist["Label"], upgrade.AUTO_UPDATE_LABEL)
+        self.assertEqual(plist["StartCalendarInterval"], {"Hour": 4, "Minute": 15})
+        self.assertFalse(plist["RunAtLoad"])
+        self.assertEqual(plist["ProgramArguments"][-2:], ["auto-update", "run"])
+        self.assertEqual(plist["EnvironmentVariables"]["CLHUB_NPM_REGISTRY"], "https://registry.npmmirror.com")
+        self.assertEqual(plist["EnvironmentVariables"]["LANG"], "en_US.UTF-8")
+        with self.assertRaises(ValueError):
+            upgrade.build_launchd_plist(hour=24, minute=0)
+        with self.assertRaises(ValueError):
+            upgrade.build_launchd_plist(hour=4, minute=60)
+        with self.assertRaises(ValueError):
+            upgrade.build_launchd_plist(hour=4, minute=15, registry="http://evil.example.com")
+
 
 if __name__ == "__main__":
     unittest.main()
