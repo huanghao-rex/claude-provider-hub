@@ -6,18 +6,22 @@ from __future__ import annotations
 import argparse
 from datetime import datetime
 import fcntl
+import hashlib
 import json
 import os
 import plistlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from pathlib import Path
 
 REPO_DIR = Path(__file__).resolve().parent
@@ -50,6 +54,48 @@ CORE_REGRESSION_TESTS = (
 SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$")
 VERSION_IN_OUTPUT_RE = re.compile(r"\b(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b")
 BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+ARCHIVE_REQUIRED_FILES = (
+    "VERSION",
+    "clhub",
+    "compatibility.json",
+    "providers.json",
+    "install.sh",
+    "upgrade.py",
+)
+ARCHIVE_FORBIDDEN_DIRS = {
+    ".git",
+    "__pycache__",
+    "artifacts",
+    "dist",
+    "keys",
+    "temp_images",
+    ".pytest_cache",
+    ".mypy_cache",
+}
+ARCHIVE_FORBIDDEN_NAMES = {
+    ".env",
+    ".env.local",
+    ".env.production",
+    "bridge_token",
+    "bridge_debug.log",
+    ".DS_Store",
+    ".claude.json",
+}
+ARCHIVE_FORBIDDEN_SUFFIXES = (".key", ".token", ".log", ".pid", ".pyc", ".pyo")
+ARCHIVE_EXECUTABLE_FILES = {
+    "clhub",
+    "install.sh",
+    "upgrade.py",
+    "bridge.py",
+    "profile_sync.py",
+    "model_sync.py",
+    "config_snapshot.py",
+    "package_release.py",
+}
+ARCHIVE_MAX_FILES = 500
+ARCHIVE_MAX_TOTAL_BYTES = 50 * 1024 * 1024
 
 
 def parse_semver(raw: str) -> tuple[int, int, int, tuple[tuple[int, object], ...]] | None:
@@ -738,6 +784,326 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0 if status["compatible"] else 1
 
 
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _parse_archive_rel_parts(raw_name: str) -> tuple[str, ...] | None:
+    if not raw_name:
+        return None
+    if "\\" in raw_name:
+        raise ValueError(f"Archive entry contains backslash path: {raw_name!r}")
+    if raw_name.startswith("/"):
+        raise ValueError(f"Archive entry uses absolute path: {raw_name!r}")
+    stripped = raw_name.rstrip("/")
+    if not stripped or stripped == ".":
+        return None
+    parts = tuple(p for p in stripped.split("/") if p)
+    for seg in parts:
+        if seg in (".", "..") or ":" in seg:
+            raise ValueError(f"Archive entry contains unsafe path segment: {raw_name!r}")
+    return parts
+
+
+def _check_archive_rel_parts_allowed(rel_parts: tuple[str, ...]) -> None:
+    for seg in rel_parts:
+        if seg in ARCHIVE_FORBIDDEN_DIRS:
+            raise ValueError(f"Archive contains forbidden directory/path '{'/'.join(rel_parts)}'")
+        if seg in ARCHIVE_FORBIDDEN_NAMES or seg.startswith(".env"):
+            raise ValueError(f"Archive contains forbidden file '{'/'.join(rel_parts)}'")
+    leaf = rel_parts[-1]
+    if leaf.endswith(ARCHIVE_FORBIDDEN_SUFFIXES):
+        raise ValueError(f"Archive contains forbidden file suffix '{'/'.join(rel_parts)}'")
+
+
+def _extract_archive_safely(archive_path: Path, dest_dir: Path) -> tuple[Path, list[tuple[str, int]]]:
+    extracted: list[tuple[tuple[str, ...], int]] = []
+    total_bytes = 0
+    dest_real = dest_dir.resolve()
+
+    def _write_stream(parts: tuple[str, ...], src_stream, mode: int) -> None:
+        nonlocal total_bytes
+        if len(extracted) >= ARCHIVE_MAX_FILES:
+            raise ValueError(f"Archive exceeds maximum file count ({ARCHIVE_MAX_FILES})")
+        _check_archive_rel_parts_allowed(parts)
+        target = (dest_dir / Path(*parts)).resolve()
+        if dest_real not in target.parents:
+            raise ValueError(f"Archive entry escapes extraction root: {'/'.join(parts)!r}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("wb") as out:
+            while True:
+                chunk = src_stream.read(65536)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > ARCHIVE_MAX_TOTAL_BYTES:
+                    raise ValueError(f"Archive exceeds maximum uncompressed size ({ARCHIVE_MAX_TOTAL_BYTES} bytes)")
+                out.write(chunk)
+        extracted.append((parts, mode))
+
+    lower_name = archive_path.name.lower()
+    if lower_name.endswith(".zip") or zipfile.is_zipfile(archive_path):
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            for info in zf.infolist():
+                parts = _parse_archive_rel_parts(info.filename)
+                if parts is None:
+                    continue
+                unix_mode = (info.external_attr >> 16) & 0o177777
+                file_type = stat.S_IFMT(unix_mode)
+                if file_type not in (0, stat.S_IFREG, stat.S_IFDIR):
+                    raise ValueError(f"Archive entry has disallowed file type (symlink/special): {info.filename!r}")
+                if info.is_dir():
+                    _check_archive_rel_parts_allowed(parts)
+                    continue
+                with zf.open(info, "r") as src:
+                    _write_stream(parts, src, unix_mode & 0o777)
+    elif lower_name.endswith((".tar.gz", ".tgz", ".tar")):
+        with tarfile.open(archive_path, "r:*") as tf:
+            for member in tf.getmembers():
+                parts = _parse_archive_rel_parts(member.name)
+                if parts is None:
+                    continue
+                if member.issym() or member.islnk() or member.isdev() or member.isfifo():
+                    raise ValueError(f"Archive entry has disallowed file type (symlink/special): {member.name!r}")
+                if member.isdir():
+                    _check_archive_rel_parts_allowed(parts)
+                    continue
+                if not member.isfile():
+                    raise ValueError(f"Archive entry is not a regular file: {member.name!r}")
+                src = tf.extractfile(member)
+                if src is None:
+                    raise ValueError(f"Unable to read archive member: {member.name!r}")
+                with src:
+                    _write_stream(parts, src, member.mode & 0o777)
+    else:
+        raise ValueError(f"Unsupported archive format: {archive_path.name} (expected .tar.gz, .tgz, .tar, or .zip)")
+
+    if not extracted:
+        raise ValueError("Archive is empty")
+
+    top_dirs = {parts[0] for parts, _ in extracted}
+    if len(top_dirs) == 1:
+        only_top = next(iter(top_dirs))
+        candidate_root = dest_dir / only_top
+        if candidate_root.is_dir() and (candidate_root / "VERSION").is_file():
+            rel_files = sorted(
+                ("/".join(parts[1:]), mode) for parts, mode in extracted if len(parts) > 1
+            )
+            return candidate_root, rel_files
+
+    if (dest_dir / "VERSION").is_file():
+        rel_files = sorted(("/".join(parts), mode) for parts, mode in extracted)
+        return dest_dir, rel_files
+
+    raise ValueError("Archive does not contain a valid clhub package root (missing VERSION)")
+
+
+def _validate_extracted_package(pkg_root: Path) -> tuple[str, dict]:
+    missing = [rel for rel in ARCHIVE_REQUIRED_FILES if not (pkg_root / rel).is_file()]
+    if missing:
+        raise ValueError(f"Archive missing required clhub files: {', '.join(missing)}")
+
+    raw_ver = (pkg_root / "VERSION").read_text(encoding="utf-8").strip()
+    archive_ver = normalize_semver(raw_ver)
+    if not archive_ver:
+        raise ValueError(f"Archive VERSION file is invalid: {raw_ver!r}")
+
+    archive_manifest = load_local_manifest(pkg_root)
+    manifest_ver = archive_manifest["clhub"]["latest"]
+    if archive_ver != manifest_ver:
+        raise ValueError(
+            f"Archive VERSION ({archive_ver}) does not match compatibility.json clhub.latest ({manifest_ver})"
+        )
+
+    providers_data = json.loads((pkg_root / "providers.json").read_text(encoding="utf-8"))
+    providers = providers_data.get("providers") if isinstance(providers_data, dict) else None
+    if not isinstance(providers, list) or not providers:
+        raise ValueError("Archive providers.json must contain a non-empty 'providers' list")
+    for item in providers:
+        if not isinstance(item, dict) or "id" not in item or "protocol" not in item:
+            raise ValueError("Archive providers.json contains an invalid provider entry")
+
+    return archive_ver, archive_manifest
+
+
+class _ArchiveApplyTransaction:
+    def __init__(self, repo_dir: Path) -> None:
+        self.repo_dir = repo_dir.resolve()
+        self.backup_dir = Path(tempfile.mkdtemp(prefix=".clhub-archive-backup-"))
+        self.replaced_files: list[str] = []
+        self.added_files: list[str] = []
+        self.created_dirs: list[Path] = []
+        self._cleaned = False
+
+    def apply(self, pkg_root: Path, files_with_modes: list[tuple[str, int]]) -> None:
+        for rel_posix, raw_mode in files_with_modes:
+            src = pkg_root / rel_posix
+            dst = (self.repo_dir / rel_posix).resolve()
+            if self.repo_dir not in dst.parents:
+                raise ValueError(f"Target path escapes installation directory: {rel_posix!r}")
+            if dst.exists() or dst.is_symlink():
+                bkp = self.backup_dir / rel_posix
+                bkp.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(dst, bkp)
+                self.replaced_files.append(rel_posix)
+            else:
+                self.added_files.append(rel_posix)
+                parent = dst.parent
+                missing_parents: list[Path] = []
+                while parent != self.repo_dir and not parent.exists():
+                    missing_parents.append(parent)
+                    parent = parent.parent
+                for d in reversed(missing_parents):
+                    d.mkdir(exist_ok=True)
+                    self.created_dirs.append(d)
+
+            is_exec = rel_posix in ARCHIVE_EXECUTABLE_FILES or bool(raw_mode & 0o111)
+            target_mode = 0o755 if is_exec else 0o644
+            fd, tmp_name = tempfile.mkstemp(prefix=".clhub-apply-", dir=str(dst.parent))
+            try:
+                with os.fdopen(fd, "wb") as out_fh, src.open("rb") as in_fh:
+                    shutil.copyfileobj(in_fh, out_fh)
+                    out_fh.flush()
+                    os.fsync(out_fh.fileno())
+                os.chmod(tmp_name, target_mode)
+                os.replace(tmp_name, dst)
+            finally:
+                if os.path.exists(tmp_name):
+                    os.unlink(tmp_name)
+
+    def rollback(self) -> None:
+        for rel_posix in self.added_files:
+            dst = self.repo_dir / rel_posix
+            if dst.exists() or dst.is_symlink():
+                try:
+                    dst.unlink()
+                except OSError:
+                    pass
+        for d in sorted(self.created_dirs, key=lambda p: len(p.parts), reverse=True):
+            try:
+                d.rmdir()
+            except OSError:
+                pass
+        for rel_posix in self.replaced_files:
+            bkp = self.backup_dir / rel_posix
+            dst = self.repo_dir / rel_posix
+            if bkp.is_file():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                fd, tmp_name = tempfile.mkstemp(prefix=".clhub-restore-", dir=str(dst.parent))
+                try:
+                    with os.fdopen(fd, "wb") as out_fh, bkp.open("rb") as in_fh:
+                        shutil.copyfileobj(in_fh, out_fh)
+                        out_fh.flush()
+                        os.fsync(out_fh.fileno())
+                    os.chmod(tmp_name, stat.S_IMODE(bkp.stat().st_mode))
+                    os.replace(tmp_name, dst)
+                finally:
+                    if os.path.exists(tmp_name):
+                        os.unlink(tmp_name)
+
+    def cleanup(self) -> None:
+        if not self._cleaned:
+            self._cleaned = True
+            shutil.rmtree(self.backup_dir, ignore_errors=True)
+
+    def __del__(self) -> None:
+        self.cleanup()
+
+
+def upgrade_clhub_from_archive(
+    archive_path: str | Path,
+    *,
+    expected_sha256: str | None = None,
+    dry_run: bool = False,
+    force: bool = False,
+    repo_dir: Path = REPO_DIR,
+    run_install: bool = True,
+) -> tuple[bool, list[str], _ArchiveApplyTransaction | None]:
+    messages: list[str] = []
+    src_path = Path(archive_path).expanduser()
+    if not src_path.is_file():
+        messages.append(f"Archive not found: {src_path}")
+        return False, messages, None
+
+    actual_sha256 = _sha256_file(src_path)
+    if expected_sha256 is not None:
+        expected_clean = expected_sha256.strip()
+        if not SHA256_RE.match(expected_clean):
+            messages.append(f"Invalid --sha256 value (expected 64 hex chars): {expected_sha256!r}")
+            return False, messages, None
+        if actual_sha256.lower() != expected_clean.lower():
+            messages.append(
+                f"Archive SHA-256 mismatch for {src_path.name}: expected {expected_clean.lower()}, got {actual_sha256}"
+            )
+            return False, messages, None
+        messages.append(f"Verified archive SHA-256: {actual_sha256}")
+
+    if (repo_dir / ".git").exists() and not force:
+        messages.append(
+            f"Target directory {repo_dir} is a git checkout. Use 'clhub upgrade' (git pull) instead, "
+            "or pass --force to overwrite from archive."
+        )
+        return False, messages, None
+
+    with tempfile.TemporaryDirectory(prefix="clhub-archive-stage-") as stage_dir:
+        try:
+            pkg_root, files_with_modes = _extract_archive_safely(src_path, Path(stage_dir))
+            archive_ver, _archive_manifest = _validate_extracted_package(pkg_root)
+        except Exception as err:
+            messages.append(f"Archive validation failed: {err}")
+            return False, messages, None
+
+        current_ver = read_local_clhub_version(repo_dir)
+        if compare_semver(archive_ver, current_ver) < 0 and not force:
+            messages.append(
+                f"Archive version {archive_ver} is older than installed clhub {current_ver}. "
+                "Pass --force to downgrade."
+            )
+            return False, messages, None
+
+        if dry_run:
+            messages.append(
+                f"[dry-run] archive verified: {src_path.name} "
+                f"(version {current_ver} -> {archive_ver}, {len(files_with_modes)} files, sha256={actual_sha256[:12]}...)"
+            )
+            messages.append(f"[dry-run] apply {len(files_with_modes)} files to {repo_dir}")
+            if run_install and (pkg_root / "install.sh").is_file():
+                messages.append(f"[dry-run] bash {repo_dir / 'install.sh'}")
+            return True, messages, None
+
+        tx = _ArchiveApplyTransaction(repo_dir)
+        try:
+            tx.apply(pkg_root, files_with_modes)
+        except Exception as err:
+            tx.rollback()
+            tx.cleanup()
+            messages.append(f"Failed to apply archive files (rolled back): {err}")
+            return False, messages, None
+
+    install_sh = repo_dir / "install.sh"
+    if run_install and install_sh.is_file():
+        res = subprocess.run(["bash", str(install_sh)], capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout).strip()
+            tx.rollback()
+            tx.cleanup()
+            messages.append(f"install.sh failed after archive extract (rolled back): {detail}")
+            return False, messages, None
+
+    messages.append(
+        f"Upgraded clhub in place from {src_path.name}: {current_ver} -> {archive_ver} "
+        f"({len(files_with_modes)} files applied)."
+    )
+    return True, messages, tx
+
+
 def _upgrade_clhub_repo(manifest: dict, dry_run: bool, repo_dir: Path = REPO_DIR) -> tuple[bool, list[str]]:
     messages: list[str] = []
     git_dir = repo_dir / ".git"
@@ -748,7 +1114,8 @@ def _upgrade_clhub_repo(manifest: dict, dry_run: bool, repo_dir: Path = REPO_DIR
             release_url = manifest["clhub"].get("release_url") or manifest["clhub"].get("repo_url", "")
             messages.append(
                 f"Non-git installation detected (current clhub {current}, latest {latest}). "
-                f"Download clhub v{latest} from {release_url}, extract it, and run ./install.sh."
+                f"Download clhub v{latest} from {release_url} and run "
+                "'clhub upgrade --from-archive <archive> --clhub-only' (or extract it and run ./install.sh)."
             )
             notes = manifest["clhub"].get("release_notes", "").strip()
             if notes:
@@ -873,8 +1240,16 @@ def _create_pre_upgrade_snapshot(
 
 
 def cmd_upgrade(args: argparse.Namespace) -> int:
+    from_archive = getattr(args, "from_archive", None)
+    expected_sha256 = getattr(args, "sha256", None)
     if args.clhub_only and args.claude_only:
         print("clhub upgrade error: --clhub-only and --claude-only are mutually exclusive.", file=sys.stderr)
+        return 1
+    if from_archive and args.claude_only:
+        print("clhub upgrade error: --from-archive cannot be combined with --claude-only.", file=sys.stderr)
+        return 1
+    if expected_sha256 and not from_archive:
+        print("clhub upgrade error: --sha256 requires --from-archive.", file=sys.stderr)
         return 1
 
     manifest, source, fetch_error = load_manifest(
@@ -896,106 +1271,126 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
             if snapshot_id:
                 print(f"Saved pre-upgrade config snapshot: {snapshot_id} (restore: clhub snapshot restore {snapshot_id})")
 
-    if not args.claude_only:
-        ok_repo, repo_msgs = _upgrade_clhub_repo(manifest, dry_run=args.dry_run)
-        for m in repo_msgs:
-            print(m)
-        if not ok_repo:
-            return 1
-        if not args.dry_run:
-            try:
-                local_after = load_local_manifest()
-                if source != "remote" or compare_semver(
-                    local_after["claude_cli"]["recommended"],
-                    manifest["claude_cli"]["recommended"],
-                ) > 0:
-                    manifest = local_after
-            except Exception:
-                pass
+    archive_tx: _ArchiveApplyTransaction | None = None
+    try:
+        if not args.claude_only:
+            if from_archive:
+                ok_repo, repo_msgs, archive_tx = upgrade_clhub_from_archive(
+                    from_archive,
+                    expected_sha256=expected_sha256,
+                    dry_run=args.dry_run,
+                    force=args.force,
+                    repo_dir=REPO_DIR,
+                )
+            else:
+                ok_repo, repo_msgs = _upgrade_clhub_repo(manifest, dry_run=args.dry_run)
+            for m in repo_msgs:
+                print(m)
+            if not ok_repo:
+                return 1
+            if not args.dry_run:
+                try:
+                    local_after = load_local_manifest()
+                    if source != "remote" or compare_semver(
+                        local_after["claude_cli"]["recommended"],
+                        manifest["claude_cli"]["recommended"],
+                    ) > 0:
+                        manifest = local_after
+                except Exception:
+                    pass
 
-    target_version: str | None = None
-    previous_version: str | None = None
-    if not args.clhub_only:
-        cc = manifest["claude_cli"]
-        raw_target = args.version or cc["recommended"]
-        target_version = normalize_semver(raw_target)
-        if not target_version:
-            print(f"clhub upgrade error: invalid target version {raw_target!r}", file=sys.stderr)
-            return 1
+        target_version: str | None = None
+        previous_version: str | None = None
+        if not args.clhub_only:
+            cc = manifest["claude_cli"]
+            raw_target = args.version or cc["recommended"]
+            target_version = normalize_semver(raw_target)
+            if not target_version:
+                print(f"clhub upgrade error: invalid target version {raw_target!r}", file=sys.stderr)
+                return 1
 
-        if target_version in set(cc["blocked"]) and not args.force:
-            reason = cc.get("blocked_reasons", {}).get(target_version, "known incompatibility")
-            print(
-                f"clhub upgrade error: version {target_version} is blocked ({reason}). "
-                "Pass --force only if you intentionally want to override.",
-                file=sys.stderr,
-            )
-            return 1
-
-        claude_info = detect_claude_cli()
-        previous_version = claude_info.get("version")
-        method = claude_info.get("install_method")
-
-        if previous_version == target_version and not args.force:
-            print(f"Claude Code CLI is already at verified version {target_version}.")
-        elif method in ("npm", "missing"):
-            npm_available = bool(shutil.which("npm"))
-            if not npm_available and not args.dry_run:
+            if target_version in set(cc["blocked"]) and not args.force:
+                reason = cc.get("blocked_reasons", {}).get(target_version, "known incompatibility")
                 print(
-                    "clhub upgrade error: npm not found in PATH. Install Node.js/npm first, "
-                    f"then run: npm install -g {cc['package']}@{target_version}",
+                    f"clhub upgrade error: version {target_version} is blocked ({reason}). "
+                    "Pass --force only if you intentionally want to override.",
                     file=sys.stderr,
                 )
                 return 1
-            cmd = build_npm_install_cmd(cc["package"], target_version, claude_info)
-            if args.dry_run:
-                if not npm_available:
+
+            claude_info = detect_claude_cli()
+            previous_version = claude_info.get("version")
+            method = claude_info.get("install_method")
+
+            if previous_version == target_version and not args.force:
+                print(f"Claude Code CLI is already at verified version {target_version}.")
+            elif method in ("npm", "missing"):
+                npm_available = bool(shutil.which("npm"))
+                if not npm_available and not args.dry_run:
                     print(
-                        "Warning: npm not found in PATH; install Node.js/npm before running without --dry-run.",
+                        "clhub upgrade error: npm not found in PATH. Install Node.js/npm first, "
+                        f"then run: npm install -g {cc['package']}@{target_version}",
                         file=sys.stderr,
                     )
-                print(f"[dry-run] {' '.join(cmd)}")
-                if previous_version:
-                    print(f"[dry-run] rollback command if needed: clhub rollback {previous_version}")
-            else:
-                print(f"Installing official {cc['package']}@{target_version} (previous: {previous_version or 'none'})...")
-                res = subprocess.run(cmd, check=False)
-                if res.returncode != 0:
-                    print(f"clhub upgrade error: npm install exited with code {res.returncode}.", file=sys.stderr)
+                    return 1
+                cmd = build_npm_install_cmd(cc["package"], target_version, claude_info)
+                if args.dry_run:
+                    if not npm_available:
+                        print(
+                            "Warning: npm not found in PATH; install Node.js/npm before running without --dry-run.",
+                            file=sys.stderr,
+                        )
+                    print(f"[dry-run] {' '.join(cmd)}")
                     if previous_version:
-                        print(f"Rollback: clhub rollback {previous_version}", file=sys.stderr)
-                    return res.returncode
-        else:
-            print(
-                f"Detected Claude Code CLI installed via '{method}' at {claude_info.get('real_path')}.",
-                file=sys.stderr,
-            )
-            print(
-                f"To pin verified version {target_version} from Anthropic's official source, run one of:",
-                file=sys.stderr,
-            )
-            print(f"  npm install -g {cc['package']}@{target_version}", file=sys.stderr)
-            if method == "native":
-                print(f"  curl -fsSL https://claude.ai/install.sh | bash -s {target_version}", file=sys.stderr)
-            if not args.dry_run:
-                return 2
-
-    if not args.dry_run and not args.no_verify:
-        ok_verify, checks = _verify_after_upgrade(target_version if not args.clhub_only else None)
-        for line in checks:
-            print(line)
-        if not ok_verify:
-            if previous_version:
+                        print(f"[dry-run] rollback command if needed: clhub rollback {previous_version}")
+                else:
+                    print(f"Installing official {cc['package']}@{target_version} (previous: {previous_version or 'none'})...")
+                    res = subprocess.run(cmd, check=False)
+                    if res.returncode != 0:
+                        print(f"clhub upgrade error: npm install exited with code {res.returncode}.", file=sys.stderr)
+                        if previous_version:
+                            print(f"Rollback: clhub rollback {previous_version}", file=sys.stderr)
+                        return res.returncode
+            else:
                 print(
-                    f"Verification failed. Roll back with: clhub rollback {previous_version} "
-                    f"(or: npm install -g {manifest['claude_cli']['package']}@{previous_version})",
+                    f"Detected Claude Code CLI installed via '{method}' at {claude_info.get('real_path')}.",
                     file=sys.stderr,
                 )
-            if snapshot_id:
-                print(f"Restore config snapshot with: clhub snapshot restore {snapshot_id}", file=sys.stderr)
-            return 1
+                print(
+                    f"To pin verified version {target_version} from Anthropic's official source, run one of:",
+                    file=sys.stderr,
+                )
+                print(f"  npm install -g {cc['package']}@{target_version}", file=sys.stderr)
+                if method == "native":
+                    print(f"  curl -fsSL https://claude.ai/install.sh | bash -s {target_version}", file=sys.stderr)
+                if not args.dry_run:
+                    return 2
 
-    return 0
+        if not args.dry_run and not args.no_verify:
+            ok_verify, checks = _verify_after_upgrade(target_version if not args.clhub_only else None)
+            for line in checks:
+                print(line)
+            if not ok_verify:
+                if archive_tx is not None:
+                    archive_tx.rollback()
+                    install_sh = REPO_DIR / "install.sh"
+                    if install_sh.is_file():
+                        subprocess.run(["bash", str(install_sh)], capture_output=True, text=True, check=False)
+                    print("Rolled back clhub files to previous version after verification failure.", file=sys.stderr)
+                if previous_version:
+                    print(
+                        f"Verification failed. Roll back with: clhub rollback {previous_version} "
+                        f"(or: npm install -g {manifest['claude_cli']['package']}@{previous_version})",
+                        file=sys.stderr,
+                    )
+                if snapshot_id:
+                    print(f"Restore config snapshot with: clhub snapshot restore {snapshot_id}", file=sys.stderr)
+                return 1
+
+        return 0
+    finally:
+        if archive_tx is not None:
+            archive_tx.cleanup()
 
 
 def cmd_version(args: argparse.Namespace) -> int:
@@ -1024,6 +1419,8 @@ def cmd_rollback(args: argparse.Namespace) -> int:
         offline=True,
         clhub_only=False,
         claude_only=True,
+        from_archive=None,
+        sha256=None,
         version=args.version,
         force=args.force,
         no_verify=args.no_verify,
@@ -1733,6 +2130,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_upgrade.add_argument("--offline", action="store_true", help="Use cached/local manifest without fetching")
     p_upgrade.add_argument("--clhub-only", action="store_true", help="Only update clhub")
     p_upgrade.add_argument("--claude-only", action="store_true", help="Only update/pin Claude Code CLI")
+    p_upgrade.add_argument(
+        "--from-archive",
+        help="Upgrade clhub in place from a local release archive (.tar.gz/.tgz/.zip)",
+    )
+    p_upgrade.add_argument(
+        "--sha256",
+        help="Expected SHA-256 hex digest for --from-archive verification",
+    )
     p_upgrade.add_argument("--version", help="Explicit Claude Code CLI version to install")
     p_upgrade.add_argument("--force", action="store_true", help="Reinstall even if already at target or blocked")
     p_upgrade.add_argument("--no-verify", action="store_true", help="Skip post-upgrade self-check")

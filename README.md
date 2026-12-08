@@ -195,6 +195,10 @@ clhub upgrade
 clhub upgrade --claude-only
 clhub upgrade --clhub-only
 
+# In-place upgrade for non-git / archive installations (optional SHA-256 verification)
+clhub upgrade --from-archive ./clhub-v0.5.1.tar.gz --clhub-only --dry-run
+clhub upgrade --from-archive ./clhub-v0.5.1.tar.gz --sha256 <64-hex-sha256> --clhub-only
+
 # Roll back Claude Code CLI to a prior verified version
 clhub rollback 2.1.287
 ```

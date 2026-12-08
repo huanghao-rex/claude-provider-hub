@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
 import http.server
 import io
 import json
 import os
+import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import unittest
+import zipfile
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -611,6 +615,237 @@ class TestAutoUpdate(unittest.TestCase):
             upgrade.build_launchd_plist(hour=4, minute=60)
         with self.assertRaises(ValueError):
             upgrade.build_launchd_plist(hour=4, minute=15, registry="http://evil.example.com")
+
+
+class TestArchiveUpgrade(unittest.TestCase):
+    def _package_files(self, version: str, *, extra_files: dict[str, bytes] | None = None, install_rc: int = 0) -> dict[str, bytes]:
+        manifest = _sample_manifest(clhub={"latest": version})
+        files: dict[str, bytes] = {
+            "VERSION": f"{version}\n".encode("utf-8"),
+            "clhub": b"#!/usr/bin/env bash\necho '{\"providers\": [{\"id\": \"deepseek\"}]}'\n",
+            "compatibility.json": (json.dumps(manifest, indent=2) + "\n").encode("utf-8"),
+            "providers.json": json.dumps(
+                {"providers": [{"id": "deepseek", "protocol": "anthropic"}]}
+            ).encode("utf-8"),
+            "install.sh": (
+                f"#!/usr/bin/env bash\necho installed-{version} > \"$(dirname \"$0\")/.installed_marker\"\nexit {install_rc}\n"
+            ).encode("utf-8"),
+            "upgrade.py": f"# upgrade stub {version}\n".encode("utf-8"),
+            "clhub_bridge/helper.py": f"VERSION = {version!r}\n".encode("utf-8"),
+        }
+        if extra_files:
+            files.update(extra_files)
+        return files
+
+    def _write_install_dir(self, target: Path, version: str) -> None:
+        for rel, data in self._package_files(version).items():
+            dst = target / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(data)
+            if rel in upgrade.ARCHIVE_EXECUTABLE_FILES:
+                dst.chmod(0o755)
+
+    def _build_tar_gz(self, dest: Path, top_dir: str, files: dict[str, bytes]) -> str:
+        with tarfile.open(dest, "w:gz") as tf:
+            for rel, data in files.items():
+                arcname = f"{top_dir}/{rel}" if top_dir else rel
+                info = tarfile.TarInfo(name=arcname)
+                info.size = len(data)
+                info.mode = 0o755 if rel in upgrade.ARCHIVE_EXECUTABLE_FILES else 0o644
+                tf.addfile(info, io.BytesIO(data))
+        return hashlib.sha256(dest.read_bytes()).hexdigest()
+
+    def _build_zip(self, dest: Path, top_dir: str, files: dict[str, bytes]) -> str:
+        with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for rel, data in files.items():
+                arcname = f"{top_dir}/{rel}" if top_dir else rel
+                zi = zipfile.ZipInfo(arcname)
+                mode = 0o755 if rel in upgrade.ARCHIVE_EXECUTABLE_FILES else 0o644
+                zi.external_attr = (stat.S_IFREG | mode) << 16
+                zf.writestr(zi, data)
+        return hashlib.sha256(dest.read_bytes()).hexdigest()
+
+    def test_tar_gz_and_zip_in_place_upgrade_with_sha256_and_dry_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            install_dir = tmp_path / "clhub-install"
+            self._write_install_dir(install_dir, "0.5.0")
+
+            tar_path = tmp_path / "clhub-v0.5.1.tar.gz"
+            tar_sha = self._build_tar_gz(
+                tar_path,
+                "clhub-v0.5.1",
+                self._package_files("0.5.1", extra_files={"clhub_bridge/new_mod.py": b"X = 1\n"}),
+            )
+
+            ok_dry, msgs_dry, tx_dry = upgrade.upgrade_clhub_from_archive(
+                tar_path,
+                expected_sha256=tar_sha.upper(),
+                dry_run=True,
+                repo_dir=install_dir,
+            )
+            self.assertTrue(ok_dry, msgs_dry)
+            self.assertIsNone(tx_dry)
+            self.assertIn("0.5.0 -> 0.5.1", "\n".join(msgs_dry))
+            self.assertEqual(upgrade.read_local_clhub_version(install_dir), "0.5.0")
+            self.assertFalse((install_dir / "clhub_bridge" / "new_mod.py").exists())
+
+            ok, msgs, tx = upgrade.upgrade_clhub_from_archive(
+                tar_path,
+                expected_sha256=tar_sha,
+                dry_run=False,
+                repo_dir=install_dir,
+            )
+            try:
+                self.assertTrue(ok, msgs)
+                self.assertIsNotNone(tx)
+                self.assertEqual(upgrade.read_local_clhub_version(install_dir), "0.5.1")
+                self.assertTrue((install_dir / "clhub_bridge" / "new_mod.py").is_file())
+                self.assertEqual((install_dir / ".installed_marker").read_text(encoding="utf-8").strip(), "installed-0.5.1")
+                self.assertTrue(os.access(install_dir / "clhub", os.X_OK))
+            finally:
+                if tx:
+                    tx.cleanup()
+
+            # Upgrade again from opcpay-style zip (top-level claude-provider-hub/).
+            zip_path = tmp_path / "claude-provider-hub-v0.5.2.zip"
+            zip_sha = self._build_zip(zip_path, "claude-provider-hub", self._package_files("0.5.2"))
+            ok2, msgs2, tx2 = upgrade.upgrade_clhub_from_archive(
+                zip_path,
+                expected_sha256=zip_sha,
+                repo_dir=install_dir,
+            )
+            try:
+                self.assertTrue(ok2, msgs2)
+                self.assertEqual(upgrade.read_local_clhub_version(install_dir), "0.5.2")
+                self.assertEqual((install_dir / ".installed_marker").read_text(encoding="utf-8").strip(), "installed-0.5.2")
+            finally:
+                if tx2:
+                    tx2.cleanup()
+
+    def test_archive_upgrade_fail_closed_security_and_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            install_dir = tmp_path / "clhub-install"
+            self._write_install_dir(install_dir, "0.5.1")
+
+            good_zip = tmp_path / "clhub-v0.5.2.zip"
+            good_sha = self._build_zip(good_zip, "clhub-v0.5.2", self._package_files("0.5.2"))
+
+            # Bad SHA-256 format & mismatch
+            ok, msgs, _ = upgrade.upgrade_clhub_from_archive(good_zip, expected_sha256="not-hex", repo_dir=install_dir)
+            self.assertFalse(ok)
+            self.assertIn("Invalid --sha256", "\n".join(msgs))
+
+            ok, msgs, _ = upgrade.upgrade_clhub_from_archive(good_zip, expected_sha256="0" * 64, repo_dir=install_dir)
+            self.assertFalse(ok)
+            self.assertIn("SHA-256 mismatch", "\n".join(msgs))
+
+            # Path traversal (Zip Slip)
+            slip_zip = tmp_path / "slip.zip"
+            with zipfile.ZipFile(slip_zip, "w") as zf:
+                zf.writestr("../evil.txt", "pwned")
+            ok, msgs, _ = upgrade.upgrade_clhub_from_archive(slip_zip, repo_dir=install_dir)
+            self.assertFalse(ok)
+            self.assertIn("unsafe path", "\n".join(msgs))
+
+            # Symlink in tar.gz
+            sym_tar = tmp_path / "sym.tar.gz"
+            with tarfile.open(sym_tar, "w:gz") as tf:
+                sym = tarfile.TarInfo("clhub-v0.5.2/link")
+                sym.type = tarfile.SYMTYPE
+                sym.linkname = "/etc/passwd"
+                tf.addfile(sym)
+            ok, msgs, _ = upgrade.upgrade_clhub_from_archive(sym_tar, repo_dir=install_dir)
+            self.assertFalse(ok)
+            self.assertIn("disallowed file type", "\n".join(msgs))
+
+            # Forbidden files (.env, .git, .log, .claude.json)
+            for bad_rel in (".env", ".git/config", "bridge_debug.log", ".claude.json"):
+                bad_zip = tmp_path / f"bad-{bad_rel.replace('/', '_')}.zip"
+                self._build_zip(bad_zip, "clhub-v0.5.2", self._package_files("0.5.2", extra_files={bad_rel: b"x"}))
+                ok, msgs, _ = upgrade.upgrade_clhub_from_archive(bad_zip, repo_dir=install_dir)
+                self.assertFalse(ok, f"{bad_rel} should be rejected")
+                self.assertIn("forbidden", "\n".join(msgs))
+
+            # Downgrade blocked without --force, allowed with --force
+            old_zip = tmp_path / "clhub-v0.4.0.zip"
+            self._build_zip(old_zip, "clhub-v0.4.0", self._package_files("0.4.0"))
+            ok, msgs, _ = upgrade.upgrade_clhub_from_archive(old_zip, repo_dir=install_dir)
+            self.assertFalse(ok)
+            self.assertIn("older than installed", "\n".join(msgs))
+            self.assertEqual(upgrade.read_local_clhub_version(install_dir), "0.5.1")
+
+            ok_f, msgs_f, tx_f = upgrade.upgrade_clhub_from_archive(old_zip, force=True, repo_dir=install_dir)
+            try:
+                self.assertTrue(ok_f, msgs_f)
+                self.assertEqual(upgrade.read_local_clhub_version(install_dir), "0.4.0")
+            finally:
+                if tx_f:
+                    tx_f.cleanup()
+
+            # Git checkout refused without --force
+            (install_dir / ".git").mkdir()
+            ok_g, msgs_g, _ = upgrade.upgrade_clhub_from_archive(good_zip, expected_sha256=good_sha, repo_dir=install_dir)
+            self.assertFalse(ok_g)
+            self.assertIn("git checkout", "\n".join(msgs_g))
+
+    def test_archive_upgrade_rolls_back_on_install_sh_or_verify_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            install_dir = tmp_path / "clhub-install"
+            self._write_install_dir(install_dir, "0.5.0")
+            orig_helper = (install_dir / "clhub_bridge" / "helper.py").read_text(encoding="utf-8")
+
+            # 1) install.sh returns non-zero -> automatic rollback removes new files and restores old files
+            bad_install_zip = tmp_path / "clhub-v0.5.1-bad-install.zip"
+            self._build_zip(
+                bad_install_zip,
+                "clhub-v0.5.1",
+                self._package_files(
+                    "0.5.1",
+                    extra_files={"extra_dir/added.txt": b"temp"},
+                    install_rc=1,
+                ),
+            )
+            ok, msgs, tx = upgrade.upgrade_clhub_from_archive(bad_install_zip, repo_dir=install_dir)
+            self.assertFalse(ok)
+            self.assertIsNone(tx)
+            self.assertIn("rolled back", "\n".join(msgs))
+            self.assertEqual(upgrade.read_local_clhub_version(install_dir), "0.5.0")
+            self.assertEqual((install_dir / "clhub_bridge" / "helper.py").read_text(encoding="utf-8"), orig_helper)
+            self.assertFalse((install_dir / "extra_dir" / "added.txt").exists())
+            self.assertFalse((install_dir / "extra_dir").exists())
+
+            # 2) CLI flag validation & post-upgrade verification failure rollback via cmd_upgrade
+            good_zip = tmp_path / "clhub-v0.5.2.zip"
+            self._build_zip(
+                good_zip,
+                "clhub-v0.5.2",
+                self._package_files("0.5.2", extra_files={"new_sub/file.txt": b"added"}),
+            )
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc_conflict = upgrade.main(["upgrade", "--offline", "--claude-only", "--from-archive", str(good_zip)])
+            self.assertEqual(rc_conflict, 1)
+            self.assertIn("cannot be combined", err_buf.getvalue())
+
+            err_buf2 = io.StringIO()
+            with redirect_stderr(err_buf2):
+                rc_sha_only = upgrade.main(["upgrade", "--offline", "--sha256", "0" * 64])
+            self.assertEqual(rc_sha_only, 1)
+            self.assertIn("requires --from-archive", err_buf2.getvalue())
+
+            with mock.patch.object(upgrade, "REPO_DIR", install_dir), mock.patch.object(
+                upgrade, "_verify_after_upgrade", return_value=(False, ["[FAIL] simulated check failure"])
+            ), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err_v:
+                rc_verify = upgrade.main(
+                    ["upgrade", "--offline", "--clhub-only", "--no-snapshot", "--from-archive", str(good_zip)]
+                )
+            self.assertEqual(rc_verify, 1)
+            self.assertIn("Rolled back clhub files", err_v.getvalue())
+            self.assertEqual(upgrade.read_local_clhub_version(install_dir), "0.5.0")
+            self.assertFalse((install_dir / "new_sub" / "file.txt").exists())
 
 
 if __name__ == "__main__":
