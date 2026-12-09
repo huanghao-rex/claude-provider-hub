@@ -264,7 +264,7 @@ print("  clhub doctor [--json] [--offline] [--refresh] # Unified health & config
 print("  clhub bridge <status|breaker|start|stop|restart> # Inspect bridge, telemetry & circuit breakers")
 print("  clhub ledger [summary|tasks|worktrees|tail|export|prune] # Task & worktree usage/cost ledger")
 print("  clhub budget [status|set|clear|check]         # USD budget caps & automatic free-tier downgrade")
-print("  clhub export <provider> [--target multica|orca|env|json] # Zero-mod config for Multica/Orca")
+print("  clhub export <provider> [--target multica|orca|codex|opencode|env|json] # Zero-mod config")
 print("  clhub key set <provider>                      # Configure API key for provider")
 print("  clhub check <provider> [--dry-run] [--json]   # Probe or inspect provider configuration")
 print("  clhub sync-models [provider|all]              # Sync live model lists into local cache")

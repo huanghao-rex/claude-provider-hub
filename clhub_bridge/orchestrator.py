@@ -15,6 +15,7 @@ from pathlib import Path
 import shlex
 import sys
 from typing import Any, Dict, List, Optional, Tuple
+import urllib.parse
 
 REPO_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_REGISTRY = REPO_DIR / "providers.json"
@@ -114,6 +115,33 @@ def _mask_secret(value: Optional[str], source: str) -> str:
     return f"<REDACTED:{source}:{value[:4]}...{value[-4:]}>"
 
 
+def _resolve_bridge_token(home_dir: Path) -> Tuple[str, str]:
+    token_path = home_dir / ".claude-agy" / "bridge_token"
+    if token_path.is_file():
+        tok = token_path.read_text(encoding="utf-8").strip()
+        if tok:
+            return tok, f"file:{token_path}"
+    return "clhub-local-auth", "default:clhub-local-auth"
+
+
+def _build_openai_base_url(
+    port: int,
+    pid: str,
+    proto: str,
+    base_url: str,
+    task_id: Optional[str] = None,
+    worktree: Optional[str] = None,
+) -> str:
+    if proto not in ("local-process", "openai-chat", "anthropic"):
+        return base_url
+    prefix = f"http://127.0.0.1:{port}" if proto == "local-process" else f"http://127.0.0.1:{port}/providers/{pid}"
+    if task_id and task_id.strip():
+        prefix += f"/tasks/{urllib.parse.quote(task_id.strip(), safe='@._-')}"
+    if worktree and worktree.strip():
+        prefix += f"/wt/{urllib.parse.quote(worktree.strip(), safe='@._-')}"
+    return f"{prefix}/v1"
+
+
 def build_export_spec(
     provider_query: str,
     *,
@@ -150,12 +178,13 @@ def build_export_spec(
     effective_model = explicit_model or saved_model or default_model
 
     secret_val, secret_source = _resolve_secret(provider, home_dir=home, environ=env_src)
+    bridge_token_val, bridge_token_source = _resolve_bridge_token(home)
     use_direct = bool(direct_anthropic or env_src.get("CLHUB_DIRECT_ANTHROPIC") == "1")
+    bridge_supported = proto in ("local-process", "openai-chat", "anthropic")
     requires_bridge = proto in ("local-process", "openai-chat") or (proto == "anthropic" and not use_direct)
 
     if proto == "local-process":
         anthropic_base_url = f"http://127.0.0.1:{port}"
-        openai_base_url = f"http://127.0.0.1:{port}/v1"
         sonnet_model = env_src.get("CLHUB_AGY_SONNET_MODEL") or "gemini-4-carbon-medium"
         opus_model = env_src.get("CLHUB_AGY_OPUS_MODEL") or "gemini-4-hydrogen-high"
         fast_model = env_src.get("CLHUB_AGY_FAST_MODEL") or "gemini-3.8-flash-high"
@@ -163,21 +192,23 @@ def build_export_spec(
         subagent_model = env_src.get("CLHUB_SUBAGENT_MODEL") or fast_model
     elif proto == "openai-chat":
         anthropic_base_url = f"http://127.0.0.1:{port}/providers/{pid}"
-        openai_base_url = f"http://127.0.0.1:{port}/providers/{pid}/v1"
         opus_model = sonnet_model = haiku_model = subagent_model = effective_model
     elif proto == "anthropic":
         anthropic_base_url = base_url if use_direct else f"http://127.0.0.1:{port}/providers/{pid}"
-        openai_base_url = f"http://127.0.0.1:{port}/providers/{pid}/v1"
         opus_model = sonnet_model = haiku_model = subagent_model = effective_model
     elif pid == "codex" and auth == "subscription":
         anthropic_base_url = base_url
-        openai_base_url = base_url
         opus_model = sonnet_model = haiku_model = subagent_model = effective_model
     else:
         raise ValueError(f"Unsupported protocol '{proto}' for provider '{pid}'")
 
+    openai_base_url = _build_openai_base_url(
+        port, pid, proto, base_url, task_id=task_id, worktree=worktree
+    )
+
     ready = (auth in ("subscription", "local")) or (secret_val is not None)
     token_value = secret_val if (reveal_secrets and secret_val is not None) else _mask_secret(secret_val, secret_source)
+    bridge_token_display = bridge_token_val if reveal_secrets else _mask_secret(bridge_token_val, bridge_token_source)
 
     env_map: Dict[str, str] = {
         "CLAUDE_CONFIG_DIR": str(profile_dir),
@@ -216,6 +247,12 @@ def build_export_spec(
     if not ready:
         prerequisites.append(f"clhub key set {pid}")
 
+    bridge_prerequisites: List[str] = []
+    if bridge_supported:
+        bridge_prerequisites.append(f"clhub bridge start --port {port}")
+    if not ready:
+        bridge_prerequisites.append(f"clhub key set {pid}")
+
     multica_block = {
         "runtime_cli": "claude" if pid != "codex" else "codex",
         "agent_name_suggestion": f"{pid.capitalize()} Agent (via clhub)",
@@ -245,6 +282,109 @@ def build_export_spec(
         "prerequisites": prerequisites,
     }
 
+    codex_provider_key = f"clhub_{pid.replace('-', '_')}"
+    codex_env: Dict[str, str] = {
+        "CLHUB_BRIDGE_TOKEN": bridge_token_display,
+        "OPENAI_BASE_URL": openai_base_url,
+        "OPENAI_API_KEY": bridge_token_display,
+    }
+    if task_id and task_id.strip():
+        codex_env["CLHUB_TASK_ID"] = task_id.strip()
+    if worktree and worktree.strip():
+        codex_env["CLHUB_WORKTREE"] = worktree.strip()
+
+    codex_toml = "\n".join([
+        f"[model_providers.{codex_provider_key}]",
+        f'name = "clhub ({name})"',
+        f'base_url = "{openai_base_url}"',
+        'env_key = "CLHUB_BRIDGE_TOKEN"',
+        'wire_api = "responses"',
+        "",
+        f"[profiles.{codex_provider_key}]",
+        f'model_provider = "{codex_provider_key}"',
+        f'model = "{effective_model}"',
+    ])
+    codex_token_prefix = (
+        f"CLHUB_BRIDGE_TOKEN={shlex.quote(bridge_token_val)}"
+        if reveal_secrets
+        else 'CLHUB_BRIDGE_TOKEN="$(cat ~/.claude-agy/bridge_token)"'
+    )
+    codex_oneshot_parts = [
+        codex_token_prefix,
+        "codex",
+        "-c", shlex.quote(f'model_provider="{codex_provider_key}"'),
+        "-c", shlex.quote(f'model="{effective_model}"'),
+        "-c", shlex.quote(f"model_providers.{codex_provider_key}.base_url={json.dumps(openai_base_url)}"),
+        "-c", shlex.quote(f'model_providers.{codex_provider_key}.env_key="CLHUB_BRIDGE_TOKEN"'),
+        "-c", shlex.quote(f'model_providers.{codex_provider_key}.wire_api="responses"'),
+    ]
+    codex_oneshot_cmd = " ".join(codex_oneshot_parts)
+    codex_profile_cmd = f"{codex_token_prefix} codex --profile {codex_provider_key}"
+    codex_block = {
+        "supported": bridge_supported,
+        "provider_key": codex_provider_key,
+        "profile_name": codex_provider_key,
+        "wire_api": "responses",
+        "base_url": openai_base_url,
+        "model": effective_model,
+        "env": codex_env,
+        "config_toml": codex_toml if bridge_supported else "",
+        "profile_launch_cmd": codex_profile_cmd if bridge_supported else "codex",
+        "oneshot_cmd": codex_oneshot_cmd if bridge_supported else "codex",
+        "prerequisites": bridge_prerequisites,
+        "notes": (
+            "Routes Codex CLI /v1/responses traffic through local clhub bridge (with ledger & budget guardrails). "
+            "Authenticates with local bridge_token so upstream provider API keys remain inside clhub."
+            if bridge_supported
+            else "Provider 'codex' uses an external subscription bridge; run native 'codex' directly instead of routing through clhub bridge."
+        ),
+    }
+
+    opencode_provider_id = f"clhub-{pid}"
+    opencode_models: Dict[str, Dict[str, str]] = {}
+    if effective_model:
+        opencode_models[effective_model] = {"name": effective_model}
+    if default_model and default_model not in opencode_models:
+        opencode_models[default_model] = {"name": default_model}
+    opencode_api_key = bridge_token_val if reveal_secrets else "{env:CLHUB_BRIDGE_TOKEN}"
+    opencode_config = {
+        "$schema": "https://opencode.ai/config.json",
+        "provider": {
+            opencode_provider_id: {
+                "npm": "@ai-sdk/openai-compatible",
+                "name": f"clhub ({name})",
+                "options": {
+                    "baseURL": openai_base_url,
+                    "apiKey": opencode_api_key,
+                },
+                "models": opencode_models,
+            }
+        },
+        "model": f"{opencode_provider_id}/{effective_model}",
+    }
+    opencode_block = {
+        "supported": bridge_supported,
+        "provider_id": opencode_provider_id,
+        "model": f"{opencode_provider_id}/{effective_model}",
+        "base_url": openai_base_url,
+        "env": {
+            "CLHUB_BRIDGE_TOKEN": bridge_token_display,
+        },
+        "config": opencode_config if bridge_supported else {},
+        "launch_cmd": (
+            f"{codex_token_prefix} opencode"
+            if bridge_supported
+            else "opencode"
+        ),
+        "prerequisites": bridge_prerequisites,
+        "notes": (
+            "Save as opencode.json in your project root or merge into ~/.config/opencode/opencode.json. "
+            "Defaults to {env:CLHUB_BRIDGE_TOKEN} so local secrets are not committed to git."
+            if bridge_supported
+            else "Provider 'codex' uses an external subscription bridge; use OpenCode's native OpenAI/Codex login instead."
+        ),
+    }
+
     return {
         "schema_version": 1,
         "provider": pid,
@@ -264,6 +404,8 @@ def build_export_spec(
         "env": env_map,
         "multica": multica_block,
         "orca": orca_block,
+        "codex": codex_block,
+        "opencode": opencode_block,
     }
 
 
@@ -324,22 +466,80 @@ def format_orca(spec: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def format_codex(spec: Dict[str, Any]) -> str:
+    c = spec["codex"]
+    lines = [
+        f"=== CLHUB -> CODEX CLI ZERO-MODIFICATION CONFIG ({spec['provider']}) ===",
+        f"Provider        : {spec['name']} ({spec['provider']}, protocol={spec['protocol']})",
+        f"Ready           : {'YES' if spec['ready'] else 'NO (missing key)'}",
+        f"Wire API        : {c['wire_api']} ({c['base_url']})",
+        f"Effective Model : {c['model']}",
+    ]
+    if not c["supported"]:
+        lines.append("")
+        lines.append(f"Note: {c['notes']}")
+        return "\n".join(lines)
+    if c["prerequisites"]:
+        lines.append("Prerequisites   :")
+        for pre in c["prerequisites"]:
+            lines.append(f"  $ {pre}")
+    lines.append("")
+    lines.append("[Option 1 - Zero-File One-Liner] Launch Codex CLI directly via clhub bridge:")
+    lines.append(f"  {c['oneshot_cmd']}")
+    lines.append("")
+    lines.append("[Option 2 - Persistent Profile] Append to ~/.codex/config.toml:")
+    for toml_line in c["config_toml"].splitlines():
+        lines.append(f"  {toml_line}" if toml_line else "")
+    lines.append("")
+    lines.append("Then run:")
+    lines.append(f"  {c['profile_launch_cmd']}")
+    return "\n".join(lines)
+
+
+def format_opencode(spec: Dict[str, Any]) -> str:
+    oc = spec["opencode"]
+    lines = [
+        f"=== CLHUB -> OPENCODE ZERO-MODIFICATION CONFIG ({spec['provider']}) ===",
+        f"Provider        : {spec['name']} ({spec['provider']}, protocol={spec['protocol']})",
+        f"Ready           : {'YES' if spec['ready'] else 'NO (missing key)'}",
+        f"OpenAI Base URL : {oc['base_url']}",
+        f"OpenCode Model  : {oc['model']}",
+    ]
+    if not oc["supported"]:
+        lines.append("")
+        lines.append(f"Note: {oc['notes']}")
+        return "\n".join(lines)
+    if oc["prerequisites"]:
+        lines.append("Prerequisites   :")
+        for pre in oc["prerequisites"]:
+            lines.append(f"  $ {pre}")
+    lines.append("")
+    lines.append("Save as opencode.json (project root) or merge into ~/.config/opencode/opencode.json:")
+    if not spec["secrets_revealed"]:
+        lines.append("  (Uses {env:CLHUB_BRIDGE_TOKEN} so secrets stay out of git; pass --reveal-secrets to inline token)")
+    lines.append(json.dumps(oc["config"], indent=2, ensure_ascii=False))
+    lines.append("")
+    lines.append("Launch OpenCode with local bridge auth:")
+    lines.append(f"  {oc['launch_cmd']}")
+    return "\n".join(lines)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="clhub export",
-        description="Export zero-modification environment and integration config for Multica, Orca, or shell.",
+        description="Export zero-modification environment and integration config for Multica, Orca, Codex CLI, OpenCode, or shell.",
     )
     parser.add_argument("provider", help="Provider ID or alias (e.g. agy, deepseek, clds, qwen, gemini)")
     parser.add_argument(
         "--target",
         "-t",
-        choices=("multica", "orca", "env", "json"),
+        choices=("multica", "orca", "codex", "opencode", "env", "json"),
         default="multica",
         help="Output target format (default: multica)",
     )
     parser.add_argument("--model", help="Override default/profile model")
-    parser.add_argument("--task-id", help="Optional task/issue tag (exported as CLHUB_TASK_ID + X-Clhub-Task-Id)")
-    parser.add_argument("--worktree", help="Optional worktree/branch tag (exported as CLHUB_WORKTREE + X-Clhub-Worktree)")
+    parser.add_argument("--task-id", help="Optional task/issue tag (exported as CLHUB_TASK_ID + X-Clhub-Task-Id / URL prefix)")
+    parser.add_argument("--worktree", help="Optional worktree/branch tag (exported as CLHUB_WORKTREE + X-Clhub-Worktree / URL prefix)")
     parser.add_argument("--port", type=int, default=DEFAULT_BRIDGE_PORT, help="Local bridge port (default: 58488)")
     parser.add_argument(
         "--reveal-secrets",
@@ -381,6 +581,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(format_multica(spec))
     elif args.target == "orca":
         print(format_orca(spec))
+    elif args.target == "codex":
+        print(format_codex(spec))
+    elif args.target == "opencode":
+        print(format_opencode(spec))
     elif args.target == "env":
         print(format_env_shell(spec))
     return 0
