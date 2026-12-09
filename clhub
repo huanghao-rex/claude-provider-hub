@@ -265,6 +265,8 @@ print("  clhub ui [--no-open] [--json]                 # Open local read-only we
 print("  clhub bridge <status|breaker|start|stop|restart> # Inspect bridge, telemetry & circuit breakers")
 print("  clhub ledger [summary|tasks|worktrees|models|protocols|tail|export|report|prune] # Usage & cost ledger")
 print("  clhub budget [status|set|clear|check]         # USD budget caps & automatic free-tier downgrade")
+print("  clhub pricing [show|set|reset]                # Custom USD/1M token pricing overrides")
+print("  clhub route [show|set|clear|dry-run]          # Smart scenario routing rules & preview")
 print("  clhub alert [status|set|test|history|clear]   # Proactive macOS & webhook alerts")
 print("  clhub export <provider> [--target multica|orca|codex|opencode|env|json] # Zero-mod config")
 print("  clhub key set <provider>                      # Configure API key for provider")
@@ -760,6 +762,14 @@ validate_account_id(sys.argv[1])
         budget)
           shift
           PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m clhub_bridge.budget "$@"
+          exit $? ;;
+        pricing)
+          shift
+          PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m clhub_bridge.pricing "$@"
+          exit $? ;;
+        route)
+          shift
+          PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m clhub_bridge.router "$@"
           exit $? ;;
         alert)
           shift

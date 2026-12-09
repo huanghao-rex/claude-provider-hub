@@ -73,6 +73,7 @@ def collect_dashboard_payload(
     lg = ledger or get_ledger()
     summary = lg.summary(since_seconds=since_sec, top_n=15)
     summary_24h = lg.summary(since_seconds=86400.0, top_n=5)
+    trend = lg.trend_series(since_seconds=since_sec, window=win)
     recent = lg.recent(limit=max(1, min(100, int(recent_limit))))
     budget = collect_budget_status(ledger=lg)
 
@@ -108,6 +109,7 @@ def collect_dashboard_payload(
         },
         "breakers": breakers or {"open_count": 0, "open_providers": [], "half_open_providers": [], "providers": {}},
         "budget": budget,
+        "trend": trend,
         "ledger_24h": summary_24h.get("totals") or {},
         "ledger": {
             "totals": summary.get("totals") or {},
@@ -742,6 +744,38 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     border: 1px solid var(--border);
     color: var(--accent-hi);
   }
+  .trend-wrap {
+    width: 100%;
+    overflow-x: auto;
+  }
+  .trend-svg {
+    width: 100%;
+    height: 186px;
+    display: block;
+  }
+  .trend-grid {
+    stroke: var(--border);
+    stroke-width: 1;
+    stroke-dasharray: 3 4;
+  }
+  .trend-axis {
+    fill: var(--muted);
+    font-family: var(--mono);
+    font-size: 10px;
+  }
+  .trend-line {
+    fill: none;
+    stroke-width: 2.2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .trend-dot {
+    stroke: var(--surface);
+    stroke-width: 1.8;
+    cursor: pointer;
+    transition: r 0.12s ease;
+  }
+  .trend-dot:hover { r: 5; }
   footer {
     margin-top: 28px;
     padding-top: 16px;
@@ -838,6 +872,20 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     </article>
   </section>
 
+  <section class="card" style="margin-top:16px;">
+    <div class="section-head">
+      <div class="section-title-group">
+        <h2 class="section-title">Spend &amp; Request Trend</h2>
+        <span class="section-caption" id="trend-caption">Loading time series...</span>
+      </div>
+      <div class="seg-group" id="trend-metric-seg" role="group" aria-label="Trend metric">
+        <button class="seg-btn active" data-metric="cost" type="button">Spend (USD)</button>
+        <button class="seg-btn" data-metric="requests" type="button">Requests</button>
+      </div>
+    </div>
+    <div class="trend-wrap" id="trend-body"></div>
+  </section>
+
   <section class="grid-2">
     <article class="card">
       <div class="section-head">
@@ -909,6 +957,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 (function () {
   const RING_CIRC = 2 * Math.PI * 24;
   let currentWindow = "7d";
+  let currentTrendMetric = "cost";
   let currentDim = "by_provider";
   let currentKey = "provider";
   let currentLabel = "provider";
@@ -1246,6 +1295,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     $("ms-retries").textContent = String(ur.total_retries || 0);
     $("ms-provs").textContent = String(provs.length || 0);
 
+    renderTrend(data.trend);
     renderBudget(bud);
     renderBreakers(data.breakers, b.ingress_endpoints);
     renderBreakdown(data);
@@ -1305,6 +1355,96 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       b.classList.toggle("active", b === btn);
     }
     if (lastData) renderBreakdown(lastData);
+  });
+  function svgEl(tag, attrs, text) {
+    const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v !== null && v !== undefined) node.setAttribute(k, String(v));
+      }
+    }
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function renderTrend(trend) {
+    const container = $("trend-body");
+    clearNode(container);
+    const pts = (trend && trend.points) || [];
+    const isCost = currentTrendMetric === "cost";
+    const gran = (trend && trend.granularity === "hour") ? "hourly" : "daily";
+    const peakVal = isCost ? Number((trend && trend.max_cost_usd) || 0) : Number((trend && trend.max_requests) || 0);
+    const totVal = isCost ? Number((trend && trend.total_cost_usd) || 0) : Number((trend && trend.total_requests) || 0);
+    const peakStr = isCost ? fmtUsd(peakVal) : `${peakVal} reqs`;
+    const totStr = isCost ? `${fmtUsd(totVal)} USD` : `${totVal} reqs`;
+    $("trend-caption").textContent = `${gran} · window ${currentWindow} · peak ${peakStr} · total ${totStr}`;
+
+    if (!pts.length || peakVal <= 0) {
+      container.appendChild(el("div", { class: "empty" }, `No ${isCost ? "spend" : "request"} activity recorded in the ${currentWindow} window.`));
+      return;
+    }
+
+    const W = 920, H = 186;
+    const padL = 58, padR = 16, padT = 14, padB = 28;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const maxY = peakVal * 1.12;
+    const strokeColor = isCost ? "var(--accent)" : "var(--ok)";
+    const gradId = isCost ? "trendGradCost" : "trendGradReq";
+
+    const svg = svgEl("svg", { class: "trend-svg", viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "Usage trend chart" });
+    const defs = svgEl("defs");
+    const grad = svgEl("linearGradient", { id: gradId, x1: "0", y1: "0", x2: "0", y2: "1" });
+    grad.appendChild(svgEl("stop", { offset: "0%", "stop-color": strokeColor, "stop-opacity": "0.28" }));
+    grad.appendChild(svgEl("stop", { offset: "100%", "stop-color": strokeColor, "stop-opacity": "0.02" }));
+    defs.appendChild(grad);
+    svg.appendChild(defs);
+
+    for (const frac of [0, 0.5, 1]) {
+      const y = padT + plotH * (1 - frac);
+      svg.appendChild(svgEl("line", { class: "trend-grid", x1: padL, y1: y.toFixed(1), x2: W - padR, y2: y.toFixed(1) }));
+      const tickVal = maxY * frac;
+      const lbl = isCost ? (tickVal >= 1 ? "$" + tickVal.toFixed(2) : "$" + tickVal.toFixed(4)) : String(Math.round(tickVal));
+      svg.appendChild(svgEl("text", { class: "trend-axis", x: padL - 8, y: (y + 3.5).toFixed(1), "text-anchor": "end" }, lbl));
+    }
+
+    const coords = pts.map((p, idx) => {
+      const x = pts.length === 1 ? padL + plotW / 2 : padL + (idx / (pts.length - 1)) * plotW;
+      const val = isCost ? Number(p.cost_usd || 0) : Number(p.requests || 0);
+      const y = padT + plotH - (val / maxY) * plotH;
+      return { x, y, p, val };
+    });
+
+    const linePts = coords.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(" ");
+    const baseY = (padT + plotH).toFixed(1);
+    const areaD = `M ${coords[0].x.toFixed(1)} ${baseY} ` +
+      coords.map((c) => `L ${c.x.toFixed(1)} ${c.y.toFixed(1)}`).join(" ") +
+      ` L ${coords[coords.length - 1].x.toFixed(1)} ${baseY} Z`;
+
+    svg.appendChild(svgEl("path", { d: areaD, fill: `url(#${gradId})` }));
+    svg.appendChild(svgEl("polyline", { class: "trend-line", points: linePts, stroke: strokeColor }));
+
+    const labelStep = Math.max(1, Math.ceil(pts.length / 8));
+    coords.forEach((c, idx) => {
+      const dot = svgEl("circle", { class: "trend-dot", cx: c.x.toFixed(1), cy: c.y.toFixed(1), r: c.val > 0 ? "3.2" : "2", fill: strokeColor });
+      dot.appendChild(svgEl("title", null, `${c.p.bucket}: ${fmtUsd(c.p.cost_usd)} · ${c.p.requests} reqs · ${fmtTokens(c.p.tokens)} tok`));
+      svg.appendChild(dot);
+      if (idx === 0 || idx === pts.length - 1 || idx % labelStep === 0) {
+        svg.appendChild(svgEl("text", { class: "trend-axis", x: c.x.toFixed(1), y: H - 8, "text-anchor": "middle" }, c.p.label));
+      }
+    });
+
+    container.appendChild(svg);
+  }
+
+  $("trend-metric-seg").addEventListener("click", (e) => {
+    const btn = e.target.closest("button.seg-btn");
+    if (!btn) return;
+    currentTrendMetric = btn.dataset.metric || "cost";
+    for (const b of $("trend-metric-seg").querySelectorAll("button.seg-btn")) {
+      b.classList.toggle("active", b === btn);
+    }
+    if (lastData) renderTrend(lastData.trend);
   });
   $("recent-filter").addEventListener("input", (e) => {
     filterQuery = e.target.value || "";

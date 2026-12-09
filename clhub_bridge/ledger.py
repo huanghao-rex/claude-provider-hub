@@ -496,6 +496,121 @@ class UsageLedger:
                 cur = conn.execute("DELETE FROM events WHERE ts < ?", (cutoff,))
                 return int(cur.rowcount or 0)
 
+    def trend_series(
+        self,
+        *,
+        since_seconds: Optional[float] = 7 * 86400.0,
+        window: str = "7d",
+        now: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Aggregate cost and request counts into hourly (24h) or daily buckets."""
+        now_ts = float(now) if now is not None else time.time()
+        win = (window or "7d").strip().lower()
+        hourly = win == "24h" or (since_seconds is not None and float(since_seconds) <= 48 * 3600.0)
+        granularity = "hour" if hourly else "day"
+        sql_fmt = "%Y-%m-%d %H:00" if hourly else "%Y-%m-%d"
+        py_fmt = "%Y-%m-%d %H:00" if hourly else "%Y-%m-%d"
+
+        clauses: List[str] = []
+        params: List[Any] = []
+        if since_seconds is not None:
+            clauses.append("ts >= ?")
+            params.append(now_ts - float(since_seconds))
+        where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+
+        with self._lock:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    f"""
+                    SELECT
+                        strftime('{sql_fmt}', ts, 'unixepoch', 'localtime') AS bucket,
+                        COUNT(*) AS requests,
+                        SUM(CASE WHEN status != 'ok' THEN 1 ELSE 0 END) AS error_requests,
+                        COALESCE(SUM(input_tokens + cache_read_tokens + cache_creation_tokens + output_tokens), 0) AS tokens,
+                        COALESCE(SUM(cost_usd), 0.0) AS cost_usd
+                    FROM events{where_sql}
+                    GROUP BY bucket
+                    ORDER BY bucket ASC
+                    """,
+                    params,
+                ).fetchall()
+
+        observed: Dict[str, Dict[str, Any]] = {}
+        for r in rows:
+            bkey = str(r["bucket"] or "")
+            if not bkey:
+                continue
+            observed[bkey] = {
+                "requests": int(r["requests"] or 0),
+                "error_requests": int(r["error_requests"] or 0),
+                "tokens": int(r["tokens"] or 0),
+                "cost_usd": round(float(r["cost_usd"] or 0.0), 6),
+            }
+
+        bucket_keys: List[str] = []
+        if hourly:
+            count = 24
+            base_sec = int(now_ts // 3600) * 3600
+            for i in range(count - 1, -1, -1):
+                bkey = time.strftime(py_fmt, time.localtime(base_sec - i * 3600))
+                if bkey not in bucket_keys:
+                    bucket_keys.append(bkey)
+        elif win in ("7d", "30d"):
+            count = 7 if win == "7d" else 30
+            lt_now = time.localtime(now_ts)
+            noon_today = time.mktime((lt_now.tm_year, lt_now.tm_mon, lt_now.tm_mday, 12, 0, 0, 0, 0, -1))
+            for i in range(count - 1, -1, -1):
+                bkey = time.strftime(py_fmt, time.localtime(noon_today - i * 86400))
+                if bkey not in bucket_keys:
+                    bucket_keys.append(bkey)
+        else:
+            bucket_keys = sorted(observed.keys())
+            if not bucket_keys:
+                lt_now = time.localtime(now_ts)
+                noon_today = time.mktime((lt_now.tm_year, lt_now.tm_mon, lt_now.tm_mday, 12, 0, 0, 0, 0, -1))
+                for i in range(6, -1, -1):
+                    bucket_keys.append(time.strftime(py_fmt, time.localtime(noon_today - i * 86400)))
+
+        for k in sorted(observed.keys()):
+            if k not in bucket_keys:
+                bucket_keys.append(k)
+        bucket_keys.sort()
+
+        points: List[Dict[str, Any]] = []
+        max_cost = 0.0
+        max_reqs = 0
+        total_cost = 0.0
+        total_reqs = 0
+        for bkey in bucket_keys:
+            item = observed.get(bkey) or {"requests": 0, "error_requests": 0, "tokens": 0, "cost_usd": 0.0}
+            label = bkey[11:16] if hourly and len(bkey) >= 16 else bkey[5:10] if len(bkey) >= 10 else bkey
+            c = round(float(item["cost_usd"]), 6)
+            rq = int(item["requests"])
+            max_cost = max(max_cost, c)
+            max_reqs = max(max_reqs, rq)
+            total_cost += c
+            total_reqs += rq
+            points.append(
+                {
+                    "bucket": bkey,
+                    "label": label,
+                    "requests": rq,
+                    "error_requests": int(item["error_requests"]),
+                    "tokens": int(item["tokens"]),
+                    "cost_usd": c,
+                }
+            )
+
+        return {
+            "window": win,
+            "granularity": granularity,
+            "points": points,
+            "max_cost_usd": round(max_cost, 6),
+            "max_requests": max_reqs,
+            "total_cost_usd": round(total_cost, 6),
+            "total_requests": total_reqs,
+        }
+
 
 _DEFAULT_LEDGER: Optional[UsageLedger] = None
 _DEFAULT_LEDGER_LOCK = threading.Lock()
