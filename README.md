@@ -200,8 +200,8 @@ clhub upgrade --claude-only
 clhub upgrade --clhub-only
 
 # In-place upgrade for non-git / archive installations (optional SHA-256 verification)
-clhub upgrade --from-archive ./clhub-v0.6.0.tar.gz --clhub-only --dry-run
-clhub upgrade --from-archive ./clhub-v0.6.0.tar.gz --sha256 <64-hex-sha256> --clhub-only
+clhub upgrade --from-archive ./clhub-v0.7.0.tar.gz --clhub-only --dry-run
+clhub upgrade --from-archive ./clhub-v0.7.0.tar.gz --sha256 <64-hex-sha256> --clhub-only
 
 # Download from a trusted HTTPS release URL and auto-verify against sibling SHA256SUMS
 clhub upgrade --from-url <https-release-archive-url> --clhub-only --dry-run
@@ -321,20 +321,23 @@ Every request routed through `clhub bridge` is recorded to a local SQLite WAL le
 clhub ledger summary
 clhub ledger tasks
 clhub ledger worktrees
+clhub ledger models
+clhub ledger protocols
 clhub ledger tail --limit 20
-clhub ledger export --format csv
-clhub ledger prune --older-than 30d
+clhub ledger export --format csv --since 7d -o ledger-7d.csv
+clhub ledger export --format json --since 7d --model deepseek-chat
+clhub ledger prune --keep-days 30
 ```
 
 ### 8. Active USD Budget Guardrails (`clhub budget`)
 
-Set rolling 24h daily caps, default per-task caps, or per-task overrides in `~/.config/clhub/budgets.json` (`0600`). Zero-cost providers (`agy`, `ollama`, `codex`) are permanently exempt; paid API requests exceeding a cap either automatically downgrade to `agy,ollama` (`--action downgrade`, default), fail closed with HTTP `402 Payment Required` (`--action block`), or log a warning (`--action warn`):
+Set rolling 24h daily caps, default per-task caps, per-task overrides, and configurable soft-threshold warnings (`--warn-pct`, default `80%`, `0` disables) in `~/.config/clhub/budgets.json` (`0600`). Zero-cost providers (`agy`, `ollama`, `codex`) are permanently exempt; requests reaching `>= warn_pct` emit `WARN [BUDGET_SOFT]` logs and an `x-clhub-budget-warning` HTTP header, while paid API requests exceeding a cap automatically downgrade to `agy,ollama` (`--action downgrade`, default), fail closed with HTTP `402 Payment Required` (`--action block`), or log a warning (`--action warn`):
 
 ```bash
 clhub budget status
-clhub budget set --daily 5.0 --default-task 1.0 --action downgrade
+clhub budget set --daily 5.0 --default-task 1.0 --warn-pct 80 --action downgrade
 clhub budget set --task DEMO-1 --limit 0.25 --action block
-clhub budget check --provider deepseek --task DEMO-1
+clhub budget check deepseek --task DEMO-1
 clhub budget clear --task DEMO-1
 ```
 

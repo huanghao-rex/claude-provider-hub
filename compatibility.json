@@ -2,12 +2,12 @@
   "schema_version": 1,
   "updated_at": "2026-12-09",
   "clhub": {
-    "latest": "0.6.0",
+    "latest": "0.7.0",
     "min_supported": "0.4.0",
     "repo_url": "https://github.com/huangzigen666/claude-provider-hub.git",
     "branch": "main",
     "release_url": "https://www.huanghao.ink/tools/clhub/",
-    "release_notes": "v0.6.0 Universal Local AI Kernel: all-traffic-through-kernel routing with multi-protocol ingress (/v1/messages, /v1/chat/completions, /v1/responses) and [1m]/[200k] model suffix normalization; thread-safe SQLite WAL task & worktree usage/cost ledger (clhub ledger); active USD budget guardrails with automatic free-tier downgrade and fail-closed HTTP 402 blocking (clhub budget); zero-modification config exporter (clhub export) for Multica, Orca, Codex CLI, and OpenCode. Verified with Claude Code CLI 2.1.337 (core chat, streaming, model picker, and tools). Note: Claude CLI 2.1.337 moved --permission-mode auto classifier server-side (fails closed over third-party bridges); use interactive prompts, CLHUB_SKIP_PERMISSIONS=1, or run 'clhub rollback 2.1.287' if you rely on client-side auto mode."
+    "release_notes": "v0.7.0 Observability & Budget Hardening: unified read-only clhub doctor diagnostics for multi-protocol ingress, SQLite ledger, and budget guardrails; per-model and per-ingress-protocol ledger breakdowns (clhub ledger models|protocols) plus summary tables; configurable budget soft-threshold warnings (clhub budget set --warn-pct, WARN state, and x-clhub-budget-warning HTTP header on JSON/SSE responses); and multi-format ledger export (clhub ledger export --format csv|json|jsonl -o <file> with --model/--ingress filters and 0600 file permissions). Verified with Claude Code CLI 2.1.337 (core chat, streaming, model picker, and tools). Note: Claude CLI 2.1.337 moved --permission-mode auto classifier server-side (fails closed over third-party bridges); use interactive prompts, CLHUB_SKIP_PERMISSIONS=1, or run 'clhub rollback 2.1.287' if you rely on client-side auto mode."
   },
   "claude_cli": {
     "package": "@anthropic-ai/claude-code",
