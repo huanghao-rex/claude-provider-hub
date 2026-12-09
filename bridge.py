@@ -99,6 +99,7 @@ from clhub_bridge.dashboard import (
     normalize_window,
     render_dashboard_html,
 )
+from clhub_bridge.ping import ping_providers
 
 SESSION_USAGE_LRU = SessionUsageLRU(max_size=100)
 TELEMETRY = UsageTelemetry()
@@ -2020,7 +2021,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 ledger=get_ledger(),
                 bridge_info={
                     "pid": os.getpid(),
-                    "version": "3.0",
+                    "version": read_bridge_version(),
                     "active_requests": active_requests,
                     "warm_pool": WARM_POOL.stats(),
                     "telemetry": TELEMETRY.snapshot(),
@@ -2065,6 +2066,31 @@ class ClagyHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(rendered)
             return
+
+        if clean_path == '/dashboard/api/ping':
+            cfg_only = ((qs.get('configured_only') or ['0'])[0] or '0').strip().lower() in ('1', 'true', 'yes')
+            try:
+                timeout_val = max(1.0, min(10.0, float((qs.get('timeout') or ['4.0'])[0])))
+            except (TypeError, ValueError):
+                timeout_val = 4.0
+            srv_port = getattr(getattr(self, 'server', None), 'server_port', DEFAULT_PORT)
+            ping_res = ping_providers(
+                'all',
+                configured_only=cfg_only,
+                timeout=timeout_val,
+                bridge_port=int(srv_port or DEFAULT_PORT),
+            )
+            body_bytes = json.dumps(ping_res, ensure_ascii=False).encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Content-Length', str(len(body_bytes)))
+            for hk, hv in DASHBOARD_SECURITY_HEADERS.items():
+                self.send_header(hk, hv)
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.wfile.write(body_bytes)
+            return
+
         if clean_path in ('/health', '/v1/health') or clean_path.endswith('/health'):
             providers = [p.get("id") for p in load_providers()]
             active_requests = getattr(getattr(self, "server", None), "active_requests", 0)

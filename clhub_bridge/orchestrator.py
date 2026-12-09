@@ -385,6 +385,78 @@ def build_export_spec(
         ),
     }
 
+    aider_model = f"openai/{effective_model}" if effective_model else "openai/default"
+    aider_key_expr = (
+        shlex.quote(bridge_token_val)
+        if reveal_secrets
+        else '"$(cat ~/.claude-agy/bridge_token)"'
+    )
+    aider_oneshot_cmd = (
+        f"OPENAI_API_BASE={shlex.quote(openai_base_url)} "
+        f"OPENAI_API_KEY={aider_key_expr} "
+        f"aider --model {shlex.quote(aider_model)}"
+    )
+    aider_conf_yml = "\n".join([
+        f"openai-api-base: {openai_base_url}",
+        f"model: {aider_model}",
+        "# Export OPENAI_API_KEY from ~/.claude-agy/bridge_token before running aider",
+    ])
+    aider_block = {
+        "supported": bridge_supported,
+        "base_url": openai_base_url,
+        "model": aider_model,
+        "env": {
+            "OPENAI_API_BASE": openai_base_url,
+            "OPENAI_API_KEY": bridge_token_display,
+        },
+        "conf_yml": aider_conf_yml if bridge_supported else "",
+        "oneshot_cmd": aider_oneshot_cmd if bridge_supported else "aider",
+        "prerequisites": bridge_prerequisites,
+        "notes": (
+            "Routes Aider /v1/chat/completions traffic through local clhub bridge with ledger & budget guardrails."
+            if bridge_supported
+            else "Provider 'codex' uses an external subscription bridge; configure Aider with native OpenAI auth instead."
+        ),
+    }
+
+    openai_env: Dict[str, str] = {
+        "OPENAI_BASE_URL": openai_base_url,
+        "OPENAI_API_KEY": bridge_token_display,
+        "OPENAI_MODEL": effective_model,
+    }
+    if task_id and task_id.strip():
+        openai_env["CLHUB_TASK_ID"] = task_id.strip()
+    if worktree and worktree.strip():
+        openai_env["CLHUB_WORKTREE"] = worktree.strip()
+    openai_api_key_expr = (
+        json.dumps(bridge_token_val)
+        if reveal_secrets
+        else 'os.environ["CLHUB_BRIDGE_TOKEN"]'
+    )
+    openai_py_snippet = "\n".join([
+        "from openai import OpenAI",
+        "import os",
+        "",
+        "client = OpenAI(",
+        f'    base_url="{openai_base_url}",',
+        f"    api_key={openai_api_key_expr},",
+        ")",
+        f'resp = client.chat.completions.create(model="{effective_model}", messages=[{{"role": "user", "content": "ping"}}])',
+    ])
+    openai_block = {
+        "supported": bridge_supported,
+        "base_url": openai_base_url,
+        "model": effective_model,
+        "env": openai_env,
+        "python_snippet": openai_py_snippet if bridge_supported else "",
+        "prerequisites": bridge_prerequisites,
+        "notes": (
+            "Drop-in OpenAI-compatible endpoint for Cursor, Cline, Continue, or any OpenAI SDK client."
+            if bridge_supported
+            else "Provider 'codex' uses an external subscription bridge; not exposed on local OpenAI bridge."
+        ),
+    }
+
     return {
         "schema_version": 1,
         "provider": pid,
@@ -406,6 +478,8 @@ def build_export_spec(
         "orca": orca_block,
         "codex": codex_block,
         "opencode": opencode_block,
+        "aider": aider_block,
+        "openai": openai_block,
     }
 
 
@@ -524,16 +598,73 @@ def format_opencode(spec: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def format_aider(spec: Dict[str, Any]) -> str:
+    a = spec["aider"]
+    lines = [
+        f"=== CLHUB -> AIDER ZERO-MODIFICATION CONFIG ({spec['provider']}) ===",
+        f"Provider        : {spec['name']} ({spec['provider']}, protocol={spec['protocol']})",
+        f"Ready           : {'YES' if spec['ready'] else 'NO (missing key)'}",
+        f"OpenAI Base URL : {a['base_url']}",
+        f"Aider Model     : {a['model']}",
+    ]
+    if not a["supported"]:
+        lines.append("")
+        lines.append(f"Note: {a['notes']}")
+        return "\n".join(lines)
+    if a["prerequisites"]:
+        lines.append("Prerequisites   :")
+        for pre in a["prerequisites"]:
+            lines.append(f"  $ {pre}")
+    lines.append("")
+    lines.append("[Option 1 - One-Liner] Launch Aider via local clhub bridge:")
+    lines.append(f"  {a['oneshot_cmd']}")
+    lines.append("")
+    lines.append("[Option 2 - .aider.conf.yml]:")
+    for yml_line in a["conf_yml"].splitlines():
+        lines.append(f"  {yml_line}")
+    return "\n".join(lines)
+
+
+def format_openai(spec: Dict[str, Any]) -> str:
+    oa = spec["openai"]
+    lines = [
+        f"=== CLHUB -> OPENAI-COMPATIBLE SDK / IDE CONFIG ({spec['provider']}) ===",
+        f"Provider        : {spec['name']} ({spec['provider']}, protocol={spec['protocol']})",
+        f"Ready           : {'YES' if spec['ready'] else 'NO (missing key)'}",
+        f"Base URL        : {oa['base_url']}",
+        f"Model           : {oa['model']}",
+    ]
+    if not oa["supported"]:
+        lines.append("")
+        lines.append(f"Note: {oa['notes']}")
+        return "\n".join(lines)
+    if oa["prerequisites"]:
+        lines.append("Prerequisites   :")
+        for pre in oa["prerequisites"]:
+            lines.append(f"  $ {pre}")
+    lines.append("")
+    lines.append("Environment / IDE Custom OpenAI Settings (Cursor, Cline, Continue, SDK):")
+    if not spec["secrets_revealed"]:
+        lines.append("  (Bridge token redacted by default; pass --reveal-secrets to copy live token)")
+    for k, v in oa["env"].items():
+        lines.append(f"  {k}={v}")
+    lines.append("")
+    lines.append("Python OpenAI SDK snippet:")
+    for py_line in oa["python_snippet"].splitlines():
+        lines.append(f"  {py_line}" if py_line else "")
+    return "\n".join(lines)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="clhub export",
-        description="Export zero-modification environment and integration config for Multica, Orca, Codex CLI, OpenCode, or shell.",
+        description="Export zero-modification environment and integration config for Multica, Orca, Codex CLI, OpenCode, Aider, OpenAI SDK/IDE, or shell.",
     )
     parser.add_argument("provider", help="Provider ID or alias (e.g. agy, deepseek, clds, qwen, gemini)")
     parser.add_argument(
         "--target",
         "-t",
-        choices=("multica", "orca", "codex", "opencode", "env", "json"),
+        choices=("multica", "orca", "codex", "opencode", "aider", "openai", "env", "json"),
         default="multica",
         help="Output target format (default: multica)",
     )
@@ -585,6 +716,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(format_codex(spec))
     elif args.target == "opencode":
         print(format_opencode(spec))
+    elif args.target == "aider":
+        print(format_aider(spec))
+    elif args.target == "openai":
+        print(format_openai(spec))
     elif args.target == "env":
         print(format_env_shell(spec))
     return 0

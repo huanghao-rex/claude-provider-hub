@@ -1019,6 +1019,20 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
   <section class="card" style="margin-top:16px;">
     <div class="section-head">
       <div class="section-title-group">
+        <h2 class="section-title" data-i18n="sec_ping">Provider Connectivity &amp; Latency</h2>
+        <span class="section-caption" id="ping-caption" data-i18n="cap_ping">Manual zero-token reachability probe (never runs during 5s polling)</span>
+      </div>
+      <div class="controls">
+        <span class="pill muted" id="ping-pill" data-i18n="ping_idle">IDLE</span>
+        <button class="ctrl-btn" id="ping-btn" type="button" data-i18n="ping_btn">Probe Now</button>
+      </div>
+    </div>
+    <div class="table-wrap" id="ping-body"><div class="empty" data-i18n="ping_empty">Click Probe Now to check local &amp; cloud provider reachability without spending tokens.</div></div>
+  </section>
+
+  <section class="card" style="margin-top:16px;">
+    <div class="section-head">
+      <div class="section-title-group">
         <h2 class="section-title" data-i18n="sec_breakdown">Usage &amp; Cost Breakdown</h2>
         <span class="section-caption" id="breakdown-caption">Aggregated by provider</span>
       </div>
@@ -1183,6 +1197,19 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       th_severity: "Severity",
       th_event: "Event",
       th_detail: "Detail",
+      sec_ping: "Provider Connectivity & Latency",
+      cap_ping: "Manual zero-token reachability probe (never runs during 5s polling)",
+      ping_idle: "IDLE",
+      ping_probing: "PROBING...",
+      ping_btn: "Probe Now",
+      ping_empty: "Click Probe Now to check local & cloud provider reachability without spending tokens.",
+      ping_cap_done: "Checked {n} providers at {ts}",
+      ping_pill_ok: "{ok} OK · {total} TOTAL",
+      ping_pill_err: "{ok} OK · {err} ERR",
+      ping_err: "Probe failed: {msg}",
+      th_alias: "Alias",
+      th_protocol: "Protocol",
+      th_latency: "Latency",
     },
     zh: {
       page_title: "clhub · 本地 AI 内核观测台",
@@ -1311,6 +1338,19 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       th_severity: "级别",
       th_event: "事件",
       th_detail: "详情",
+      sec_ping: "厂商连通性与延迟",
+      cap_ping: "按需零 Token 探活（不随 5 秒轮询自动触发）",
+      ping_idle: "待检测",
+      ping_probing: "探活中...",
+      ping_btn: "立即探活",
+      ping_empty: "点击「立即探活」并发检测本地与云端厂商连通性和延迟，不消耗 Token。",
+      ping_cap_done: "已检测 {n} 家厂商 · {ts}",
+      ping_pill_ok: "{ok} 正常 · 共 {total} 家",
+      ping_pill_err: "{ok} 正常 · {err} 异常",
+      ping_err: "探活失败：{msg}",
+      th_alias: "别名",
+      th_protocol: "协议",
+      th_latency: "延迟",
     },
   };
 
@@ -1323,6 +1363,8 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
   let autoRefresh = true;
   let filterQuery = "";
   let lastData = null;
+  let lastPing = null;
+  let pingBusy = false;
   let timer = null;
 
   const $ = (id) => document.getElementById(id);
@@ -1367,6 +1409,9 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     $("auto-btn").textContent = autoRefresh ? t("auto_live") : t("auto_paused");
     if (lastData) {
       renderAll(lastData);
+    }
+    if (lastPing) {
+      renderPing(lastPing);
     }
   }
 
@@ -1980,6 +2025,78 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     }
     if (lastData) renderTrend(lastData.trend);
   });
+  function renderPing(data) {
+    lastPing = data;
+    const pill = $("ping-pill");
+    const body = $("ping-body");
+    const cap = $("ping-caption");
+    clearNode(body);
+    const rows = (data && data.results) || [];
+    const counts = (data && data.counts) || {};
+    const okCount = Number(counts.OK || 0);
+    const errCount = Number(counts.AUTH_ERROR || 0) + Number(counts.UNREACHABLE || 0) + Number(counts.ERROR || 0);
+    cap.textContent = t("ping_cap_done", { n: rows.length, ts: (data && data.checked_at) || "-" });
+    if (errCount > 0) {
+      pill.className = "pill danger";
+      pill.textContent = t("ping_pill_err", { ok: okCount, err: errCount });
+    } else {
+      pill.className = "pill";
+      pill.textContent = t("ping_pill_ok", { ok: okCount, total: rows.length });
+    }
+    if (!rows.length) {
+      body.appendChild(el("div", { class: "empty" }, t("ping_empty")));
+      return;
+    }
+    const tbl = el("table");
+    const thead = el("thead");
+    const hr = el("tr");
+    for (const [k, cls] of [["th_provider", ""], ["th_alias", ""], ["th_protocol", ""], ["th_status", ""], ["th_latency", "num"], ["th_detail", ""]]) {
+      hr.appendChild(el("th", cls ? { class: cls } : null, t(k)));
+    }
+    thead.appendChild(hr);
+    tbl.appendChild(thead);
+    const tbody = el("tbody");
+    for (const r of rows) {
+      const tr = el("tr");
+      tr.appendChild(el("td", { class: "mono" }, r.id || "-"));
+      tr.appendChild(el("td", { class: "mono" }, r.alias || "-"));
+      tr.appendChild(el("td", { class: "mono" }, r.protocol || "-"));
+      const st = String(r.status || "ERROR");
+      const stCls = st === "OK" ? "pill" : (st === "UNCONFIGURED" ? "pill muted" : (st === "RATE_LIMITED" ? "pill warn" : "pill danger"));
+      const stTd = el("td");
+      stTd.appendChild(el("span", { class: stCls }, st));
+      tr.appendChild(stTd);
+      tr.appendChild(el("td", { class: "num" }, r.latency_ms !== null && r.latency_ms !== undefined ? `${r.latency_ms}ms` : "-"));
+      tr.appendChild(el("td", { class: "cell-trunc", title: r.detail || "-" }, r.detail || "-"));
+      tbody.appendChild(tr);
+    }
+    tbl.appendChild(tbody);
+    body.appendChild(tbl);
+  }
+
+  async function runPingProbe() {
+    if (pingBusy) return;
+    pingBusy = true;
+    const btn = $("ping-btn");
+    const pill = $("ping-pill");
+    btn.disabled = true;
+    pill.className = "pill warn";
+    pill.textContent = t("ping_probing");
+    try {
+      const resp = await fetch("/dashboard/api/ping?timeout=4", { cache: "no-store" });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = await resp.json();
+      renderPing(data);
+    } catch (err) {
+      pill.className = "pill danger";
+      pill.textContent = t("ping_err", { msg: err.message });
+    } finally {
+      pingBusy = false;
+      btn.disabled = false;
+    }
+  }
+
+  $("ping-btn").addEventListener("click", runPingProbe);
   $("recent-filter").addEventListener("input", (e) => {
     filterQuery = e.target.value || "";
     if (lastData) renderRecent((lastData.ledger && lastData.ledger.recent) || []);
