@@ -1185,6 +1185,69 @@ def parse_sha256sums(text: str) -> dict[str, str]:
     return out
 
 
+_GITHUB_RELEASE_ASSET_RE = re.compile(
+    r"^/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/releases/download/([A-Za-z0-9._+-]+)/([^/]+)$"
+)
+
+
+def _parse_github_release_asset_url(url: str) -> tuple[str, str, str, str] | None:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or (parsed.hostname or "").lower() != "github.com":
+        return None
+    m = _GITHUB_RELEASE_ASSET_RE.match(parsed.path)
+    if not m:
+        return None
+    owner, repo, tag, raw_asset = m.groups()
+    asset = urllib.parse.unquote(raw_asset)
+    if not asset or asset in (".", "..") or "/" in asset or "\\" in asset:
+        return None
+    return owner, repo, tag, asset
+
+
+def _download_github_release_via_gh(
+    owner: str,
+    repo: str,
+    tag: str,
+    asset: str,
+    *,
+    max_bytes: int,
+    timeout: float,
+) -> bytes | None:
+    gh_bin = shutil.which("gh")
+    if not gh_bin:
+        return None
+    with tempfile.TemporaryDirectory(prefix="clhub-gh-rel-") as tmp_dir:
+        out_path = Path(tmp_dir) / asset
+        try:
+            res = subprocess.run(
+                [
+                    gh_bin,
+                    "release",
+                    "download",
+                    tag,
+                    "--repo",
+                    f"{owner}/{repo}",
+                    "--pattern",
+                    asset,
+                    "--output",
+                    str(out_path),
+                ],
+                capture_output=True,
+                timeout=max(timeout, 15.0),
+                check=False,
+            )
+            if res.returncode == 0 and out_path.is_file():
+                size = out_path.stat().st_size
+                if size > max_bytes:
+                    raise ValueError(f"GitHub release asset {asset} exceeded limit ({max_bytes} bytes)")
+                return out_path.read_bytes()
+        except ValueError:
+            raise
+        except Exception:
+            pass
+    return None
+
+
 class _SafeDownloadRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         validate_download_url(newurl)
@@ -1193,21 +1256,33 @@ class _SafeDownloadRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 def _download_bytes(url: str, *, max_bytes: int, timeout: float = 30.0) -> bytes:
     safe_url, _ = validate_download_url(url)
+    gh_rel = _parse_github_release_asset_url(safe_url)
     headers = {"User-Agent": f"clhub/{read_local_clhub_version()}"}
     req = urllib.request.Request(safe_url, headers=headers)
     opener = urllib.request.build_opener(_SafeDownloadRedirectHandler())
     chunks: list[bytes] = []
     total = 0
-    with opener.open(req, timeout=timeout) as resp:
-        while True:
-            chunk = resp.read(65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_bytes:
-                raise ValueError(f"Download from {safe_url} exceeded limit ({max_bytes} bytes)")
-            chunks.append(chunk)
-    return b"".join(chunks)
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError(f"Download from {safe_url} exceeded limit ({max_bytes} bytes)")
+                chunks.append(chunk)
+        return b"".join(chunks)
+    except urllib.error.HTTPError as err:
+        if gh_rel is not None and err.code in (401, 403, 404):
+            gh_bytes = _download_github_release_via_gh(
+                *gh_rel,
+                max_bytes=max_bytes,
+                timeout=timeout,
+            )
+            if gh_bytes is not None:
+                return gh_bytes
+        raise
 
 
 def upgrade_clhub_from_url(
@@ -1258,18 +1333,21 @@ def upgrade_clhub_from_url(
         messages.append(f"Resolved expected SHA-256 for {archive_name} from {safe_sums_url}")
     elif resolved_sha256 is None:
         sibling_sums_url = _derive_sibling_sha256sums_url(safe_archive_url)
+        sibling_error: str | None = None
         try:
             sums_raw = _download_bytes(sibling_sums_url, max_bytes=SHA256SUMS_MAX_BYTES, timeout=min(timeout, 15.0))
             sums_map = parse_sha256sums(sums_raw.decode("utf-8", errors="replace"))
             sums_digest = sums_map.get(archive_name)
-        except Exception:
+        except Exception as err:
             sums_digest = None
+            sibling_error = str(err)
         if sums_digest:
             resolved_sha256 = sums_digest
             messages.append(f"Auto-resolved expected SHA-256 for {archive_name} from {sibling_sums_url}")
         elif not force:
+            detail_suffix = f" ({sibling_error})" if sibling_error else ""
             messages.append(
-                f"Unable to verify checksum for {archive_name}: no SHA256SUMS entry found at {sibling_sums_url} "
+                f"Unable to verify checksum for {archive_name}: no SHA256SUMS entry found at {sibling_sums_url}{detail_suffix} "
                 "and no --sha256 provided. Pass --sha256 <hex>, --sha256sums-url <url>, or --force to skip checksum."
             )
             return False, messages, None

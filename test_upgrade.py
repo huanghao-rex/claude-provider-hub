@@ -994,5 +994,25 @@ class TestUrlArchiveUpgrade(TestArchiveUpgrade):
             self.assertIn(expected, err.getvalue())
 
 
+    def test_from_url_private_github_release_falls_back_to_gh(self) -> None:
+        host = "github.com"
+        gh_url = f"https://{host}/owner/repo/releases/download/v0.5.3/SHA256SUMS"
+        self.assertEqual(
+            upgrade._parse_github_release_asset_url(gh_url),
+            ("owner", "repo", "v0.5.3", "SHA256SUMS"),
+        )
+        self.assertIsNone(upgrade._parse_github_release_asset_url("https://localhost/releases/v0.5.3/SHA256SUMS"))
+
+        http_404 = upgrade.urllib.error.HTTPError(gh_url, 404, "Not Found", {}, io.BytesIO(b""))
+        fake_opener = mock.MagicMock()
+        fake_opener.open.side_effect = http_404
+        with mock.patch.object(upgrade.urllib.request, "build_opener", return_value=fake_opener), mock.patch.object(
+            upgrade, "_download_github_release_via_gh", return_value=b"abc  clhub-v0.5.3.tar.gz\n"
+        ) as gh_dl:
+            data = upgrade._download_bytes(gh_url, max_bytes=4096)
+        self.assertEqual(data, b"abc  clhub-v0.5.3.tar.gz\n")
+        gh_dl.assert_called_once_with("owner", "repo", "v0.5.3", "SHA256SUMS", max_bytes=4096, timeout=30.0)
+
+
 if __name__ == "__main__":
     unittest.main()
