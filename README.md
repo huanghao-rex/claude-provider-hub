@@ -101,6 +101,10 @@ The installer:
 clhub list
 clhub list --json
 
+# Run unified read-only diagnostics (install, compatibility, bridge, providers, snapshots)
+clhub doctor
+clhub doctor --offline --json
+
 # Check connectivity or inspect configuration safely with --dry-run
 clhub check deepseek
 clhub check gemini --dry-run --json

@@ -92,6 +92,7 @@ ARCHIVE_EXECUTABLE_FILES = {
     "profile_sync.py",
     "model_sync.py",
     "config_snapshot.py",
+    "doctor.py",
     "package_release.py",
 }
 ARCHIVE_MAX_FILES = 500

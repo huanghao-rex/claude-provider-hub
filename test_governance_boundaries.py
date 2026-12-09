@@ -33,7 +33,7 @@ def _py_non_docstring_strings(path: pathlib.Path) -> list[str]:
 
 class TestGovernanceBoundaries(unittest.TestCase):
     def test_no_host_claude_json_access(self) -> None:
-        for rel in ("bridge.py", "profile_sync.py", "model_sync.py", "upgrade.py", "package_release.py", "config_snapshot.py"):
+        for rel in ("bridge.py", "profile_sync.py", "model_sync.py", "upgrade.py", "package_release.py", "config_snapshot.py", "doctor.py"):
             path = ROOT / rel
             if not path.is_file():
                 continue
