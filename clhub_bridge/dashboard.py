@@ -869,27 +869,28 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         <img class="brand-icon" src="/dashboard/icon.png" alt="clhub" width="46" height="46">
       </div>
       <div class="brand-copy">
-        <span class="eyebrow">Local AI Kernel · Observability</span>
+        <span class="eyebrow" data-i18n="eyebrow">Local AI Kernel · Observability</span>
         <div class="brand-title-row">
           <h1>clhub</h1>
-          <span class="brand-meta" id="hdr-sub">127.0.0.1 · read-only telemetry</span>
+          <span class="brand-meta" id="hdr-sub" data-i18n="hdr_sub_init">127.0.0.1 · read-only telemetry</span>
         </div>
       </div>
     </div>
     <div class="controls">
-      <span class="pill" id="live-pill"><span class="pulse-dot"></span><span id="live-txt">CONNECTING</span></span>
+      <span class="pill" id="live-pill"><span class="pulse-dot"></span><span id="live-txt" data-i18n="connecting">CONNECTING</span></span>
       <div class="seg-group" id="win-seg" role="group" aria-label="Time window">
         <button class="seg-btn" data-win="24h" type="button">24H</button>
         <button class="seg-btn active" data-win="7d" type="button">7D</button>
         <button class="seg-btn" data-win="30d" type="button">30D</button>
-        <button class="seg-btn" data-win="all" type="button">ALL</button>
+        <button class="seg-btn" data-win="all" type="button" data-i18n="win_all">ALL</button>
       </div>
-      <button class="ctrl-btn active" id="auto-btn" type="button" title="Toggle 5s live polling">5s LIVE</button>
-      <button class="ctrl-btn" id="refresh-btn" type="button" title="Refresh now">
+      <button class="ctrl-btn active" id="auto-btn" type="button" data-i18n-title="auto_title" title="Toggle 5s live polling">5s LIVE</button>
+      <button class="ctrl-btn" id="refresh-btn" type="button" data-i18n-title="refresh_title" title="Refresh now">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
-        <span>Refresh</span>
+        <span data-i18n="refresh">Refresh</span>
       </button>
-      <button class="ctrl-btn" id="theme-btn" type="button" title="Switch Obsidian / Xuan Paper theme" aria-label="Toggle theme">
+      <button class="ctrl-btn" id="lang-btn" type="button" title="Switch language / 切换中英文" aria-label="Toggle language">中文</button>
+      <button class="ctrl-btn" id="theme-btn" type="button" data-i18n-title="theme_title" title="Switch Obsidian / Xuan Paper theme" aria-label="Toggle theme">
         <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
         <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
       </button>
@@ -901,25 +902,25 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
   <section class="kpis">
     <article class="card kpi-card hero-spend">
       <div class="kpi-main">
-        <div class="kpi-label">Estimated Spend</div>
+        <div class="kpi-label" data-i18n="kpi_spend">Estimated Spend</div>
         <div class="kpi-val accent" id="kpi-spend">$0.0000</div>
         <div class="kpi-sub" id="kpi-spend-sub">24h: $0.0000 USD</div>
       </div>
     </article>
     <article class="card kpi-card">
       <div class="kpi-main">
-        <div class="kpi-label">Requests</div>
+        <div class="kpi-label" data-i18n="kpi_reqs">Requests</div>
         <div class="kpi-val" id="kpi-reqs">0</div>
         <div class="kpi-sub" id="kpi-reqs-sub">ok 0 · err 0 · avg 0ms</div>
       </div>
     </article>
     <article class="card kpi-card">
       <div class="kpi-main">
-        <div class="kpi-label">Tokens &amp; Cache</div>
+        <div class="kpi-label" data-i18n="kpi_toks">Tokens &amp; Cache</div>
         <div class="kpi-val" id="kpi-toks">0</div>
         <div class="kpi-sub" id="kpi-toks-sub">in 0 · out 0</div>
       </div>
-      <div class="ring-box" title="Prompt cache hit rate">
+      <div class="ring-box" data-i18n-title="ring_cache_title" title="Prompt cache hit rate">
         <svg viewBox="0 0 60 60" aria-hidden="true">
           <circle class="ring-bg" cx="30" cy="30" r="24"/>
           <circle class="ring-fg" id="ring-cache" cx="30" cy="30" r="24" stroke-dasharray="150.8" stroke-dashoffset="150.8"/>
@@ -929,11 +930,11 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     </article>
     <article class="card kpi-card">
       <div class="kpi-main">
-        <div class="kpi-label">Guardrails &amp; Pool</div>
+        <div class="kpi-label" data-i18n="kpi_guard">Guardrails &amp; Pool</div>
         <div class="kpi-val" id="kpi-guard">OFF</div>
         <div class="kpi-sub" id="kpi-guard-sub">warm pool 0/6</div>
       </div>
-      <div class="ring-box" title="Warm session continuation hit rate">
+      <div class="ring-box" data-i18n-title="ring_warm_title" title="Warm session continuation hit rate">
         <svg viewBox="0 0 60 60" aria-hidden="true">
           <circle class="ring-bg" cx="30" cy="30" r="24"/>
           <circle class="ring-fg ok" id="ring-warm" cx="30" cy="30" r="24" stroke-dasharray="150.8" stroke-dashoffset="150.8"/>
@@ -946,12 +947,12 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
   <section class="card" style="margin-top:16px;">
     <div class="section-head">
       <div class="section-title-group">
-        <h2 class="section-title">Spend &amp; Request Trend</h2>
-        <span class="section-caption" id="trend-caption">Loading time series...</span>
+        <h2 class="section-title" data-i18n="sec_trend">Spend &amp; Request Trend</h2>
+        <span class="section-caption" id="trend-caption" data-i18n="loading_trend">Loading time series...</span>
       </div>
       <div class="seg-group" id="trend-metric-seg" role="group" aria-label="Trend metric">
-        <button class="seg-btn active" data-metric="cost" type="button">Spend (USD)</button>
-        <button class="seg-btn" data-metric="requests" type="button">Requests</button>
+        <button class="seg-btn active" data-metric="cost" type="button" data-i18n="trend_cost">Spend (USD)</button>
+        <button class="seg-btn" data-metric="requests" type="button" data-i18n="trend_reqs">Requests</button>
       </div>
     </div>
     <div class="trend-wrap" id="trend-body"></div>
@@ -961,30 +962,30 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     <article class="card">
       <div class="section-head">
         <div class="section-title-group">
-          <h2 class="section-title">Budget Guardrails</h2>
-          <span class="section-caption">Soft-warn threshold tick &amp; hard enforcement caps</span>
+          <h2 class="section-title" data-i18n="sec_budget">Budget Guardrails</h2>
+          <span class="section-caption" data-i18n="cap_budget">Soft-warn threshold tick &amp; hard enforcement caps</span>
         </div>
         <span class="pill muted" id="budget-pill">DISABLED</span>
       </div>
-      <div id="budget-body" class="empty">Loading budget guardrails...</div>
+      <div id="budget-body" class="empty" data-i18n="loading_budget">Loading budget guardrails...</div>
     </article>
 
     <article class="card">
       <div class="section-head">
         <div class="section-title-group">
-          <h2 class="section-title">Kernel Topology &amp; Breakers</h2>
-          <span class="section-caption">Multi-protocol ingress &amp; upstream circuit health</span>
+          <h2 class="section-title" data-i18n="sec_breakers">Kernel Topology &amp; Breakers</h2>
+          <span class="section-caption" data-i18n="cap_breakers">Multi-protocol ingress &amp; upstream circuit health</span>
         </div>
         <span class="pill" id="breaker-pill">ALL CLOSED</span>
       </div>
       <div class="mini-stats">
-        <div class="mini-stat"><div class="mini-stat-k">Active</div><div class="mini-stat-v" id="ms-active">0</div></div>
-        <div class="mini-stat"><div class="mini-stat-k">Warm Pool</div><div class="mini-stat-v" id="ms-warm">0/6</div></div>
-        <div class="mini-stat"><div class="mini-stat-k">Retries</div><div class="mini-stat-v" id="ms-retries">0</div></div>
-        <div class="mini-stat"><div class="mini-stat-k">Providers</div><div class="mini-stat-v" id="ms-provs">0</div></div>
+        <div class="mini-stat"><div class="mini-stat-k" data-i18n="ms_active">Active</div><div class="mini-stat-v" id="ms-active">0</div></div>
+        <div class="mini-stat"><div class="mini-stat-k" data-i18n="ms_warm">Warm Pool</div><div class="mini-stat-v" id="ms-warm">0/6</div></div>
+        <div class="mini-stat"><div class="mini-stat-k" data-i18n="ms_retries">Retries</div><div class="mini-stat-v" id="ms-retries">0</div></div>
+        <div class="mini-stat"><div class="mini-stat-k" data-i18n="ms_provs">Providers</div><div class="mini-stat-v" id="ms-provs">0</div></div>
       </div>
       <div id="ingress-chips" class="chips"></div>
-      <div id="breaker-body" class="empty">Loading circuit breakers...</div>
+      <div id="breaker-body" class="empty" data-i18n="loading_breakers">Loading circuit breakers...</div>
     </article>
   </section>
 
@@ -992,8 +993,8 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     <article class="card">
       <div class="section-head">
         <div class="section-title-group">
-          <h2 class="section-title">Smart Routing &amp; Custom Pricing</h2>
-          <span class="section-caption" id="routing-caption">Scenario model routing &amp; pricing overrides (read-only)</span>
+          <h2 class="section-title" data-i18n="sec_routing">Smart Routing &amp; Custom Pricing</h2>
+          <span class="section-caption" id="routing-caption" data-i18n="cap_routing">Scenario model routing &amp; pricing overrides (read-only)</span>
         </div>
         <span class="pill muted" id="routing-pill">DEFAULT</span>
       </div>
@@ -1005,8 +1006,8 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     <article class="card">
       <div class="section-head">
         <div class="section-title-group">
-          <h2 class="section-title">Proactive Alerts</h2>
-          <span class="section-caption" id="alerts-caption">Local notifications &amp; masked webhook dispatch log</span>
+          <h2 class="section-title" data-i18n="sec_alerts">Proactive Alerts</h2>
+          <span class="section-caption" id="alerts-caption" data-i18n="cap_alerts">Local notifications &amp; masked webhook dispatch log</span>
         </div>
         <span class="pill muted" id="alerts-pill">DISABLED</span>
       </div>
@@ -1018,15 +1019,15 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
   <section class="card" style="margin-top:16px;">
     <div class="section-head">
       <div class="section-title-group">
-        <h2 class="section-title">Usage &amp; Cost Breakdown</h2>
+        <h2 class="section-title" data-i18n="sec_breakdown">Usage &amp; Cost Breakdown</h2>
         <span class="section-caption" id="breakdown-caption">Aggregated by provider</span>
       </div>
       <div class="tabs" id="dim-tabs">
-        <button class="tab active" data-dim="by_provider" data-key="provider" data-label="provider" type="button">Provider <span class="tab-cnt" id="cnt-by_provider">0</span></button>
-        <button class="tab" data-dim="by_model" data-key="model" data-label="model" type="button">Model <span class="tab-cnt" id="cnt-by_model">0</span></button>
-        <button class="tab" data-dim="by_ingress" data-key="ingress" data-label="protocol" type="button">Protocol <span class="tab-cnt" id="cnt-by_ingress">0</span></button>
-        <button class="tab" data-dim="by_task" data-key="task_id" data-label="task" type="button">Task <span class="tab-cnt" id="cnt-by_task">0</span></button>
-        <button class="tab" data-dim="by_worktree" data-key="worktree" data-label="worktree" type="button">Worktree <span class="tab-cnt" id="cnt-by_worktree">0</span></button>
+        <button class="tab active" data-dim="by_provider" data-key="provider" data-label="provider" type="button"><span data-i18n="dim_provider">Provider</span> <span class="tab-cnt" id="cnt-by_provider">0</span></button>
+        <button class="tab" data-dim="by_model" data-key="model" data-label="model" type="button"><span data-i18n="dim_model">Model</span> <span class="tab-cnt" id="cnt-by_model">0</span></button>
+        <button class="tab" data-dim="by_ingress" data-key="ingress" data-label="protocol" type="button"><span data-i18n="dim_protocol">Protocol</span> <span class="tab-cnt" id="cnt-by_ingress">0</span></button>
+        <button class="tab" data-dim="by_task" data-key="task_id" data-label="task" type="button"><span data-i18n="dim_task">Task</span> <span class="tab-cnt" id="cnt-by_task">0</span></button>
+        <button class="tab" data-dim="by_worktree" data-key="worktree" data-label="worktree" type="button"><span data-i18n="dim_worktree">Worktree</span> <span class="tab-cnt" id="cnt-by_worktree">0</span></button>
       </div>
     </div>
     <div class="table-wrap" id="breakdown-body"></div>
@@ -1035,18 +1036,18 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
   <section class="card" style="margin-top:16px;">
     <div class="section-head">
       <div class="section-title-group">
-        <h2 class="section-title">Recent Requests</h2>
+        <h2 class="section-title" data-i18n="sec_recent">Recent Requests</h2>
         <span class="section-caption" id="recent-meta">Latest 25 events</span>
       </div>
       <div class="filter-box">
-        <input class="filter-input" id="recent-filter" type="search" placeholder="Filter task, provider, model, status..." aria-label="Filter recent requests">
+        <input class="filter-input" id="recent-filter" type="search" data-i18n-placeholder="filter_placeholder" placeholder="Filter task, provider, model, status..." aria-label="Filter recent requests">
       </div>
     </div>
     <div class="table-wrap" id="recent-body"></div>
   </section>
 
   <footer>
-    <span>clhub · read-only loopback console · zero external assets · credentials never exposed</span>
+    <span data-i18n="footer_note">clhub · read-only loopback console · zero external assets · credentials never exposed</span>
     <span id="updated-at">Updated: -</span>
   </footer>
 </div>
@@ -1054,6 +1055,266 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 <script>
 (function () {
   const RING_CIRC = 2 * Math.PI * 24;
+  const I18N = {
+    en: {
+      page_title: "clhub · Local AI Kernel",
+      eyebrow: "Local AI Kernel · Observability",
+      hdr_sub_init: "127.0.0.1 · read-only telemetry",
+      connecting: "CONNECTING",
+      win_all: "ALL",
+      auto_live: "5s LIVE",
+      auto_paused: "PAUSED",
+      auto_title: "Toggle 5s live polling",
+      refresh: "Refresh",
+      refresh_title: "Refresh now",
+      theme_title: "Switch Obsidian / Xuan Paper theme",
+      lang_btn: "中文",
+      kpi_spend: "Estimated Spend",
+      kpi_reqs: "Requests",
+      kpi_toks: "Tokens & Cache",
+      kpi_guard: "Guardrails & Pool",
+      ring_cache_title: "Prompt cache hit rate",
+      ring_warm_title: "Warm session continuation hit rate",
+      sec_trend: "Spend & Request Trend",
+      loading_trend: "Loading time series...",
+      trend_cost: "Spend (USD)",
+      trend_reqs: "Requests",
+      sec_budget: "Budget Guardrails",
+      cap_budget: "Soft-warn threshold tick & hard enforcement caps",
+      loading_budget: "Loading budget guardrails...",
+      sec_breakers: "Kernel Topology & Breakers",
+      cap_breakers: "Multi-protocol ingress & upstream circuit health",
+      loading_breakers: "Loading circuit breakers...",
+      ms_active: "Active",
+      ms_warm: "Warm Pool",
+      ms_retries: "Retries",
+      ms_provs: "Providers",
+      sec_routing: "Smart Routing & Custom Pricing",
+      cap_routing: "Scenario model routing & pricing overrides (read-only)",
+      sec_alerts: "Proactive Alerts",
+      cap_alerts: "Local notifications & masked webhook dispatch log",
+      sec_breakdown: "Usage & Cost Breakdown",
+      dim_provider: "Provider",
+      dim_model: "Model",
+      dim_protocol: "Protocol",
+      dim_task: "Task",
+      dim_worktree: "Worktree",
+      sec_recent: "Recent Requests",
+      filter_placeholder: "Filter task, provider, model, status...",
+      footer_note: "clhub · read-only loopback console · zero external assets · credentials never exposed",
+      st_disabled: "DISABLED",
+      st_active: "ACTIVE",
+      st_warn: "WARN",
+      st_exceeded: "EXCEEDED",
+      st_ok: "OK",
+      st_off: "OFF",
+      st_default: "DEFAULT",
+      st_all_closed: "ALL CLOSED",
+      st_open: "{n} OPEN",
+      st_half_open: "{n} HALF_OPEN",
+      live_pid: "LIVE · PID {pid}",
+      offline_err: "OFFLINE ({msg})",
+      hdr_sub: "127.0.0.1 · pid {pid} · v{ver} · active {active}",
+      spend_sub: "24h: {cost} USD · {reqs} reqs{saved}",
+      cache_saved: " · cache saved {usd}",
+      reqs_sub: "ok {ok} · err {err} · avg {lat}ms",
+      toks_sub: "in {inp} · out {out}",
+      guard_sub: "warm pool {pool}/{max} · hits {hits}",
+      updated_at: "Updated: {ts}",
+      gran_hour: "hourly",
+      gran_day: "daily",
+      trend_cap: "{gran} · window {win} · peak {peak} · total {total}",
+      trend_empty: "No {metric} activity recorded in the {win} window.",
+      trend_metric_cost: "spend",
+      trend_metric_req: "request",
+      reqs_unit: "{n} reqs",
+      budget_empty_pre: "No budget caps active. Configure with ",
+      budget_daily: "Rolling 24h Daily Cap",
+      budget_task: "Task · {id}",
+      budget_wt: "Worktree · {id}",
+      budget_prov: "Provider (24h) · {id}",
+      budget_warn_tip: "Soft-warn threshold: {pct}%",
+      budget_defaults: "Active defaults: {parts} (action={action}, warn={warn}%).",
+      breakers_empty: "All upstream circuits healthy — no recorded breaker trips.",
+      th_provider: "Provider",
+      th_state: "State",
+      th_cooldown: "Cooldown",
+      th_fails: "Fails",
+      th_kind: "Kind",
+      th_dimension: "Dimension",
+      th_reqs: "Reqs",
+      th_tokens: "Tokens",
+      th_cache_hit: "Cache Hit",
+      th_cost_usd: "Cost (USD)",
+      th_avg_lat: "Avg Lat",
+      breakdown_cap: "Aggregated by {dim} · window {win}",
+      breakdown_empty: "No recorded requests in the {win} window.",
+      recent_showing: "Showing {shown} of {total} recent events",
+      recent_latest: "Latest {total} events",
+      recent_no_match: "No events matching '{q}'.",
+      recent_empty: "No recent requests recorded yet.",
+      th_time: "Time",
+      th_task: "Task",
+      th_worktree: "Worktree",
+      th_model: "Model",
+      th_ingress: "Ingress",
+      th_tok_io: "Tokens (I/O)",
+      th_cost: "Cost",
+      th_lat: "Lat",
+      th_status: "Status",
+      routing_pill: "{routes} ROUTES · {custom} CUSTOM",
+      routing_pricing_chip: "pricing: {custom} custom / {builtin} built-in",
+      routing_empty_pre: "No scenario routes active. Configure with ",
+      th_scenario: "Scenario",
+      th_target: "Target",
+      th_source: "Source",
+      th_custom_model: "Custom Model",
+      th_in_1m: "In/1M",
+      th_cache_r: "CacheR",
+      th_out_1m: "Out/1M",
+      alerts_macos: "macOS: {st}",
+      alerts_webhook: "webhook: {val}",
+      alerts_cooldown: "cooldown: {sec}s",
+      on: "on",
+      off: "off",
+      none: "none",
+      configured: "configured",
+      alerts_empty_pre: "No alerts dispatched yet. Inspect or test with ",
+      th_severity: "Severity",
+      th_event: "Event",
+      th_detail: "Detail",
+    },
+    zh: {
+      page_title: "clhub · 本地 AI 内核观测台",
+      eyebrow: "本地 AI 内核 · 只读观测台",
+      hdr_sub_init: "127.0.0.1 · 只读遥测",
+      connecting: "连接中",
+      win_all: "全部",
+      auto_live: "5秒刷新",
+      auto_paused: "已暂停",
+      auto_title: "切换 5 秒自动轮询",
+      refresh: "刷新",
+      refresh_title: "立即刷新",
+      theme_title: "切换曜石黑 / 宣纸白主题",
+      lang_btn: "EN",
+      kpi_spend: "估算费用",
+      kpi_reqs: "请求次数",
+      kpi_toks: "Token 与缓存",
+      kpi_guard: "护栏与热池",
+      ring_cache_title: "Prompt 缓存命中率",
+      ring_warm_title: "热会话续接命中率",
+      sec_trend: "费用与请求趋势",
+      loading_trend: "正在加载时间序列...",
+      trend_cost: "费用 (USD)",
+      trend_reqs: "请求数",
+      sec_budget: "预算护栏",
+      cap_budget: "软预警刻度线与硬上限拦截状态",
+      loading_budget: "正在加载预算护栏...",
+      sec_breakers: "内核拓扑与熔断器",
+      cap_breakers: "多协议入口与上游链路健康度",
+      loading_breakers: "正在加载熔断器状态...",
+      ms_active: "活跃请求",
+      ms_warm: "热会话池",
+      ms_retries: "上游重试",
+      ms_provs: "已载厂商",
+      sec_routing: "智能路由与自定义单价",
+      cap_routing: "场景模型路由规则与单价覆盖（只读）",
+      sec_alerts: "主动告警",
+      cap_alerts: "本地通知通道与脱敏 Webhook 派发记录",
+      sec_breakdown: "用量与成本拆解",
+      dim_provider: "厂商",
+      dim_model: "模型",
+      dim_protocol: "协议",
+      dim_task: "任务",
+      dim_worktree: "工作树",
+      sec_recent: "最近请求",
+      filter_placeholder: "筛选任务、厂商、模型、状态...",
+      footer_note: "clhub · 本地回环只读控制台 · 零外部资源 · 永不暴露密钥",
+      st_disabled: "未启用",
+      st_active: "运行中",
+      st_warn: "预警",
+      st_exceeded: "已超限",
+      st_ok: "正常",
+      st_off: "关闭",
+      st_default: "默认",
+      st_all_closed: "全部闭合",
+      st_open: "{n} 个熔断",
+      st_half_open: "{n} 个半开",
+      live_pid: "在线 · PID {pid}",
+      offline_err: "离线 ({msg})",
+      hdr_sub: "127.0.0.1 · pid {pid} · v{ver} · 活跃 {active}",
+      spend_sub: "24h: {cost} USD · {reqs} 次请求{saved}",
+      cache_saved: " · 缓存省 {usd}",
+      reqs_sub: "成功 {ok} · 错误 {err} · 均耗 {lat}ms",
+      toks_sub: "输入 {inp} · 输出 {out}",
+      guard_sub: "热池 {pool}/{max} · 命中 {hits}",
+      updated_at: "更新于: {ts}",
+      gran_hour: "按小时",
+      gran_day: "按天",
+      trend_cap: "{gran} · 窗口 {win} · 峰值 {peak} · 合计 {total}",
+      trend_empty: "当前 {win} 窗口内暂无{metric}记录。",
+      trend_metric_cost: "费用",
+      trend_metric_req: "请求",
+      reqs_unit: "{n} 次请求",
+      budget_empty_pre: "当前未启用预算上限，可通过命令配置：",
+      budget_daily: "滚动 24h 日上限",
+      budget_task: "任务 · {id}",
+      budget_wt: "工作树 · {id}",
+      budget_prov: "厂商 (24h) · {id}",
+      budget_warn_tip: "软预警阈值：{pct}%",
+      budget_defaults: "生效默认策略：{parts}（动作={action}，预警={warn}%）。",
+      breakers_empty: "所有上游链路健康——暂无熔断触发记录。",
+      th_provider: "厂商",
+      th_state: "状态",
+      th_cooldown: "冷却剩余",
+      th_fails: "连续失败",
+      th_kind: "类型",
+      th_dimension: "维度",
+      th_reqs: "请求",
+      th_tokens: "Tokens",
+      th_cache_hit: "缓存命中",
+      th_cost_usd: "费用 (USD)",
+      th_avg_lat: "平均耗时",
+      breakdown_cap: "按{dim}聚合 · 窗口 {win}",
+      breakdown_empty: "当前 {win} 窗口内暂无请求记录。",
+      recent_showing: "显示 {shown} / {total} 条最近事件",
+      recent_latest: "最近 {total} 条事件",
+      recent_no_match: "没有匹配 “{q}” 的请求记录。",
+      recent_empty: "暂无最近请求记录。",
+      th_time: "时间",
+      th_task: "任务",
+      th_worktree: "工作树",
+      th_model: "模型",
+      th_ingress: "入口协议",
+      th_tok_io: "Tokens (入/出)",
+      th_cost: "费用",
+      th_lat: "耗时",
+      th_status: "状态",
+      routing_pill: "{routes} 条路由 · {custom} 项单价",
+      routing_pricing_chip: "单价：{custom} 自定义 / {builtin} 内置",
+      routing_empty_pre: "尚未配置场景路由，可执行：",
+      th_scenario: "场景",
+      th_target: "目标模型",
+      th_source: "来源",
+      th_custom_model: "自定义模型",
+      th_in_1m: "输入/1M",
+      th_cache_r: "缓存读",
+      th_out_1m: "输出/1M",
+      alerts_macos: "macOS 通知: {st}",
+      alerts_webhook: "Webhook: {val}",
+      alerts_cooldown: "冷却: {sec}s",
+      on: "开",
+      off: "关",
+      none: "无",
+      configured: "已配置",
+      alerts_empty_pre: "暂无告警派发记录，可查看或测试：",
+      th_severity: "级别",
+      th_event: "事件",
+      th_detail: "详情",
+    },
+  };
+
+  let currentLang = "en";
   let currentWindow = "7d";
   let currentTrendMetric = "cost";
   let currentDim = "by_provider";
@@ -1071,7 +1332,43 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     if (savedTheme === "light" || savedTheme === "dark") {
       document.documentElement.setAttribute("data-theme", savedTheme);
     }
+    const savedLang = localStorage.getItem("clhub_dash_lang");
+    if (savedLang === "zh" || savedLang === "en") {
+      currentLang = savedLang;
+    } else if (typeof navigator !== "undefined" && String(navigator.language || "").toLowerCase().startsWith("zh")) {
+      currentLang = "zh";
+    }
   } catch (_) {}
+
+  function t(key, vars) {
+    const dict = I18N[currentLang] || I18N.en;
+    let str = dict[key] !== undefined ? dict[key] : (I18N.en[key] !== undefined ? I18N.en[key] : key);
+    if (vars) {
+      for (const [k, v] of Object.entries(vars)) {
+        str = str.split("{" + k + "}").join(String(v));
+      }
+    }
+    return str;
+  }
+
+  function applyLang() {
+    document.documentElement.setAttribute("lang", currentLang === "zh" ? "zh-CN" : "en");
+    document.title = t("page_title");
+    for (const node of document.querySelectorAll("[data-i18n]")) {
+      node.textContent = t(node.getAttribute("data-i18n"));
+    }
+    for (const node of document.querySelectorAll("[data-i18n-placeholder]")) {
+      node.setAttribute("placeholder", t(node.getAttribute("data-i18n-placeholder")));
+    }
+    for (const node of document.querySelectorAll("[data-i18n-title]")) {
+      node.setAttribute("title", t(node.getAttribute("data-i18n-title")));
+    }
+    $("lang-btn").textContent = t("lang_btn");
+    $("auto-btn").textContent = autoRefresh ? t("auto_live") : t("auto_paused");
+    if (lastData) {
+      renderAll(lastData);
+    }
+  }
 
   function setRing(circleId, textId, ratio) {
     const clamped = Math.max(0, Math.min(1, Number(ratio || 0)));
@@ -1098,7 +1395,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
   function fmtTime(ts) {
     if (!ts) return "-";
     const d = new Date(Number(ts) * 1000);
-    return d.toLocaleString(undefined, {
+    return d.toLocaleString(currentLang === "zh" ? "zh-CN" : undefined, {
       month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false
     });
   }
@@ -1125,9 +1422,9 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     const pill = $("budget-pill");
     if (!b || !b.active) {
       pill.className = "pill muted";
-      pill.textContent = "DISABLED";
+      pill.textContent = t("st_disabled");
       const empty = el("div", { class: "empty" });
-      empty.appendChild(document.createTextNode("No budget caps active. Configure with "));
+      empty.appendChild(document.createTextNode(t("budget_empty_pre")));
       empty.appendChild(el("code", null, "clhub budget set --daily 5 --warn-pct 80"));
       body.appendChild(empty);
       return;
@@ -1136,7 +1433,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     const anyExc = b.daily_exceeded || scopedAll.some((x) => x.exceeded);
     const anyWarn = b.daily_warning || scopedAll.some((x) => x.warning);
     pill.className = anyExc ? "pill danger" : (anyWarn ? "pill warn" : "pill");
-    pill.textContent = anyExc ? "EXCEEDED" : (anyWarn ? "WARN" : "ACTIVE");
+    pill.textContent = anyExc ? t("st_exceeded") : (anyWarn ? t("st_warn") : t("st_active"));
 
     const warnPct = Number(b.warn_pct || 0);
     const addBar = (title, spent, limit, pct, exceeded, warning, action) => {
@@ -1151,14 +1448,14 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       fill.style.width = Math.min(100, Math.max(0, pct)) + "%";
       track.appendChild(fill);
       if (warnPct > 0 && warnPct < 100) {
-        const tick = el("div", { class: "warn-tick", title: `Soft-warn threshold: ${warnPct}%` });
+        const tick = el("div", { class: "warn-tick", title: t("budget_warn_tip", { pct: warnPct }) });
         tick.style.left = warnPct + "%";
         track.appendChild(tick);
       }
       row.appendChild(track);
       const meta = el("div", { class: "budget-meta" });
       meta.appendChild(el("span", null, `action=${action}${warnPct > 0 ? " · warn@" + warnPct + "%" : ""}`));
-      const st = exceeded ? "EXCEEDED" : (warning ? "WARN" : "OK");
+      const st = exceeded ? t("st_exceeded") : (warning ? t("st_warn") : t("st_ok"));
       const stCls = exceeded ? "pill danger" : (warning ? "pill warn" : "pill");
       meta.appendChild(el("span", { class: stCls }, st));
       row.appendChild(meta);
@@ -1168,29 +1465,29 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     if (b.daily_usd !== null && b.daily_usd !== undefined) {
       const spent24 = Number(b.daily_spent_24h_usd || b.daily_spend_usd || 0);
       const pct = b.daily_usd > 0 ? (spent24 / Number(b.daily_usd)) * 100 : 100;
-      addBar("Rolling 24h Daily Cap", spent24, b.daily_usd, pct, !!b.daily_exceeded, !!b.daily_warning, b.action || "downgrade");
+      addBar(t("budget_daily"), spent24, b.daily_usd, pct, !!b.daily_exceeded, !!b.daily_warning, b.action || "downgrade");
     }
-    for (const t of b.tasks || []) {
-      const sp = Number(t.spent_usd || t.spend_usd || 0);
-      const pct = t.limit_usd > 0 ? (sp / Number(t.limit_usd)) * 100 : 100;
-      addBar(`Task · ${t.task_id}`, sp, t.limit_usd, pct, !!t.exceeded, !!t.warning, t.action || b.action || "downgrade");
+    for (const item of b.tasks || []) {
+      const sp = Number(item.spent_usd || item.spend_usd || 0);
+      const pct = item.limit_usd > 0 ? (sp / Number(item.limit_usd)) * 100 : 100;
+      addBar(t("budget_task", { id: item.task_id }), sp, item.limit_usd, pct, !!item.exceeded, !!item.warning, item.action || b.action || "downgrade");
     }
     for (const w of b.worktrees || []) {
       const sp = Number(w.spent_usd || 0);
       const pct = w.limit_usd > 0 ? (sp / Number(w.limit_usd)) * 100 : 100;
-      addBar(`Worktree · ${w.worktree}`, sp, w.limit_usd, pct, !!w.exceeded, !!w.warning, w.action || b.action || "downgrade");
+      addBar(t("budget_wt", { id: w.worktree }), sp, w.limit_usd, pct, !!w.exceeded, !!w.warning, w.action || b.action || "downgrade");
     }
     for (const p of b.providers || []) {
       const sp = Number(p.spent_usd || 0);
       const pct = p.limit_usd > 0 ? (sp / Number(p.limit_usd)) * 100 : 100;
-      addBar(`Provider (24h) · ${p.provider}`, sp, p.limit_usd, pct, !!p.exceeded, !!p.warning, p.action || b.action || "downgrade");
+      addBar(t("budget_prov", { id: p.provider }), sp, p.limit_usd, pct, !!p.exceeded, !!p.warning, p.action || b.action || "downgrade");
     }
     if (!body.children.length) {
       const parts = [];
       if (b.default_task_usd !== null && b.default_task_usd !== undefined) parts.push(`default task $${Number(b.default_task_usd).toFixed(2)}`);
       if (b.default_worktree_usd !== null && b.default_worktree_usd !== undefined) parts.push(`default worktree $${Number(b.default_worktree_usd).toFixed(2)}`);
       const empty = el("div", { class: "empty" });
-      empty.appendChild(document.createTextNode(`Active defaults: ${parts.join(" · ") || "configured"} (action=${b.action}, warn=${warnPct}%).`));
+      empty.appendChild(document.createTextNode(t("budget_defaults", { parts: parts.join(" · ") || t("configured"), action: b.action, warn: warnPct })));
       body.appendChild(empty);
     }
   }
@@ -1211,25 +1508,25 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     const halfOpen = (br && br.half_open_providers) || [];
     if (openCount > 0) {
       pill.className = "pill danger";
-      pill.textContent = `${openCount} OPEN`;
+      pill.textContent = t("st_open", { n: openCount });
     } else if (halfOpen.length > 0) {
       pill.className = "pill warn";
-      pill.textContent = `${halfOpen.length} HALF_OPEN`;
+      pill.textContent = t("st_half_open", { n: halfOpen.length });
     } else {
       pill.className = "pill";
-      pill.textContent = "ALL CLOSED";
+      pill.textContent = t("st_all_closed");
     }
     const provs = (br && br.providers) || {};
     const keys = Object.keys(provs);
     if (!keys.length) {
-      body.appendChild(el("div", { class: "empty" }, "All upstream circuits healthy — no recorded breaker trips."));
+      body.appendChild(el("div", { class: "empty" }, t("breakers_empty")));
       return;
     }
     const tbl = el("table");
     const thead = el("thead");
     const hr = el("tr");
-    for (const h of ["Provider", "State", "Cooldown", "Fails", "Kind"]) {
-      hr.appendChild(el("th", h === "Fails" ? { class: "num" } : null, h));
+    for (const [k, cls] of [["th_provider", ""], ["th_state", ""], ["th_cooldown", ""], ["th_fails", "num"], ["th_kind", ""]]) {
+      hr.appendChild(el("th", cls ? { class: cls } : null, t(k)));
     }
     thead.appendChild(hr);
     tbl.appendChild(thead);
@@ -1258,12 +1555,12 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       const badge = $("cnt-" + dim);
       if (badge) badge.textContent = String((ledger[dim] || []).length);
     }
-    $("breakdown-caption").textContent = `Aggregated by ${currentLabel} · window ${currentWindow}`;
+    $("breakdown-caption").textContent = t("breakdown_cap", { dim: t("dim_" + currentLabel), win: currentWindow });
     const container = $("breakdown-body");
     clearNode(container);
     const rows = ledger[currentDim] || [];
     if (!rows.length) {
-      container.appendChild(el("div", { class: "empty" }, `No recorded requests in the ${currentWindow} window.`));
+      container.appendChild(el("div", { class: "empty" }, t("breakdown_empty", { win: currentWindow })));
       return;
     }
     const maxCost = Math.max(0.000001, ...rows.map((r) => Number(r.cost_usd || 0)));
@@ -1271,12 +1568,12 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     const tbl = el("table");
     const thead = el("thead");
     const hr = el("tr");
-    hr.appendChild(el("th", null, "Dimension"));
-    hr.appendChild(el("th", { class: "num" }, "Reqs"));
-    hr.appendChild(el("th", { class: "num" }, "Tokens"));
-    hr.appendChild(el("th", { class: "num" }, "Cache Hit"));
-    hr.appendChild(el("th", { class: "num" }, "Cost (USD)"));
-    hr.appendChild(el("th", { class: "num" }, "Avg Lat"));
+    hr.appendChild(el("th", null, t("th_dimension")));
+    hr.appendChild(el("th", { class: "num" }, t("th_reqs")));
+    hr.appendChild(el("th", { class: "num" }, t("th_tokens")));
+    hr.appendChild(el("th", { class: "num" }, t("th_cache_hit")));
+    hr.appendChild(el("th", { class: "num" }, t("th_cost_usd")));
+    hr.appendChild(el("th", { class: "num" }, t("th_avg_lat")));
     thead.appendChild(hr);
     tbl.appendChild(thead);
     const tbody = el("tbody");
@@ -1317,21 +1614,21 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         )
       : allRows;
     $("recent-meta").textContent = q
-      ? `Showing ${filtered.length} of ${allRows.length} recent events`
-      : `Latest ${allRows.length} events`;
+      ? t("recent_showing", { shown: filtered.length, total: allRows.length })
+      : t("recent_latest", { total: allRows.length });
     if (!filtered.length) {
-      container.appendChild(el("div", { class: "empty" }, q ? `No events matching "${filterQuery}".` : "No recent requests recorded yet."));
+      container.appendChild(el("div", { class: "empty" }, q ? t("recent_no_match", { q: filterQuery }) : t("recent_empty")));
       return;
     }
     const tbl = el("table");
     const thead = el("thead");
     const hr = el("tr");
-    for (const [label, cls] of [
-      ["Time", ""], ["Task", ""], ["Worktree", ""], ["Provider", ""],
-      ["Model", ""], ["Ingress", ""], ["Tokens (I/O)", "num"],
-      ["Cost", "num"], ["Lat", "num"], ["Status", ""]
+    for (const [labelKey, cls] of [
+      ["th_time", ""], ["th_task", ""], ["th_worktree", ""], ["th_provider", ""],
+      ["th_model", ""], ["th_ingress", ""], ["th_tok_io", "num"],
+      ["th_cost", "num"], ["th_lat", "num"], ["th_status", ""]
     ]) {
-      hr.appendChild(el("th", cls ? { class: cls } : null, label));
+      hr.appendChild(el("th", cls ? { class: cls } : null, t(labelKey)));
     }
     thead.appendChild(hr);
     tbl.appendChild(thead);
@@ -1374,10 +1671,10 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 
     if ((rt && rt.enabled) || customCount > 0) {
       pill.className = "pill";
-      pill.textContent = `${activeRoutes.length} ROUTES · ${customCount} CUSTOM`;
+      pill.textContent = t("routing_pill", { routes: activeRoutes.length, custom: customCount });
     } else {
       pill.className = "pill muted";
-      pill.textContent = "DEFAULT";
+      pill.textContent = t("st_default");
     }
 
     const addChip = (txt) => {
@@ -1387,18 +1684,18 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       chips.appendChild(c);
     };
     addChip(`longContext >= ${fmtTokens((rt && rt.longContextThreshold) || 60000)}`);
-    addChip(`pricing: ${customCount} custom / ${(pr && pr.builtin_count) || 0} built-in`);
+    addChip(t("routing_pricing_chip", { custom: customCount, builtin: (pr && pr.builtin_count) || 0 }));
 
     if (!activeRoutes.length) {
       const empty = el("div", { class: "empty" });
-      empty.appendChild(document.createTextNode("No scenario routes active. Configure with "));
+      empty.appendChild(document.createTextNode(t("routing_empty_pre")));
       empty.appendChild(el("code", null, "clhub route set background deepseek,deepseek-chat"));
       rBody.appendChild(empty);
     } else {
       const tbl = el("table");
       const thead = el("thead");
       const hr = el("tr");
-      for (const h of ["Scenario", "Target", "Source"]) hr.appendChild(el("th", null, h));
+      for (const h of ["th_scenario", "th_target", "th_source"]) hr.appendChild(el("th", null, t(h)));
       thead.appendChild(hr);
       tbl.appendChild(thead);
       const tbody = el("tbody");
@@ -1417,8 +1714,8 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       const tbl = el("table");
       const thead = el("thead");
       const hr = el("tr");
-      for (const [h, cls] of [["Custom Model", ""], ["In/1M", "num"], ["CacheR", "num"], ["Out/1M", "num"]]) {
-        hr.appendChild(el("th", cls ? { class: cls } : null, h));
+      for (const [h, cls] of [["th_custom_model", ""], ["th_in_1m", "num"], ["th_cache_r", "num"], ["th_out_1m", "num"]]) {
+        hr.appendChild(el("th", cls ? { class: cls } : null, t(h)));
       }
       thead.appendChild(hr);
       tbl.appendChild(thead);
@@ -1445,7 +1742,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 
     const enabled = !!(al && al.enabled);
     pill.className = enabled ? "pill" : "pill muted";
-    pill.textContent = enabled ? "ACTIVE" : "DISABLED";
+    pill.textContent = enabled ? t("st_active") : t("st_disabled");
 
     const addChip = (txt) => {
       const c = el("span", { class: "chip" });
@@ -1453,14 +1750,14 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       c.appendChild(document.createTextNode(txt));
       chips.appendChild(c);
     };
-    addChip(`macOS: ${(al && al.macos_notify) ? "on" : "off"}`);
-    addChip((al && al.webhook_configured) ? `webhook: ${al.webhook_preview || "configured"}` : "webhook: none");
-    if (al && al.cooldown_seconds) addChip(`cooldown: ${al.cooldown_seconds}s`);
+    addChip(t("alerts_macos", { st: (al && al.macos_notify) ? t("on") : t("off") }));
+    addChip(t("alerts_webhook", { val: (al && al.webhook_configured) ? (al.webhook_preview || t("configured")) : t("none") }));
+    if (al && al.cooldown_seconds) addChip(t("alerts_cooldown", { sec: al.cooldown_seconds }));
 
     const recent = (al && al.recent) || [];
     if (!recent.length) {
       const empty = el("div", { class: "empty" });
-      empty.appendChild(document.createTextNode("No alerts dispatched yet. Inspect or test with "));
+      empty.appendChild(document.createTextNode(t("alerts_empty_pre")));
       empty.appendChild(el("code", null, "clhub alert status"));
       body.appendChild(empty);
       return;
@@ -1468,7 +1765,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     const tbl = el("table");
     const thead = el("thead");
     const hr = el("tr");
-    for (const h of ["Time", "Severity", "Event", "Detail"]) hr.appendChild(el("th", null, h));
+    for (const h of ["th_time", "th_severity", "th_event", "th_detail"]) hr.appendChild(el("th", null, t(h)));
     thead.appendChild(hr);
     tbl.appendChild(thead);
     const tbody = el("tbody");
@@ -1498,26 +1795,26 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     const bud = data.budget || {};
     const provs = data.providers || [];
 
-    $("hdr-sub").textContent = `127.0.0.1 · pid ${b.pid || "-"} · v${b.version || "3.0"} · active ${b.active_requests || 0}`;
+    $("hdr-sub").textContent = t("hdr_sub", { pid: b.pid || "-", ver: b.version || "3.0", active: b.active_requests || 0 });
     $("live-pill").className = "pill";
-    $("live-txt").textContent = `LIVE · PID ${b.pid || "-"}`;
+    $("live-txt").textContent = t("live_pid", { pid: b.pid || "-" });
 
     $("kpi-spend").textContent = fmtUsd(tot.cost_usd);
     const savedUsd = Number(tot.cache_savings_usd || 0);
-    const savedTxt = savedUsd > 0 ? ` · cache saved ${fmtUsd(savedUsd)}` : "";
-    $("kpi-spend-sub").textContent = `24h: ${fmtUsd(l24.cost_usd)} USD · ${l24.requests || 0} reqs${savedTxt}`;
+    const savedTxt = savedUsd > 0 ? t("cache_saved", { usd: fmtUsd(savedUsd) }) : "";
+    $("kpi-spend-sub").textContent = t("spend_sub", { cost: fmtUsd(l24.cost_usd), reqs: l24.requests || 0, saved: savedTxt });
 
     $("kpi-reqs").textContent = String(tot.requests || 0);
-    $("kpi-reqs-sub").textContent = `ok ${tot.ok_requests || 0} · err ${tot.error_requests || 0} · avg ${tot.avg_latency_ms || 0}ms`;
+    $("kpi-reqs-sub").textContent = t("reqs_sub", { ok: tot.ok_requests || 0, err: tot.error_requests || 0, lat: tot.avg_latency_ms || 0 });
 
     $("kpi-toks").textContent = fmtTokens(tot.total_tokens);
-    $("kpi-toks-sub").textContent = `in ${fmtTokens(tot.input_tokens)} · out ${fmtTokens(tot.output_tokens)}`;
+    $("kpi-toks-sub").textContent = t("toks_sub", { inp: fmtTokens(tot.input_tokens), out: fmtTokens(tot.output_tokens) });
     setRing("ring-cache", "ring-cache-txt", Number(tot.cache_hit_rate || 0));
 
     const budScoped = [].concat(bud.tasks || [], bud.worktrees || [], bud.providers || []);
-    const guardState = !bud.active ? "OFF" : (bud.daily_exceeded || budScoped.some((x) => x.exceeded) ? "EXCEEDED" : (bud.daily_warning || budScoped.some((x) => x.warning) ? "WARN" : "ACTIVE"));
+    const guardState = !bud.active ? t("st_off") : (bud.daily_exceeded || budScoped.some((x) => x.exceeded) ? t("st_exceeded") : (bud.daily_warning || budScoped.some((x) => x.warning) ? t("st_warn") : t("st_active")));
     $("kpi-guard").textContent = guardState;
-    $("kpi-guard-sub").textContent = `warm pool ${wp.pool_size || 0}/${wp.max_size || 6} · hits ${wp.hits || 0}`;
+    $("kpi-guard-sub").textContent = t("guard_sub", { pool: wp.pool_size || 0, max: wp.max_size || 6, hits: wp.hits || 0 });
     setRing("ring-warm", "ring-warm-txt", Number(wp.continuation_hit_rate || 0));
 
     $("ms-active").textContent = String(b.active_requests || 0);
@@ -1535,7 +1832,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 
     $("exp-csv").href = `/dashboard/api/export?format=csv&window=${encodeURIComponent(currentWindow)}`;
     $("exp-json").href = `/dashboard/api/export?format=json&window=${encodeURIComponent(currentWindow)}`;
-    $("updated-at").textContent = `Updated: ${data.generated_at || "-"}`;
+    $("updated-at").textContent = t("updated_at", { ts: data.generated_at || "-" });
   }
 
   async function fetchOverview() {
@@ -1546,7 +1843,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       renderAll(data);
     } catch (err) {
       $("live-pill").className = "pill danger";
-      $("live-txt").textContent = `OFFLINE (${err.message})`;
+      $("live-txt").textContent = t("offline_err", { msg: err.message });
     }
   }
 
@@ -1567,9 +1864,14 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
   $("refresh-btn").addEventListener("click", fetchOverview);
   $("auto-btn").addEventListener("click", () => {
     autoRefresh = !autoRefresh;
-    $("auto-btn").textContent = autoRefresh ? "5s LIVE" : "PAUSED";
+    $("auto-btn").textContent = autoRefresh ? t("auto_live") : t("auto_paused");
     $("auto-btn").classList.toggle("active", autoRefresh);
     schedule();
+  });
+  $("lang-btn").addEventListener("click", () => {
+    currentLang = currentLang === "zh" ? "en" : "zh";
+    try { localStorage.setItem("clhub_dash_lang", currentLang); } catch (_) {}
+    applyLang();
   });
   $("theme-btn").addEventListener("click", () => {
     const cur = document.documentElement.getAttribute("data-theme") === "light" ? "light" : "dark";
@@ -1604,15 +1906,15 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     clearNode(container);
     const pts = (trend && trend.points) || [];
     const isCost = currentTrendMetric === "cost";
-    const gran = (trend && trend.granularity === "hour") ? "hourly" : "daily";
+    const gran = (trend && trend.granularity === "hour") ? t("gran_hour") : t("gran_day");
     const peakVal = isCost ? Number((trend && trend.max_cost_usd) || 0) : Number((trend && trend.max_requests) || 0);
     const totVal = isCost ? Number((trend && trend.total_cost_usd) || 0) : Number((trend && trend.total_requests) || 0);
-    const peakStr = isCost ? fmtUsd(peakVal) : `${peakVal} reqs`;
-    const totStr = isCost ? `${fmtUsd(totVal)} USD` : `${totVal} reqs`;
-    $("trend-caption").textContent = `${gran} · window ${currentWindow} · peak ${peakStr} · total ${totStr}`;
+    const peakStr = isCost ? fmtUsd(peakVal) : t("reqs_unit", { n: peakVal });
+    const totStr = isCost ? `${fmtUsd(totVal)} USD` : t("reqs_unit", { n: totVal });
+    $("trend-caption").textContent = t("trend_cap", { gran, win: currentWindow, peak: peakStr, total: totStr });
 
     if (!pts.length || peakVal <= 0) {
-      container.appendChild(el("div", { class: "empty" }, `No ${isCost ? "spend" : "request"} activity recorded in the ${currentWindow} window.`));
+      container.appendChild(el("div", { class: "empty" }, t("trend_empty", { metric: isCost ? t("trend_metric_cost") : t("trend_metric_req"), win: currentWindow })));
       return;
     }
 
@@ -1624,7 +1926,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     const strokeColor = isCost ? "var(--accent)" : "var(--ok)";
     const gradId = isCost ? "trendGradCost" : "trendGradReq";
 
-    const svg = svgEl("svg", { class: "trend-svg", viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "Usage trend chart" });
+    const svg = svgEl("svg", { class: "trend-svg", viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": t("sec_trend") });
     const defs = svgEl("defs");
     const grad = svgEl("linearGradient", { id: gradId, x1: "0", y1: "0", x2: "0", y2: "1" });
     grad.appendChild(svgEl("stop", { offset: "0%", "stop-color": strokeColor, "stop-opacity": "0.28" }));
@@ -1659,7 +1961,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     const labelStep = Math.max(1, Math.ceil(pts.length / 8));
     coords.forEach((c, idx) => {
       const dot = svgEl("circle", { class: "trend-dot", cx: c.x.toFixed(1), cy: c.y.toFixed(1), r: c.val > 0 ? "3.2" : "2", fill: strokeColor });
-      dot.appendChild(svgEl("title", null, `${c.p.bucket}: ${fmtUsd(c.p.cost_usd)} · ${c.p.requests} reqs · ${fmtTokens(c.p.tokens)} tok`));
+      dot.appendChild(svgEl("title", null, `${c.p.bucket}: ${fmtUsd(c.p.cost_usd)} · ${t("reqs_unit", { n: c.p.requests })} · ${fmtTokens(c.p.tokens)} tok`));
       svg.appendChild(dot);
       if (idx === 0 || idx === pts.length - 1 || idx % labelStep === 0) {
         svg.appendChild(svgEl("text", { class: "trend-axis", x: c.x.toFixed(1), y: H - 8, "text-anchor": "middle" }, c.p.label));
@@ -1683,6 +1985,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     if (lastData) renderRecent((lastData.ledger && lastData.ledger.recent) || []);
   });
 
+  applyLang();
   fetchOverview();
   schedule();
 })();

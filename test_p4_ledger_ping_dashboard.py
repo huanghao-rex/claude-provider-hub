@@ -236,8 +236,21 @@ class TestP4DashboardIntegration(unittest.TestCase):
             self.assertGreater(payload["ledger"]["totals"]["cache_savings_usd"], 0.0)
 
             html = render_dashboard_html()
-            for marker in ("routing-body", "pricing-body", "alerts-body", "renderRoutingPricing", "renderAlerts", "cache_savings_usd"):
+            for marker in (
+                "routing-body",
+                "pricing-body",
+                "alerts-body",
+                "renderRoutingPricing",
+                "renderAlerts",
+                "cache_savings_usd",
+                "lang-btn",
+                "clhub_dash_lang",
+                "applyLang",
+                "本地 AI 内核",
+            ):
                 self.assertIn(marker, html)
+            self.assertNotIn('"No events matching "{q}"', html)
+            self.assertIn("str.split(", html)
 
 
 if __name__ == "__main__":
