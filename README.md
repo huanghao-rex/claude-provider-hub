@@ -200,8 +200,8 @@ clhub upgrade --claude-only
 clhub upgrade --clhub-only
 
 # In-place upgrade for non-git / archive installations (optional SHA-256 verification)
-clhub upgrade --from-archive ./clhub-v0.5.2.tar.gz --clhub-only --dry-run
-clhub upgrade --from-archive ./clhub-v0.5.2.tar.gz --sha256 <64-hex-sha256> --clhub-only
+clhub upgrade --from-archive ./clhub-v0.5.3.tar.gz --clhub-only --dry-run
+clhub upgrade --from-archive ./clhub-v0.5.3.tar.gz --sha256 <64-hex-sha256> --clhub-only
 
 # Download from a trusted HTTPS release URL and auto-verify against sibling SHA256SUMS
 clhub upgrade --from-url <https-release-archive-url> --clhub-only --dry-run
