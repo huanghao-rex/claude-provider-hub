@@ -2,6 +2,14 @@
 
 All notable changes to `claude-provider-hub` (`clhub`) are documented in this file.
 
+## [0.10.0] - 2026-12-09
+
+### Added
+- **Dynamic Provider Catalog & 3-Tier `meter_kind` Schema v2.1 (`sidecar_server.py`, `bridge.py`)**:
+  - `GET /v1/hud/snapshot` now dynamically emits all providers defined in `providers.json` (11 providers) with additive Schema v2.1 fields: `meter_kind` (`quota` / `budget` / `activity`), `budget_limit_usd`, `budget_spent_24h_usd`, `requests_24h`, `breaker_open`, and `configured`.
+  - Bundled `providers.json` into the frozen read-only sidecar tarball (`package_release.py`) so standalone desktop HUDs (e.g. `rex-quota`) receive the full dynamic provider catalog even without the full `clhub` daemon running.
+  - Added regression tests in `test_package_release.py` covering dynamic provider catalog emission and 3-tier `meter_kind` classification.
+
 ## [0.9.1] - 2026-12-09
 
 ### Fixed

@@ -2,12 +2,12 @@
   "schema_version": 1,
   "updated_at": "2026-12-09",
   "clhub": {
-    "latest": "0.9.1",
+    "latest": "0.10.0",
     "min_supported": "0.4.0",
     "repo_url": "https://github.com/huangzigen666/claude-provider-hub.git",
     "branch": "main",
     "release_url": "https://www.huanghao.ink/tools/clhub/",
-    "release_notes": "v0.9.1 HUD & AGY Control Consistency Patch: sidecar_server.py now prioritizes preferred_account immediately when computing AGY is_active in /v1/hud/snapshot after POST /v1/control/agy/prefer; bridge.py /v1/control/refresh now counts accounts with non-empty buckets and uses a 15s per-account probe timeout."
+    "release_notes": "v0.10.0 Dynamic Provider Catalog & Schema v2.1: /v1/hud/snapshot now dynamically emits all configured providers from providers.json with 3-tier meter_kind (quota/budget/activity), 24h request counts, budget usage, and breaker states; bundled providers.json into the frozen read-only sidecar tarball."
   },
   "claude_cli": {
     "package": "@anthropic-ai/claude-code",
