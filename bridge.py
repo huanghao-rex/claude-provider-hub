@@ -24,6 +24,7 @@ import shutil
 import shlex
 import fcntl
 import hashlib
+import urllib.parse
 import urllib.request
 import urllib.error
 from http.server import HTTPServer, BaseHTTPRequestHandler
@@ -80,8 +81,14 @@ from clhub_bridge.ingress import (
     openai_responses_to_anthropic,
     parse_ingress_route,
 )
-from clhub_bridge.ledger import get_ledger
+from clhub_bridge.ledger import format_export_rows, get_ledger, parse_since_duration
 from clhub_bridge.budget import collect_budget_status, evaluate_budget
+from clhub_bridge.dashboard import (
+    DASHBOARD_SECURITY_HEADERS,
+    collect_dashboard_payload,
+    normalize_window,
+    render_dashboard_html,
+)
 
 SESSION_USAGE_LRU = SessionUsageLRU(max_size=100)
 TELEMETRY = UsageTelemetry()
@@ -1846,7 +1853,75 @@ class ClagyHandler(BaseHTTPRequestHandler):
         if not self.check_security():
             return
             
-        clean_path = self.path.split('?')[0]
+        parsed_url = urllib.parse.urlsplit(self.path)
+        clean_path = parsed_url.path
+        qs = urllib.parse.parse_qs(parsed_url.query)
+
+        if clean_path in ('/dashboard', '/dashboard/'):
+            html_bytes = render_dashboard_html().encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Content-Length', str(len(html_bytes)))
+            for hk, hv in DASHBOARD_SECURITY_HEADERS.items():
+                self.send_header(hk, hv)
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.wfile.write(html_bytes)
+            return
+
+        if clean_path == '/dashboard/api/overview':
+            window = normalize_window((qs.get('window') or ['7d'])[0])
+            active_requests = getattr(getattr(self, "server", None), "active_requests", 0)
+            payload = collect_dashboard_payload(
+                window=window,
+                ledger=get_ledger(),
+                bridge_info={
+                    "pid": os.getpid(),
+                    "version": "3.0",
+                    "active_requests": active_requests,
+                    "warm_pool": WARM_POOL.stats(),
+                    "telemetry": TELEMETRY.snapshot(),
+                    "upstream_retry": UPSTREAM_RETRY_STATS.snapshot(),
+                    "ingress_endpoints": ["/v1/messages", "/v1/chat/completions", "/v1/responses"],
+                },
+                breakers=get_circuit_breaker().snapshot(),
+                providers=load_providers(),
+            )
+            body_bytes = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Content-Length', str(len(body_bytes)))
+            for hk, hv in DASHBOARD_SECURITY_HEADERS.items():
+                self.send_header(hk, hv)
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.wfile.write(body_bytes)
+            return
+
+        if clean_path == '/dashboard/api/export':
+            fmt = ((qs.get('format') or ['csv'])[0] or 'csv').strip().lower()
+            if fmt not in ('csv', 'json', 'jsonl'):
+                self.send_error_json(400, "invalid_request_error", f"Unsupported export format '{fmt}'. Use csv, json, or jsonl.")
+                return
+            window = normalize_window((qs.get('window') or ['7d'])[0])
+            since_sec = parse_since_duration(window)
+            rows = get_ledger().export_rows(since_seconds=since_sec)
+            rendered = format_export_rows(rows, fmt=fmt, window=window).encode('utf-8')
+            ctype_map = {
+                'csv': 'text/csv; charset=utf-8',
+                'json': 'application/json; charset=utf-8',
+                'jsonl': 'application/x-ndjson; charset=utf-8',
+            }
+            self.send_response(200)
+            self.send_header('Content-Type', ctype_map[fmt])
+            self.send_header('Content-Length', str(len(rendered)))
+            self.send_header('Content-Disposition', f'attachment; filename="clhub-ledger-{window}.{fmt}"')
+            for hk, hv in DASHBOARD_SECURITY_HEADERS.items():
+                self.send_header(hk, hv)
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.wfile.write(rendered)
+            return
         if clean_path in ('/health', '/v1/health') or clean_path.endswith('/health'):
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')

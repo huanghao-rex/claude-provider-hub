@@ -261,6 +261,7 @@ print("  clhub <provider> [claude args...]             # Run with specific provi
 print("  <alias> [claude args...]                      # Run directly via alias (e.g. clds, clcd, clqw, clge, clagy)")
 print("  clhub list [--json]                           # List providers and key status")
 print("  clhub doctor [--json] [--offline] [--refresh] # Unified health & config diagnostics")
+print("  clhub ui [--no-open] [--json]                 # Open local read-only web dashboard")
 print("  clhub bridge <status|breaker|start|stop|restart> # Inspect bridge, telemetry & circuit breakers")
 print("  clhub ledger [summary|tasks|worktrees|models|protocols|tail|export|prune] # Usage & cost ledger")
 print("  clhub budget [status|set|clear|check]         # USD budget caps & automatic free-tier downgrade")
@@ -743,6 +744,10 @@ validate_account_id(sys.argv[1])
           else
             exec env CLHUB_AGY_REAL_HOME="$REAL_HOME_VAL" CLHUB_AGY_ACTIVE_ACCOUNT="$PICK_ID" "$AGY_BIN_CMD" "${CMD_ARGS[@]+"${CMD_ARGS[@]}"}"
           fi ;;
+        ui|dashboard)
+          shift
+          PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m clhub_bridge.dashboard "$@"
+          exit $? ;;
         bridge)
           shift
           PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m clhub_bridge.ops "$@"
