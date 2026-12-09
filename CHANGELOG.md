@@ -2,6 +2,21 @@
 
 All notable changes to `claude-provider-hub` (`clhub`) are documented in this file.
 
+## [0.11.0] - 2026-12-09
+
+### Added
+- **Dashboard SVG Spend & Request Trend Chart (`clhub_bridge/ledger.py`, `clhub_bridge/dashboard.py`)**:
+  - Added `UsageLedger.trend_series()` aggregating spend (USD) and request counts into 24 hourly buckets (`24h`) or daily buckets (`7d` / `30d` / `all`) with zero-filled gaps.
+  - Added a zero-dependency pure-DOM SVG **Spend & Request Trend** card to `/dashboard` with a `Spend (USD)` / `Requests` toggle, hover tooltips, and dark/light theme support.
+- **Custom Model Pricing CLI (`clhub pricing` / `clhub_bridge/pricing.py`)**:
+  - Added `clhub pricing show|set|reset [--json]` with atomic `0600` persistence to `~/.config/clhub/pricing.json` (`CLHUB_PRICING_FILE`), layered over built-in `DEFAULT_PRICING_PER_1M` rates.
+- **Smart Routing CLI & Dry-Run Preview (`clhub route` / `clhub_bridge/router.py`)**:
+  - Added `clhub route show|set|clear|dry-run [--json]` with atomic `0600` persistence to `~/.claude-agy/router.json` (`CLHUB_ROUTER_CONFIG`) and read-only scenario routing simulation (multimodal, long-context hysteresis, background, webSearch, think, subagent).
+- **Authenticated Local Budget Control Endpoint (`bridge.py`)**:
+  - Added `POST /v1/control/budget/set` (token-authenticated) to set or clear per-provider rolling 24h USD budget caps from desktop HUD clients such as `rex-quota`.
+- **Governance & Documentation Sync (`AGENTS.md`, `package_release.py`, `test_governance_boundaries.py`, `test_pricing_route_trend.py`)**:
+  - Synced L1 directory topology in `AGENTS.md`, added `clhub_bridge/pricing.py` to release whitelists and static `~/.claude.json` isolation checks, and added regression tests covering trend aggregation, pricing overrides, and routing dry-runs.
+
 ## [0.10.0] - 2026-12-09
 
 ### Added
