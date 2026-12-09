@@ -23,6 +23,7 @@ REPO_DIR = Path(__file__).resolve().parent
 DEFAULT_OUTPUT_ROOT = REPO_DIR / "dist"
 
 RELEASE_FILES: tuple[str, ...] = (
+    "CHANGELOG.md",
     "LICENSE",
     "README.md",
     "VERSION",

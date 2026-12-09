@@ -200,8 +200,8 @@ clhub upgrade --claude-only
 clhub upgrade --clhub-only
 
 # In-place upgrade for non-git / archive installations (optional SHA-256 verification)
-clhub upgrade --from-archive ./clhub-v0.7.0.tar.gz --clhub-only --dry-run
-clhub upgrade --from-archive ./clhub-v0.7.0.tar.gz --sha256 <64-hex-sha256> --clhub-only
+clhub upgrade --from-archive ./clhub-v0.8.0.tar.gz --clhub-only --dry-run
+clhub upgrade --from-archive ./clhub-v0.8.0.tar.gz --sha256 <64-hex-sha256> --clhub-only
 
 # Download from a trusted HTTPS release URL and auto-verify against sibling SHA256SUMS
 clhub upgrade --from-url <https-release-archive-url> --clhub-only --dry-run
@@ -331,14 +331,25 @@ clhub ledger prune --keep-days 30
 
 ### 8. Active USD Budget Guardrails (`clhub budget`)
 
-Set rolling 24h daily caps, default per-task caps, per-task overrides, and configurable soft-threshold warnings (`--warn-pct`, default `80%`, `0` disables) in `~/.config/clhub/budgets.json` (`0600`). Zero-cost providers (`agy`, `ollama`, `codex`) are permanently exempt; requests reaching `>= warn_pct` emit `WARN [BUDGET_SOFT]` logs and an `x-clhub-budget-warning` HTTP header, while paid API requests exceeding a cap automatically downgrade to `agy,ollama` (`--action downgrade`, default), fail closed with HTTP `402 Payment Required` (`--action block`), or log a warning (`--action warn`):
+Set rolling 24h daily caps, default/per-task lifetime caps, default/per-worktree lifetime caps, per-provider rolling 24h caps, and configurable soft-threshold warnings (`--warn-pct`, default `80%`, `0` disables) in `~/.config/clhub/budgets.json` (`0600`). Evaluation follows 4-tier precedence (`task` → `worktree` → `provider 24h` → `global 24h`). Zero-cost providers (`agy`, `ollama`, `codex`) are permanently exempt; requests reaching `>= warn_pct` emit `WARN [BUDGET_SOFT]` logs and an `x-clhub-budget-warning` HTTP header, while paid API requests exceeding a cap automatically downgrade to `agy,ollama` (`--action downgrade`, default), fail closed with HTTP `402 Payment Required` (`--action block`), or log a warning (`--action warn`):
 
 ```bash
 clhub budget status
-clhub budget set --daily 5.0 --default-task 1.0 --warn-pct 80 --action downgrade
+clhub budget set --daily 5.0 --default-task 1.0 --default-worktree 3.0 --warn-pct 80 --action downgrade
 clhub budget set --task DEMO-1 --limit 0.25 --action block
-clhub budget check deepseek --task DEMO-1
-clhub budget clear --task DEMO-1
+clhub budget set --worktree clhub@main --limit 1.50 --warn-pct 80
+clhub budget set --provider deepseek --limit 2.00 --action block
+clhub budget check deepseek --task DEMO-1 --worktree clhub@main
+clhub budget clear --task DEMO-1 --worktree clhub@main --provider deepseek
+```
+
+### 9. Local Read-Only Telemetry Dashboard (`clhub ui`)
+
+Inspect live bridge health, warm AGY pool hit rates, cache hit ratios, circuit breaker states, scoped budget guardrails (global, task, worktree, and 24h provider bars with `warn_pct` tick markers), and searchable recent requests in a zero-dependency local web UI (`127.0.0.1:58488/dashboard`) with Warm Obsidian Studio and Xuan Paper Light themes:
+
+```bash
+clhub ui
+clhub ui --no-open
 ```
 
 ---
