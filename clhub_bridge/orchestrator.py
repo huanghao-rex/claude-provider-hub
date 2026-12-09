@@ -1,0 +1,367 @@
+"""Zero-modification orchestrator integration exporter (`clhub export`).
+
+Generates ready-to-use environment variables, CLI launch commands, and
+machine-readable contracts for running `clhub`-managed providers inside
+external agent orchestrators such as Multica (L3 team workspace) and
+Orca (L2 local/remote ADE) without modifying those tools.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shlex
+import sys
+from typing import Any, Dict, List, Optional, Tuple
+
+REPO_DIR = Path(__file__).resolve().parent.parent
+DEFAULT_REGISTRY = REPO_DIR / "providers.json"
+DEFAULT_BRIDGE_PORT = 58488
+
+UNSET_ENV_VARS: Tuple[str, ...] = (
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+    "CLAUDE_CODE_OAUTH_SCOPES",
+    "ANTHROPIC_MODEL",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+)
+
+
+def _load_providers(registry_path: Path = DEFAULT_REGISTRY) -> List[Dict[str, Any]]:
+    with registry_path.open("r", encoding="utf-8") as f:
+        data = json.load(f)
+    providers = data.get("providers", [])
+    return providers if isinstance(providers, list) else []
+
+
+def _find_provider(target: str, registry_path: Path = DEFAULT_REGISTRY) -> Optional[Dict[str, Any]]:
+    needle = (target or "").strip().lower()
+    if not needle:
+        return None
+    for p in _load_providers(registry_path):
+        pid = str(p.get("id") or "").lower()
+        alias = str(p.get("alias") or "").lower()
+        if needle in (pid, alias):
+            return p
+    return None
+
+
+def _read_saved_profile_model(profile_dir: Path) -> str:
+    settings_path = profile_dir / "settings.json"
+    try:
+        data = json.loads(settings_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("model"), str):
+            return data["model"].strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _resolve_secret(
+    provider: Dict[str, Any],
+    *,
+    home_dir: Path,
+    environ: Dict[str, str],
+) -> Tuple[Optional[str], str]:
+    pid = str(provider.get("id") or "")
+    proto = str(provider.get("protocol") or "")
+    auth = str(provider.get("auth") or "")
+
+    if proto == "local-process":
+        token_path = home_dir / ".claude-agy" / "bridge_token"
+        if token_path.is_file():
+            tok = token_path.read_text(encoding="utf-8").strip()
+            if tok:
+                return tok, f"file:{token_path}"
+        return "clhub-local-auth", "default:clhub-local-auth"
+
+    if auth == "local":
+        return "ollama-local-key", "local"
+
+    if auth == "subscription":
+        return None, "subscription"
+
+    key_env = str(provider.get("key_env") or "")
+    alt_env = str(provider.get("alt_env") or "")
+    if key_env and environ.get(key_env):
+        return environ[key_env].strip(), f"env:{key_env}"
+    if alt_env and environ.get(alt_env):
+        return environ[alt_env].strip(), f"env:{alt_env}"
+
+    for rel in (f".config/clhub/keys/{pid}", f".config/clagy/keys/{pid}"):
+        key_file = home_dir / rel
+        if key_file.is_file() and key_file.stat().st_size > 0:
+            val = key_file.read_text(encoding="utf-8").strip()
+            if val:
+                return val, f"file:{key_file}"
+
+    return None, "missing"
+
+
+def _mask_secret(value: Optional[str], source: str) -> str:
+    if not value:
+        return f"<MISSING:{source}>"
+    if value in ("clhub-local-auth", "ollama-local-key"):
+        return value
+    if len(value) <= 8:
+        return f"<REDACTED:{source}>"
+    return f"<REDACTED:{source}:{value[:4]}...{value[-4:]}>"
+
+
+def build_export_spec(
+    provider_query: str,
+    *,
+    model_override: Optional[str] = None,
+    task_id: Optional[str] = None,
+    reveal_secrets: bool = False,
+    port: int = DEFAULT_BRIDGE_PORT,
+    registry_path: Path = DEFAULT_REGISTRY,
+    home_dir: Optional[Path] = None,
+    environ: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    provider = _find_provider(provider_query, registry_path=registry_path)
+    if provider is None:
+        raise ValueError(f"Unknown provider '{provider_query}'. Run 'clhub list' for supported options.")
+
+    home = home_dir or Path.home()
+    env_src = environ if environ is not None else dict(os.environ)
+
+    pid = str(provider["id"])
+    name = str(provider.get("name") or pid)
+    alias = str(provider.get("alias") or f"clhub {pid}")
+    proto = str(provider.get("protocol") or "")
+    auth = str(provider.get("auth") or "")
+    base_url = str(provider.get("base_url") or "").rstrip("/")
+    default_model = str(provider.get("default_model") or "")
+    context_tokens = int(provider.get("context") or 1000000)
+    profile_name = str(provider.get("profile") or f".claude-{pid}")
+    profile_dir = home / profile_name
+
+    saved_model = _read_saved_profile_model(profile_dir)
+    explicit_model = (model_override or "").strip() or env_src.get("CLHUB_MODEL", "").strip()
+    effective_model = explicit_model or saved_model or default_model
+
+    secret_val, secret_source = _resolve_secret(provider, home_dir=home, environ=env_src)
+    requires_bridge = proto in ("local-process", "openai-chat")
+
+    if proto == "local-process":
+        anthropic_base_url = f"http://127.0.0.1:{port}"
+        sonnet_model = env_src.get("CLHUB_AGY_SONNET_MODEL") or "gemini-4-carbon-medium"
+        opus_model = env_src.get("CLHUB_AGY_OPUS_MODEL") or "gemini-4-hydrogen-high"
+        fast_model = env_src.get("CLHUB_AGY_FAST_MODEL") or "gemini-3.8-flash-high"
+        haiku_model = env_src.get("CLHUB_AGY_HAIKU_MODEL") or "gemini-3.8-flash-medium"
+        subagent_model = env_src.get("CLHUB_SUBAGENT_MODEL") or fast_model
+    elif proto == "openai-chat":
+        anthropic_base_url = f"http://127.0.0.1:{port}/providers/{pid}"
+        opus_model = sonnet_model = haiku_model = subagent_model = effective_model
+    elif proto == "anthropic":
+        anthropic_base_url = base_url
+        opus_model = sonnet_model = haiku_model = subagent_model = effective_model
+    elif pid == "codex" and auth == "subscription":
+        anthropic_base_url = base_url
+        opus_model = sonnet_model = haiku_model = subagent_model = effective_model
+    else:
+        raise ValueError(f"Unsupported protocol '{proto}' for provider '{pid}'")
+
+    ready = (auth in ("subscription", "local")) or (secret_val is not None)
+    token_value = secret_val if (reveal_secrets and secret_val is not None) else _mask_secret(secret_val, secret_source)
+
+    env_map: Dict[str, str] = {
+        "CLAUDE_CONFIG_DIR": str(profile_dir),
+        "CLAUDE_CODE_MAX_CONTEXT_TOKENS": str(context_tokens),
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    }
+    compact_window = (context_tokens * 3) // 4
+    if compact_window >= 100000:
+        env_map["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = str(compact_window)
+
+    if pid != "codex":
+        env_map["ANTHROPIC_BASE_URL"] = anthropic_base_url
+        env_map["ANTHROPIC_AUTH_TOKEN"] = token_value
+        env_map["ANTHROPIC_DEFAULT_OPUS_MODEL"] = opus_model
+        env_map["ANTHROPIC_DEFAULT_SONNET_MODEL"] = sonnet_model
+        env_map["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = haiku_model
+        env_map["CLAUDE_CODE_SUBAGENT_MODEL"] = subagent_model
+        if explicit_model:
+            env_map["ANTHROPIC_MODEL"] = explicit_model
+    else:
+        env_map["CLCD_MODEL"] = effective_model
+
+    if task_id:
+        env_map["CLHUB_TASK_ID"] = task_id.strip()
+
+    prerequisites: List[str] = []
+    if requires_bridge:
+        prerequisites.append(f"clhub bridge start --port {port}")
+    if not ready:
+        prerequisites.append(f"clhub key set {pid}")
+
+    multica_block = {
+        "runtime_cli": "claude" if pid != "codex" else "codex",
+        "agent_name_suggestion": f"{pid.capitalize()} Agent (via clhub)",
+        "prerequisites": prerequisites,
+        "execution_settings": {
+            "environment_variables": env_map,
+            "fixed_args": [],
+        },
+        "notes": (
+            "Paste environment_variables into Multica -> Team -> Agent -> Execution settings. "
+            "Requires zero changes to Multica or Claude Code CLI; host ~/.claude.json stays untouched."
+        ),
+    }
+
+    orca_direct_cmd = alias if alias else f"clhub {pid}"
+    orca_block = {
+        "mode_1_custom_cli_agent": {
+            "command": orca_direct_cmd,
+            "description": f"Run '{orca_direct_cmd}' directly as an Orca CLI agent inside any worktree.",
+            "example_worktree_cmd": f'orca worktree create --name {pid}-task --agent "{orca_direct_cmd}"',
+        },
+        "mode_2_claude_env_injection": {
+            "runtime_cli": "claude" if pid != "codex" else "codex",
+            "environment_variables": env_map,
+            "description": "Use Orca's native Claude Code Chat/Terminal UI while routing requests through clhub.",
+        },
+        "prerequisites": prerequisites,
+    }
+
+    return {
+        "schema_version": 1,
+        "provider": pid,
+        "name": name,
+        "alias": alias,
+        "protocol": proto,
+        "auth": auth,
+        "requires_bridge": requires_bridge,
+        "bridge_port": port if requires_bridge else None,
+        "ready": ready,
+        "secrets_revealed": bool(reveal_secrets),
+        "secret_source": secret_source,
+        "effective_model": effective_model,
+        "profile_dir": str(profile_dir),
+        "unset_env": list(UNSET_ENV_VARS),
+        "env": env_map,
+        "multica": multica_block,
+        "orca": orca_block,
+    }
+
+
+def format_env_shell(spec: Dict[str, Any]) -> str:
+    # Emit pure unset/export statements without `#` comments so `eval "$(clhub export ...)"`
+    # works cleanly in interactive macOS zsh (where INTERACTIVE_COMMENTS is off by default).
+    lines = ["unset " + " ".join(spec["unset_env"])]
+    for k, v in spec["env"].items():
+        lines.append(f"export {k}={shlex.quote(v)}")
+    return "\n".join(lines)
+
+
+def format_multica(spec: Dict[str, Any]) -> str:
+    m = spec["multica"]
+    lines = [
+        f"=== CLHUB -> MULTICA ZERO-MODIFICATION CONFIG ({spec['provider']}) ===",
+        f"Provider        : {spec['name']} ({spec['provider']}, protocol={spec['protocol']})",
+        f"Ready           : {'YES' if spec['ready'] else 'NO (missing key)'}",
+        f"Multica Runtime : {m['runtime_cli']}",
+        f"Suggested Agent : {m['agent_name_suggestion']}",
+        f"Isolated Profile: {spec['profile_dir']} (host ~/.claude.json untouched)",
+    ]
+    if m["prerequisites"]:
+        lines.append("Prerequisites   :")
+        for pre in m["prerequisites"]:
+            lines.append(f"  $ {pre}")
+    lines.append("")
+    lines.append("Paste into Multica -> Team -> Agent -> Execution settings -> Environment variables:")
+    if not spec["secrets_revealed"]:
+        lines.append("  (Secrets redacted by default; re-run with --reveal-secrets to copy live token)")
+    for k, v in spec["env"].items():
+        lines.append(f"  {k}={v}")
+    return "\n".join(lines)
+
+
+def format_orca(spec: Dict[str, Any]) -> str:
+    o = spec["orca"]
+    m1 = o["mode_1_custom_cli_agent"]
+    lines = [
+        f"=== CLHUB -> ORCA ZERO-MODIFICATION CONFIG ({spec['provider']}) ===",
+        f"Provider        : {spec['name']} ({spec['provider']}, protocol={spec['protocol']})",
+        f"Ready           : {'YES' if spec['ready'] else 'NO (missing key)'}",
+        f"Isolated Profile: {spec['profile_dir']} (host ~/.claude.json untouched)",
+    ]
+    if o["prerequisites"]:
+        lines.append("Prerequisites   :")
+        for pre in o["prerequisites"]:
+            lines.append(f"  $ {pre}")
+    lines.append("")
+    lines.append("[Mode 1 - Recommended] Register as Custom CLI Agent in Orca:")
+    lines.append(f"  Command : {m1['command']}")
+    lines.append(f"  Example : {m1['example_worktree_cmd']}")
+    lines.append("")
+    lines.append("[Mode 2] Inject env into Orca's native Claude Code terminal/worktree:")
+    if not spec["secrets_revealed"]:
+        lines.append("  (Secrets redacted by default; re-run with --reveal-secrets for live eval)")
+    lines.append(f"  $ eval \"$(clhub export {spec['provider']} --target env --reveal-secrets)\" && claude")
+    return "\n".join(lines)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="clhub export",
+        description="Export zero-modification environment and integration config for Multica, Orca, or shell.",
+    )
+    parser.add_argument("provider", help="Provider ID or alias (e.g. agy, deepseek, clds, qwen, gemini)")
+    parser.add_argument(
+        "--target",
+        "-t",
+        choices=("multica", "orca", "env", "json"),
+        default="multica",
+        help="Output target format (default: multica)",
+    )
+    parser.add_argument("--model", help="Override default/profile model")
+    parser.add_argument("--task-id", help="Optional task/issue tag (exported as CLHUB_TASK_ID)")
+    parser.add_argument("--port", type=int, default=DEFAULT_BRIDGE_PORT, help="Local bridge port (default: 58488)")
+    parser.add_argument(
+        "--reveal-secrets",
+        action="store_true",
+        help="Include real API key / local bridge token instead of redacted placeholder",
+    )
+    parser.add_argument("--json", action="store_true", dest="force_json", help="Emit machine-readable JSON")
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        spec = build_export_spec(
+            args.provider,
+            model_override=args.model,
+            task_id=args.task_id,
+            reveal_secrets=args.reveal_secrets,
+            port=args.port,
+        )
+    except ValueError as err:
+        if args.force_json or args.target == "json":
+            print(json.dumps({"ok": False, "error": str(err)}, indent=2, ensure_ascii=False))
+        else:
+            print(f"clhub export error: {err}", file=sys.stderr)
+        return 1
+
+    if args.force_json or args.target == "json":
+        print(json.dumps(spec, indent=2, ensure_ascii=False))
+    elif args.target == "multica":
+        print(format_multica(spec))
+    elif args.target == "orca":
+        print(format_orca(spec))
+    elif args.target == "env":
+        print(format_env_shell(spec))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

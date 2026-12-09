@@ -262,6 +262,7 @@ print("  <alias> [claude args...]                      # Run directly via alias 
 print("  clhub list [--json]                           # List providers and key status")
 print("  clhub doctor [--json] [--offline] [--refresh] # Unified health & config diagnostics")
 print("  clhub bridge <status|breaker|start|stop|restart> # Inspect bridge, telemetry & circuit breakers")
+print("  clhub export <provider> [--target multica|orca|env|json] # Zero-mod config for Multica/Orca")
 print("  clhub key set <provider>                      # Configure API key for provider")
 print("  clhub check <provider> [--dry-run] [--json]   # Probe or inspect provider configuration")
 print("  clhub sync-models [provider|all]              # Sync live model lists into local cache")
@@ -743,6 +744,10 @@ validate_account_id(sys.argv[1])
         bridge)
           shift
           PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m clhub_bridge.ops "$@"
+          exit $? ;;
+        export)
+          shift
+          PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m clhub_bridge.orchestrator "$@"
           exit $? ;;
         doctor) shift; python3 "$DIR/doctor.py" "$@"; exit $? ;;
         run) shift; TARGET_PROVIDER="${1:-agy}"; shift ;;
