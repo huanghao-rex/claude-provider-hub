@@ -35,6 +35,7 @@ class TestGovernanceBoundaries(unittest.TestCase):
     def test_no_host_claude_json_access(self) -> None:
         for rel in (
             "bridge.py",
+            "clhub_bridge/alerts.py",
             "clhub_bridge/breaker.py",
             "clhub_bridge/ops.py",
             "clhub_bridge/upstream.py",

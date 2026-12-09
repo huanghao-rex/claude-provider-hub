@@ -35,6 +35,7 @@ RELEASE_FILES: tuple[str, ...] = (
     "clhub_bridge/agy_accounts.py",
     "clhub_bridge/agy_rotation.py",
     "clhub_bridge/agy_usage.py",
+    "clhub_bridge/alerts.py",
     "clhub_bridge/breaker.py",
     "clhub_bridge/budget.py",
     "clhub_bridge/clhub-icon.png",

@@ -11,7 +11,7 @@ import unittest
 from unittest import mock
 
 import bridge
-from clhub_bridge import budget, ledger
+from clhub_bridge import alerts, budget, ledger
 
 
 class _DummyResp:
@@ -367,6 +367,51 @@ class TestBudgetGuardrails(unittest.TestCase):
                 self.assertEqual(rc_clr, 0)
                 st_clr = json.loads(buf_clr.getvalue())
                 self.assertFalse(st_clr["active"])
+
+    def test_proactive_alerts_cooldown_and_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = os.path.join(td, "alerts.json")
+            st_path = os.path.join(td, "alert_state.json")
+            with mock.patch.dict(os.environ, {"CLHUB_ALERTS_FILE": cfg_path, "CLHUB_ALERT_STATE_FILE": st_path}):
+                buf = io.StringIO()
+                with mock.patch("sys.stdout", buf):
+                    rc = alerts.main(["set", "--macos-notify", "on", "--cooldown", "300", "--json"])
+                self.assertEqual(rc, 0)
+                st = json.loads(buf.getvalue())
+                self.assertTrue(st["enabled"])
+                self.assertTrue(st["macos_notify"])
+                self.assertEqual(stat.S_IMODE(os.stat(cfg_path).st_mode), 0o600)
+
+                with mock.patch("clhub_bridge.alerts._send_macos_notification", return_value=(True, "ok")) as m_mac:
+                    r1 = alerts.emit_alert(
+                        "budget_block", "clhub budget blocked", "Task T-1 exceeded limit",
+                        severity="critical", provider="deepseek", task_id="T-1", scope="task",
+                        sync=True, now=1000.0, config_path=cfg_path, state_path=st_path,
+                    )
+                    self.assertTrue(r1["dispatched"])
+                    self.assertEqual(m_mac.call_count, 1)
+
+                    r2 = alerts.emit_alert(
+                        "budget_block", "clhub budget blocked", "Task T-1 exceeded limit",
+                        severity="critical", provider="deepseek", task_id="T-1", scope="task",
+                        sync=True, now=1100.0, config_path=cfg_path, state_path=st_path,
+                    )
+                    self.assertFalse(r2["dispatched"])
+                    self.assertEqual(r2["reason"], "cooldown")
+
+                    r3 = alerts.emit_alert(
+                        "budget_block", "clhub budget blocked", "Task T-1 exceeded limit",
+                        severity="critical", provider="deepseek", task_id="T-1", scope="task",
+                        sync=True, now=1350.0, config_path=cfg_path, state_path=st_path,
+                    )
+                    self.assertTrue(r3["dispatched"])
+                    self.assertEqual(m_mac.call_count, 2)
+                    self.assertEqual(len(alerts.read_alert_history(limit=10, state_path=st_path)), 2)
+
+                buf_clr = io.StringIO()
+                with mock.patch("sys.stdout", buf_clr):
+                    self.assertEqual(alerts.main(["clear", "--json"]), 0)
+                self.assertFalse(json.loads(buf_clr.getvalue())["enabled"])
 
 
 if __name__ == "__main__":

@@ -341,6 +341,47 @@ class TestUsageLedger(unittest.TestCase):
                     file_rows = list(csv.DictReader(f))
                 self.assertEqual(len(file_rows), 2)
 
+    def test_ledger_markdown_report_cli_and_file_output(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db_path = os.path.join(td, "ledger.sqlite3")
+            cfg_budget = os.path.join(td, "budgets.json")
+            out_md = os.path.join(td, "daily-report.md")
+
+            lg = ledger.UsageLedger(db_path=db_path)
+            lg.record(
+                provider="deepseek",
+                model="deepseek-chat",
+                task_id="T-REP",
+                worktree="clhub@main",
+                ingress="openai_responses",
+                input_tokens=10000,
+                cache_read_tokens=2000,
+                output_tokens=500,
+                latency_ms=420,
+                cost_usd=0.0034,
+            )
+            with mock.patch.dict(os.environ, {"CLHUB_LEDGER_DB": db_path, "CLHUB_BUDGET_FILE": cfg_budget}):
+                buf = io.StringIO()
+                with mock.patch("sys.stdout", buf):
+                    rc = ledger.main(["report", "--since", "7d"])
+                self.assertEqual(rc, 0)
+                md = buf.getvalue()
+                self.assertIn("# clhub Cost & Telemetry Report (7d)", md)
+                self.assertIn("## By Provider", md)
+                self.assertIn("## By Worktree", md)
+                self.assertIn("`clhub@main`", md)
+                self.assertIn("## Budget Guardrails", md)
+                self.assertIn("$0.0034", md)
+
+                buf2 = io.StringIO()
+                with mock.patch("sys.stdout", buf2):
+                    rc2 = ledger.main(["report", "--since", "24h", "-o", out_md])
+                self.assertEqual(rc2, 0)
+                self.assertTrue(os.path.isfile(out_md))
+                self.assertEqual(stat.S_IMODE(os.stat(out_md).st_mode), 0o600)
+                with open(out_md, "r", encoding="utf-8") as f:
+                    self.assertIn("# clhub Cost & Telemetry Report (24h)", f.read())
+
 
 if __name__ == "__main__":
     unittest.main()

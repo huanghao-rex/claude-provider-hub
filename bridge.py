@@ -83,6 +83,7 @@ from clhub_bridge.ingress import (
 )
 from clhub_bridge.ledger import format_export_rows, get_ledger, parse_since_duration
 from clhub_bridge.budget import collect_budget_status, evaluate_budget
+from clhub_bridge.alerts import emit_alert
 from clhub_bridge.dashboard import (
     DASHBOARD_SECURITY_HEADERS,
     collect_dashboard_payload,
@@ -2098,6 +2099,17 @@ class ClagyHandler(BaseHTTPRequestHandler):
                         "WARN [BUDGET] provider=%s task=%s %s",
                         provider_id, self._task_id, budget_dec.reason,
                     )
+                    emit_alert(
+                        "budget_warn",
+                        f"clhub budget exceeded ({budget_dec.scope})",
+                        budget_dec.reason,
+                        severity="warning",
+                        provider=provider_id,
+                        task_id=self._task_id,
+                        worktree=self._worktree,
+                        scope=budget_dec.scope,
+                        meta={"spent_usd": budget_dec.spent_usd, "limit_usd": budget_dec.limit_usd},
+                    )
                 elif budget_dec.action == "downgrade":
                     downgraded = False
                     for dp in budget_dec.downgrade_providers:
@@ -2107,6 +2119,17 @@ class ClagyHandler(BaseHTTPRequestHandler):
                                 self.log_message(
                                     "BUDGET_DOWNGRADE from=%s to=agy task=%s (%s)",
                                     provider_id, self._task_id, budget_dec.reason,
+                                )
+                                emit_alert(
+                                    "budget_downgrade",
+                                    f"clhub budget downgrade ({provider_id} -> agy)",
+                                    budget_dec.reason,
+                                    severity="warning",
+                                    provider=provider_id,
+                                    task_id=self._task_id,
+                                    worktree=self._worktree,
+                                    scope=budget_dec.scope,
+                                    meta={"downgraded_to": "agy", "spent_usd": budget_dec.spent_usd, "limit_usd": budget_dec.limit_usd},
                                 )
                                 self.handle_agy(dict(req_data, model=DEFAULT_MODEL))
                                 downgraded = True
@@ -2120,6 +2143,17 @@ class ClagyHandler(BaseHTTPRequestHandler):
                                         "BUDGET_DOWNGRADE from=%s to=%s task=%s (%s)",
                                         provider_id, dp, self._task_id, budget_dec.reason,
                                     )
+                                    emit_alert(
+                                        "budget_downgrade",
+                                        f"clhub budget downgrade ({provider_id} -> {dp})",
+                                        budget_dec.reason,
+                                        severity="warning",
+                                        provider=provider_id,
+                                        task_id=self._task_id,
+                                        worktree=self._worktree,
+                                        scope=budget_dec.scope,
+                                        meta={"downgraded_to": dp, "spent_usd": budget_dec.spent_usd, "limit_usd": budget_dec.limit_usd},
+                                    )
                                     self.handle_anthropic_proxy(
                                         dp_prov,
                                         dict(req_data, model=dp_prov.get("default_model")),
@@ -2130,6 +2164,17 @@ class ClagyHandler(BaseHTTPRequestHandler):
                                     break
                     if downgraded:
                         return
+                    emit_alert(
+                        "budget_block",
+                        f"clhub budget blocked ({budget_dec.scope})",
+                        f"{budget_dec.reason} (no free downgrade target available)",
+                        severity="critical",
+                        provider=provider_id,
+                        task_id=self._task_id,
+                        worktree=self._worktree,
+                        scope=budget_dec.scope,
+                        meta={"spent_usd": budget_dec.spent_usd, "limit_usd": budget_dec.limit_usd},
+                    )
                     self._record_ledger(
                         provider_id,
                         normalize_model_name(req_data.get("model")) or (provider.get("default_model") if provider else ""),
@@ -2145,6 +2190,17 @@ class ClagyHandler(BaseHTTPRequestHandler):
                     )
                     return
                 else:
+                    emit_alert(
+                        "budget_block",
+                        f"clhub budget blocked ({budget_dec.scope})",
+                        budget_dec.reason,
+                        severity="critical",
+                        provider=provider_id,
+                        task_id=self._task_id,
+                        worktree=self._worktree,
+                        scope=budget_dec.scope,
+                        meta={"spent_usd": budget_dec.spent_usd, "limit_usd": budget_dec.limit_usd},
+                    )
                     self._record_ledger(
                         provider_id,
                         normalize_model_name(req_data.get("model")) or (provider.get("default_model") if provider else ""),
@@ -2169,6 +2225,17 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 self.log_message(
                     "WARN [BUDGET_SOFT] provider=%s task=%s %s",
                     provider_id, self._task_id, budget_dec.reason,
+                )
+                emit_alert(
+                    "budget_warn",
+                    f"clhub budget soft-warn ({budget_dec.scope}, {pct_val:.1f}%)",
+                    budget_dec.reason,
+                    severity="warning",
+                    provider=provider_id,
+                    task_id=self._task_id,
+                    worktree=self._worktree,
+                    scope=budget_dec.scope,
+                    meta={"pct_used": pct_val, "spent_usd": budget_dec.spent_usd, "limit_usd": budget_dec.limit_usd},
                 )
 
             if protocol == "openai-chat":
@@ -2295,7 +2362,17 @@ class ClagyHandler(BaseHTTPRequestHandler):
                     retry_after=err.retry_after,
                     should_retry=err.should_retry,
                 )
-            breaker.record_failure(pid, err.kind, retry_after=err.retry_after, reason=err.message[:160])
+            tripped, cd_sec = breaker.record_failure(pid, err.kind, retry_after=err.retry_after, reason=err.message[:160])
+            if tripped:
+                emit_alert(
+                    "breaker_open",
+                    f"clhub circuit breaker OPEN ({pid})",
+                    f"Provider '{pid}' tripped ({err.kind}, cooldown={cd_sec}s): {err.message[:120]}",
+                    severity="critical",
+                    provider=pid,
+                    scope="breaker",
+                    meta={"kind": err.kind, "cooldown_seconds": cd_sec},
+                )
             self.send_error_json(err.status_code, err_type, err.message, err.retry_after, err.should_retry)
             return
 
@@ -2542,7 +2619,17 @@ class ClagyHandler(BaseHTTPRequestHandler):
                     retry_after=err.retry_after,
                     should_retry=err.should_retry,
                 )
-            breaker.record_failure(pid, err.kind, retry_after=err.retry_after, reason=err.message[:160])
+            tripped, cd_sec = breaker.record_failure(pid, err.kind, retry_after=err.retry_after, reason=err.message[:160])
+            if tripped:
+                emit_alert(
+                    "breaker_open",
+                    f"clhub circuit breaker OPEN ({pid})",
+                    f"Provider '{pid}' tripped ({err.kind}, cooldown={cd_sec}s): {err.message[:120]}",
+                    severity="critical",
+                    provider=pid,
+                    scope="breaker",
+                    meta={"kind": err.kind, "cooldown_seconds": cd_sec},
+                )
             self.send_error_json(err.status_code, err_type, err.message, err.retry_after, err.should_retry)
             return
 
@@ -2681,7 +2768,17 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 return True, notes
             except PrestreamFailure as pf:
                 kind = classify_upstream_error(pf.status, pf.message)
-                breaker.record_failure(pid, kind, retry_after=pf.retry_after, reason=pf.message[:160])
+                tripped, cd_sec = breaker.record_failure(pid, kind, retry_after=pf.retry_after, reason=pf.message[:160])
+                if tripped:
+                    emit_alert(
+                        "breaker_open",
+                        f"clhub circuit breaker OPEN ({pid})",
+                        f"Fallback provider '{pid}' tripped ({kind}, cooldown={cd_sec}s): {pf.message[:120]}",
+                        severity="critical",
+                        provider=pid,
+                        scope="breaker",
+                        meta={"kind": kind, "cooldown_seconds": cd_sec},
+                    )
                 notes.append(f"{pid}:HTTP-{pf.status}({kind})")
                 self.log_message("Fallback hop failed: provider=%s status=%s kind=%s", pid, pf.status, kind)
                 if kind == ErrorKind.NON_RETRYABLE:
@@ -2726,7 +2823,17 @@ class ClagyHandler(BaseHTTPRequestHandler):
                     return
                 except PrestreamFailure as pf:
                     kind = classify_upstream_error(pf.status, pf.message)
-                    breaker.record_failure(decision.provider_id, kind, retry_after=pf.retry_after, reason=pf.message[:160])
+                    tripped, cd_sec = breaker.record_failure(decision.provider_id, kind, retry_after=pf.retry_after, reason=pf.message[:160])
+                    if tripped:
+                        emit_alert(
+                            "breaker_open",
+                            f"clhub circuit breaker OPEN ({decision.provider_id})",
+                            f"Routed provider '{decision.provider_id}' tripped ({kind}, cooldown={cd_sec}s): {pf.message[:120]}",
+                            severity="critical",
+                            provider=decision.provider_id,
+                            scope="breaker",
+                            meta={"kind": kind, "cooldown_seconds": cd_sec},
+                        )
                     self.log_message(
                         "Scenario route %s -> %s failed (HTTP %s, %s); falling back to AGY",
                         scenario, decision.provider_id, pf.status, kind,

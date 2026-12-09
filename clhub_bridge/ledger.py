@@ -662,6 +662,77 @@ def format_export_rows(
     raise ValueError(f"Unsupported export format: '{fmt}' (expected jsonl, json, or csv)")
 
 
+def format_markdown_report(
+    data: Dict[str, Any],
+    *,
+    since_label: str = "7d",
+    budget_status: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Render a compact Markdown cost & telemetry briefing for daily/weekly reviews."""
+    tot = data["totals"]
+    hit_pct = float(tot.get("cache_hit_rate") or 0.0) * 100.0
+    gen_iso = time.strftime("%Y-%m-%d %H:%M %Z", time.localtime())
+    lines = [
+        f"# clhub Cost & Telemetry Report ({since_label})",
+        "",
+        f"- **Generated**: {gen_iso}",
+        f"- **Requests**: {tot['requests']} (ok={tot['ok_requests']}, err={tot['error_requests']}, paid_fallbacks={tot['paid_fallbacks']})",
+        f"- **Tokens**: {_fmt_tokens(tot['total_tokens'])} total (in={_fmt_tokens(tot['input_tokens'])}, cache_read={_fmt_tokens(tot['cache_read_tokens'])}, out={_fmt_tokens(tot['output_tokens'])}, cache_hit={hit_pct:.1f}%)",
+        f"- **Estimated Spend**: `${tot['cost_usd']:.4f} USD` (avg latency: `{tot['avg_latency_ms']}ms`)",
+    ]
+
+    def _md_table(heading: str, rows: List[Dict[str, Any]], key_field: str) -> None:
+        if not rows:
+            return
+        lines.extend([
+            "",
+            f"## {heading}",
+            "",
+            "| Name | Requests | Tokens | Cache Hit | Cost (USD) | Avg Latency |",
+            "| --- | ---: | ---: | ---: | ---: | ---: |",
+        ])
+        for r in rows:
+            name = str(r.get(key_field) or "").replace("|", "\\|")
+            lines.append(
+                f"| `{name}` | {r['requests']} | {_fmt_tokens(r['total_tokens'])} | "
+                f"{r['cache_hit_rate'] * 100:.1f}% | `${r['cost_usd']:.4f}` | {r['avg_latency_ms']}ms |"
+            )
+
+    if tot["requests"] == 0:
+        lines.extend(["", "_No recorded requests in this window._"])
+    else:
+        _md_table("By Provider", data.get("by_provider") or [], "provider")
+        _md_table("By Worktree", data.get("by_worktree") or [], "worktree")
+        _md_table("By Model", data.get("by_model") or [], "model")
+        _md_table("By Ingress Protocol", data.get("by_ingress") or [], "ingress")
+
+    if isinstance(budget_status, dict):
+        lines.extend(["", "## Budget Guardrails", ""])
+        if not budget_status.get("active"):
+            lines.append("- **Enforcement**: DISABLED (no caps configured)")
+        else:
+            daily_lim = budget_status.get("daily_usd")
+            daily_spent = float(budget_status.get("daily_spent_24h_usd") or 0.0)
+            daily_str = f"`${daily_spent:.4f} / ${float(daily_lim):.4f}`" if daily_lim is not None else f"unlimited (24h spend: `${daily_spent:.4f}`)"
+            lines.append(
+                f"- **Enforcement**: ACTIVE (default action: `{budget_status.get('action', 'downgrade')}`, "
+                f"warn_pct: `{budget_status.get('warn_pct', 80.0):.0f}%`, daily cap: {daily_str})"
+            )
+            for section_label, items, key_field in (
+                ("Task", budget_status.get("tasks") or [], "task_id"),
+                ("Worktree", budget_status.get("worktrees") or [], "worktree"),
+                ("Provider (24h)", budget_status.get("providers") or [], "provider"),
+            ):
+                for item in items:
+                    state = "EXCEEDED" if item.get("exceeded") else ("WARN" if item.get("warning") else "OK")
+                    lines.append(
+                        f"- **{section_label} `{item.get(key_field, '')}`**: "
+                        f"`${float(item.get('spent_usd') or 0.0):.4f} / ${float(item.get('limit_usd') or 0.0):.4f}` "
+                        f"({float(item.get('pct_used') or 0.0):.1f}%, `{item.get('action', '')}`, **{state}**)"
+                    )
+    return "\n".join(lines) + "\n"
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="clhub ledger",
@@ -713,6 +784,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--format", dest="fmt", choices=["jsonl", "json", "csv"], default="jsonl", help="Export format (default: jsonl)")
     p_exp.add_argument("-o", "--output", help="Write exported output to a file path (0o600 permissions)")
 
+    p_rep = sub.add_parser("report", help="Generate a Markdown cost & telemetry briefing")
+    p_rep.add_argument("--since", default="24h", help="Time window: e.g. 24h, 7d, 30d, all (default: 24h)")
+    p_rep.add_argument("--task", dest="task_id", help="Filter by task ID")
+    p_rep.add_argument("--worktree", help="Filter by worktree name")
+    p_rep.add_argument("--provider", help="Filter by provider ID")
+    p_rep.add_argument("-o", "--output", help="Write Markdown report to a file path (0o600 permissions)")
+    p_rep.add_argument("--json", action="store_true")
+
     p_prune = sub.add_parser("prune", help="Delete ledger events older than N days")
     p_prune.add_argument("--keep-days", type=int, default=30)
     p_prune.add_argument("--json", action="store_true")
@@ -722,7 +801,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[List[str]] = None) -> int:
     args_list = list(argv) if argv is not None else sys.argv[1:]
-    known_cmds = {"summary", "tasks", "worktrees", "models", "protocols", "ingress", "tail", "export", "prune", "-h", "--help"}
+    known_cmds = {"summary", "tasks", "worktrees", "models", "protocols", "ingress", "tail", "export", "report", "prune", "-h", "--help"}
     if not args_list or (args_list[0] not in known_cmds):
         args_list = ["summary"] + args_list
 
@@ -819,6 +898,43 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"Exported {len(rows)} ledger event(s) ({args.fmt}) to {out_path}")
         else:
             sys.stdout.write(rendered)
+        return 0
+
+    if cmd == "report":
+        since_sec = parse_since_duration(args.since)
+        data = ledger.summary(
+            since_seconds=since_sec,
+            task_id=args.task_id,
+            worktree=args.worktree,
+            provider=args.provider,
+        )
+        budget_st = None
+        try:
+            from clhub_bridge.budget import collect_budget_status
+
+            budget_st = collect_budget_status(ledger=ledger)
+        except Exception:
+            budget_st = None
+        md = format_markdown_report(data, since_label=args.since, budget_status=budget_st)
+        if args.output:
+            out_path = os.path.abspath(os.path.expanduser(args.output))
+            parent = os.path.dirname(out_path)
+            if parent:
+                os.makedirs(parent, mode=0o700, exist_ok=True)
+            with open(out_path, "w", encoding="utf-8") as f:
+                f.write(md)
+            try:
+                os.chmod(out_path, 0o600)
+            except OSError:
+                pass
+            if args.json:
+                print(json.dumps({"window": args.since, "output": out_path, "totals": data["totals"]}, indent=2, ensure_ascii=False))
+            else:
+                print(f"Wrote Markdown report ({args.since}) to {out_path}")
+        elif args.json:
+            print(json.dumps({"window": args.since, "markdown": md, "summary": data, "budget": budget_st}, indent=2, ensure_ascii=False))
+        else:
+            sys.stdout.write(md)
         return 0
 
     if cmd == "prune":
