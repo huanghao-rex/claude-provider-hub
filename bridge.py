@@ -24,6 +24,7 @@ import shutil
 import shlex
 import fcntl
 import hashlib
+import hmac
 import urllib.parse
 import urllib.request
 import urllib.error
@@ -460,6 +461,9 @@ def preferred_account_path():
     return os.environ.get("CLHUB_AGY_PREFERRED_FILE", os.path.expanduser("~/.claude-agy/preferred_account"))
 
 
+AGY_ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
 def read_preferred_agy_account():
     try:
         with open(preferred_account_path(), "r", encoding="utf-8") as f:
@@ -467,6 +471,33 @@ def read_preferred_agy_account():
             return val or None
     except OSError:
         return None
+
+
+def write_preferred_agy_account(account_id):
+    if not isinstance(account_id, str):
+        raise ValueError("account_id must be a string")
+    normalized = account_id.strip()
+    if not AGY_ACCOUNT_ID_RE.match(normalized):
+        raise ValueError(f"Invalid AGY account_id '{account_id}'")
+    previous = read_preferred_agy_account()
+    path = os.path.abspath(preferred_account_path())
+    parent = os.path.dirname(path)
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".preferred-", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(normalized + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    return previous, normalized
 
 
 def get_agy_accounts():
@@ -2095,8 +2126,142 @@ class ClagyHandler(BaseHTTPRequestHandler):
 
         self.send_error_json(404, "not_found_error", "Not found.")
 
+    def _send_json_response(self, status_code, payload):
+        body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body_bytes)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body_bytes)
+
+    def _authenticate_control_request(self):
+        auth_header = self.headers.get("Authorization") or ""
+        token = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+        if not token:
+            token = (self.headers.get("X-Clhub-Token") or "").strip()
+        bridge_token = get_or_create_bridge_token()
+        if not token or not hmac.compare_digest(token, bridge_token):
+            self.send_error_json(
+                401,
+                "authentication_error",
+                "Unauthorized: Valid local bridge session token required for control mutations.",
+            )
+            return False
+        return True
+
+    def _handle_control_post(self, clean_path):
+        if not self._authenticate_control_request():
+            return
+        try:
+            length = int(self.headers.get("Content-Length", 0) or 0)
+        except (TypeError, ValueError):
+            self.send_error_json(400, "invalid_request_error", "Invalid Content-Length header.")
+            return
+        if length < 0 or length > 65536:
+            self.send_error_json(413, "invalid_request_error", "Control request body too large.")
+            return
+        raw_body = self.rfile.read(length) if length > 0 else b""
+        if not raw_body.strip():
+            req_data = {}
+        else:
+            try:
+                req_data = json.loads(raw_body.decode("utf-8"))
+            except Exception as exc:
+                self.send_error_json(400, "invalid_request_error", f"Malformed JSON: {exc}")
+                return
+            if not isinstance(req_data, dict):
+                self.send_error_json(400, "invalid_request_error", "Control payload must be a JSON object.")
+                return
+
+        active_requests = getattr(getattr(self, "server", None), "active_requests", 0)
+
+        if clean_path == "/v1/control/agy/prefer":
+            raw_id = req_data.get("account_id")
+            if not isinstance(raw_id, str) or not AGY_ACCOUNT_ID_RE.match(raw_id.strip()):
+                self.send_error_json(400, "invalid_request_error", "Invalid or missing 'account_id'.")
+                return
+            target_id = raw_id.strip()
+            available_ids = {a["id"] for a in get_agy_accounts()}
+            if target_id not in available_ids:
+                self.send_error_json(
+                    404,
+                    "not_found_error",
+                    f"AGY account '{target_id}' not found or disabled.",
+                )
+                return
+            try:
+                prev_id, new_id = write_preferred_agy_account(target_id)
+            except Exception as exc:
+                self.send_error_json(500, "api_error", f"Failed to persist preferred account: {exc}")
+                return
+            self._send_json_response(200, {
+                "ok": True,
+                "action": "agy_prefer",
+                "account_id": new_id,
+                "previous_account_id": prev_id,
+                "snapshot": build_full_hud_snapshot(active_requests=active_requests),
+            })
+            return
+
+        if clean_path == "/v1/control/breaker/reset":
+            raw_provider = req_data.get("provider")
+            target = None
+            if raw_provider is not None:
+                if not isinstance(raw_provider, str):
+                    self.send_error_json(400, "invalid_request_error", "'provider' must be a string.")
+                    return
+                stripped = raw_provider.strip()
+                if stripped and stripped.lower() != "all":
+                    if not AGY_ACCOUNT_ID_RE.match(stripped):
+                        self.send_error_json(400, "invalid_request_error", f"Invalid provider '{stripped}'.")
+                        return
+                    target = stripped
+            cleared = get_circuit_breaker().reset(target)
+            self._send_json_response(200, {
+                "ok": True,
+                "action": "breaker_reset",
+                "provider": target or "all",
+                "cleared_providers": cleared,
+                "snapshot": build_full_hud_snapshot(active_requests=active_requests),
+            })
+            return
+
+        if clean_path == "/v1/control/refresh":
+            force = bool(req_data.get("force", True))
+            refreshed_accounts = []
+            if force:
+                agy_bin = AGY_BIN if os.path.exists(AGY_BIN) else shutil.which("agy")
+                if agy_bin:
+                    for acct in get_agy_accounts():
+                        try:
+                            doc = get_cached_or_probe_usage(
+                                acct["id"], agy_bin, acct.get("home"), force_refresh=True, timeout=10.0
+                            )
+                            if isinstance(doc, dict) and doc.get("status") == "ok":
+                                refreshed_accounts.append(acct["id"])
+                        except Exception:
+                            pass
+            self._send_json_response(200, {
+                "ok": True,
+                "action": "refresh",
+                "force": force,
+                "refreshed_accounts": refreshed_accounts,
+                "snapshot": build_full_hud_snapshot(active_requests=active_requests),
+            })
+            return
+
+        self.send_error_json(404, "not_found_error", f"Unknown control endpoint '{clean_path}'.")
+
     def do_POST(self):
         if not self.check_security():
+            return
+
+        clean_path = urllib.parse.urlsplit(self.path).path
+        if clean_path.startswith("/v1/control/"):
+            self._handle_control_post(clean_path)
             return
 
         self._ingress_mode = "anthropic_messages"

@@ -300,6 +300,128 @@ class TestPackageRelease(unittest.TestCase):
                     else:
                         os.environ[k] = v
 
+    def test_full_bridge_control_mutations_contract(self) -> None:
+        import io
+        import os
+        import types
+        import bridge
+        from clhub_bridge.breaker import CircuitBreaker, ErrorKind
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            token_file = state_dir / "bridge_token"
+            pref_file = state_dir / "preferred_account"
+            accts_dir = state_dir / "agy_accounts"
+            (accts_dir / "account2" / ".gemini" / "antigravity-cli").mkdir(parents=True)
+            quota_file = state_dir / "quota.json"
+            snap_file = state_dir / "usage-snapshot.json"
+            breaker_file = state_dir / "breaker.json"
+            budget_file = state_dir / "budgets.json"
+            ledger_file = state_dir / "ledger.sqlite3"
+
+            cb = CircuitBreaker(state_path=str(breaker_file))
+            cb.record_failure("deepseek", ErrorKind.QUOTA_EXHAUSTED, retry_after=300, reason="quota")
+            cb.record_failure("gemini", ErrorKind.QUOTA_EXHAUSTED, retry_after=120, reason="429")
+
+            env_keys = (
+                "CLHUB_AGY_PREFERRED_FILE",
+                "CLHUB_AGY_ACCOUNTS_DIR",
+                "CLHUB_AGY_STATE_FILE",
+                "CLHUB_AGY_SNAPSHOT_FILE",
+                "CLHUB_BREAKER_STATE_FILE",
+                "CLHUB_BUDGET_FILE",
+                "CLHUB_LEDGER_DB",
+            )
+            old_env = {k: os.environ.get(k) for k in env_keys}
+            old_token_file = bridge.TOKEN_FILE
+            bridge.TOKEN_FILE = str(token_file)
+            os.environ["CLHUB_AGY_PREFERRED_FILE"] = str(pref_file)
+            os.environ["CLHUB_AGY_ACCOUNTS_DIR"] = str(accts_dir)
+            os.environ["CLHUB_AGY_STATE_FILE"] = str(quota_file)
+            os.environ["CLHUB_AGY_SNAPSHOT_FILE"] = str(snap_file)
+            os.environ["CLHUB_BREAKER_STATE_FILE"] = str(breaker_file)
+            os.environ["CLHUB_BUDGET_FILE"] = str(budget_file)
+            os.environ["CLHUB_LEDGER_DB"] = str(ledger_file)
+            try:
+                tok = bridge.get_or_create_bridge_token()
+
+                def _invoke_post(path: str, payload: dict | None = None, *, token: str | None = tok, header: str = "Authorization") -> tuple[int, dict]:
+                    raw = b"" if payload is None else json.dumps(payload).encode("utf-8")
+                    headers = {
+                        "Host": f"127.0.0.1:{bridge.DEFAULT_PORT}",
+                        "Content-Length": str(len(raw)),
+                        "Content-Type": "application/json",
+                    }
+                    if token is not None:
+                        headers[header] = f"Bearer {token}" if header == "Authorization" else token
+                    handler = bridge.ClagyHandler.__new__(bridge.ClagyHandler)
+                    handler.path = path
+                    handler.headers = headers
+                    handler.server = types.SimpleNamespace(active_requests=0)
+                    handler.rfile = io.BytesIO(raw)
+                    handler.wfile = io.BytesIO()
+                    captured: dict[str, object] = {"status": 0}
+
+                    def _send_response(code: int, _msg=None) -> None:
+                        captured["status"] = code
+
+                    handler.send_response = _send_response  # type: ignore[method-assign]
+                    handler.send_header = lambda _k, _v: None  # type: ignore[method-assign]
+                    handler.end_headers = lambda: None  # type: ignore[method-assign]
+                    handler.do_POST()
+                    return int(captured["status"]), json.loads(handler.wfile.getvalue().decode("utf-8"))
+
+                # 1. Missing or wrong token must be rejected with 401.
+                st_unauth, _ = _invoke_post("/v1/control/refresh", {"force": False}, token=None)
+                self.assertEqual(st_unauth, 401)
+                st_badtok, _ = _invoke_post("/v1/control/refresh", {"force": False}, token="wrong_tok")
+                self.assertEqual(st_badtok, 401)
+
+                # 2. AGY prefer validation & atomic persistence.
+                st_bad_id, _ = _invoke_post("/v1/control/agy/prefer", {"account_id": "../escape"})
+                self.assertEqual(st_bad_id, 400)
+                st_missing, _ = _invoke_post("/v1/control/agy/prefer", {"account_id": "ghost"})
+                self.assertEqual(st_missing, 404)
+                st_ok, res_pref = _invoke_post(
+                    "/v1/control/agy/prefer", {"account_id": "account2"}, header="X-Clhub-Token"
+                )
+                self.assertEqual(st_ok, 200)
+                self.assertTrue(res_pref["ok"])
+                self.assertEqual(res_pref["action"], "agy_prefer")
+                self.assertEqual(res_pref["account_id"], "account2")
+                self.assertEqual(pref_file.read_text(encoding="utf-8").strip(), "account2")
+                self.assertEqual(res_pref["snapshot"]["schema_version"], 2)
+
+                # 3. Breaker reset (single provider then all).
+                st_b1, res_b1 = _invoke_post("/v1/control/breaker/reset", {"provider": "deepseek"})
+                self.assertEqual(st_b1, 200)
+                self.assertEqual(res_b1["cleared_providers"], ["deepseek"])
+                self.assertEqual(res_b1["snapshot"]["breakers"]["open_count"], 1)
+                self.assertEqual(res_b1["snapshot"]["breakers"]["open_providers"], ["gemini"])
+
+                st_b2, res_b2 = _invoke_post("/v1/control/breaker/reset", {"provider": "all"})
+                self.assertEqual(st_b2, 200)
+                self.assertEqual(res_b2["cleared_providers"], ["gemini"])
+                self.assertEqual(res_b2["snapshot"]["breakers"]["open_count"], 0)
+
+                # 4. Refresh endpoint returns fresh Schema v2 snapshot.
+                st_ref, res_ref = _invoke_post("/v1/control/refresh", {"force": False})
+                self.assertEqual(st_ref, 200)
+                self.assertTrue(res_ref["ok"])
+                self.assertEqual(res_ref["action"], "refresh")
+                self.assertEqual(res_ref["snapshot"]["kernel"]["mode"], "full_bridge")
+
+                # 5. Unknown control route returns 404.
+                st_404, _ = _invoke_post("/v1/control/unknown", {})
+                self.assertEqual(st_404, 404)
+            finally:
+                bridge.TOKEN_FILE = old_token_file
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()
