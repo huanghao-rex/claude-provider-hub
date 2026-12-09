@@ -483,5 +483,55 @@ class TestPackageRelease(unittest.TestCase):
                         os.environ[k] = v
 
 
+    def test_dynamic_provider_catalog_and_meter_kinds(self) -> None:
+        import sidecar_server
+        from clhub_bridge.ledger import UsageLedger
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            ledger_file = state_dir / "ledger.sqlite3"
+            lg = UsageLedger(db_path=str(ledger_file))
+            lg.record(provider="qwen", model="qwen3-max", input_tokens=1000, output_tokens=500, cost_usd=1.2)
+            lg.record(provider="kimi", model="kimi-k3", input_tokens=500, output_tokens=200, cost_usd=0.05)
+
+            snap = sidecar_server.collect_hud_snapshot(
+                version="0.9.1",
+                state_dir=state_dir,
+                ledger_path=ledger_file,
+                budget_status={
+                    "providers": [
+                        {"provider": "qwen", "limit_usd": 5.0, "spent_usd": 1.2},
+                    ]
+                },
+                breakers_snapshot={"open_providers": ["zai"]},
+            )
+            by_id = {p["id"]: p for p in snap["providers"]}
+            self.assertEqual(len(by_id), 11)
+            self.assertEqual(snap["providers"][0]["id"], "agy")
+            self.assertEqual(by_id["agy"]["meter_kind"], "quota")
+
+            # L2 budget tier: qwen has $5.0 cap and $1.2 spent -> 76.0% remaining
+            qwen = by_id["qwen"]
+            self.assertEqual(qwen["meter_kind"], "budget")
+            self.assertEqual(qwen["status"], "LIVE")
+            self.assertEqual(qwen["requests_24h"], 1)
+            self.assertEqual(qwen["budget_limit_usd"], 5.0)
+            self.assertEqual(qwen["budget_spent_24h_usd"], 1.2)
+            self.assertEqual(qwen["windows"][0]["remaining_percent"], 76.0)
+
+            # L3 activity tier: kimi has 24h ledger request -> LIVE without fabricated windows
+            kimi = by_id["kimi"]
+            self.assertEqual(kimi["meter_kind"], "activity")
+            self.assertEqual(kimi["status"], "LIVE")
+            self.assertEqual(kimi["requests_24h"], 1)
+            self.assertEqual(kimi["windows"], [])
+
+            # L3 breaker-open provider: zai surfaces LIVE with breaker_open=True
+            zai = by_id["zai"]
+            self.assertEqual(zai["meter_kind"], "activity")
+            self.assertEqual(zai["status"], "LIVE")
+            self.assertTrue(zai["breaker_open"])
+
+
 if __name__ == "__main__":
     unittest.main()

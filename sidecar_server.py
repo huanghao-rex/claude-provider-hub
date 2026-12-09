@@ -221,23 +221,239 @@ def _collect_ledger_and_burn(ledger_path: Path) -> Dict[str, Any]:
         return empty_burn
 
 
+PROVIDER_HUD_NAMES: Dict[str, str] = {
+    "agy": "Antigravity",
+    "codex": "ChatGPT",
+    "deepseek": "DeepSeek",
+    "grok": "Grok Bot",
+    "zai": "GLM",
+    "qwen": "Qwen",
+    "kimi": "Kimi",
+    "mimo": "MiMo",
+    "minimax": "MiniMax",
+    "ollama": "Ollama",
+    "gemini": "Gemini",
+}
+
+
+def _load_provider_catalog(root_dir: Path = ROOT_DIR) -> List[Dict[str, Any]]:
+    doc = _read_json_file(root_dir / "providers.json")
+    if not doc or not isinstance(doc.get("providers"), list):
+        return []
+    return [p for p in doc["providers"] if isinstance(p, dict) and p.get("id")]
+
+
+def _has_configured_key(provider: Dict[str, Any]) -> bool:
+    pid = str(provider.get("id") or "").strip()
+    if not pid:
+        return False
+    for env_field in ("key_env", "alt_env"):
+        env_name = str(provider.get(env_field) or "").strip()
+        if env_name and os.environ.get(env_name, "").strip():
+            return True
+    for base in ("~/.config/clhub/keys", "~/.config/clagy/keys"):
+        key_path = Path(os.path.expanduser(base)) / pid
+        try:
+            if key_path.is_file() and key_path.stat().st_size > 0:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _collect_provider_ledger_24h(ledger_path: Path) -> Dict[str, Dict[str, Any]]:
+    if not ledger_path.is_file():
+        return {}
+    try:
+        ledger = UsageLedger(db_path=str(ledger_path))
+        summary = ledger.summary(since_seconds=86400.0, top_n=50)
+        out: Dict[str, Dict[str, Any]] = {}
+        for row in summary.get("by_provider") or []:
+            pid = str(row.get("provider") or "").strip().lower()
+            if pid:
+                out[pid] = row
+        return out
+    except Exception:
+        return {}
+
+
+def _collect_provider_budgets_map(
+    budget_status: Optional[Dict[str, Any]],
+    ledger_by_provider: Dict[str, Dict[str, Any]],
+) -> Dict[str, Dict[str, Any]]:
+    out: Dict[str, Dict[str, Any]] = {}
+    if isinstance(budget_status, dict) and isinstance(budget_status.get("providers"), list):
+        for item in budget_status["providers"]:
+            if not isinstance(item, dict):
+                continue
+            pid = str(item.get("provider") or "").strip().lower()
+            if pid and item.get("limit_usd") is not None:
+                out[pid] = {
+                    "limit_usd": float(item["limit_usd"]),
+                    "spent_usd": float(item.get("spent_usd") or 0.0),
+                }
+        return out
+
+    budget_file = Path(
+        os.path.expanduser(os.environ.get("CLHUB_BUDGET_FILE") or "~/.config/clhub/budgets.json")
+    )
+    cfg = _read_json_file(budget_file)
+    raw_providers = cfg.get("providers") if isinstance(cfg, dict) else None
+    if isinstance(raw_providers, dict):
+        for raw_pid, rule in raw_providers.items():
+            if not isinstance(rule, dict) or rule.get("limit_usd") is None:
+                continue
+            pid = str(raw_pid).strip().lower()
+            if not pid:
+                continue
+            spent = float((ledger_by_provider.get(pid) or {}).get("cost_usd") or 0.0)
+            out[pid] = {
+                "limit_usd": max(0.0, float(rule["limit_usd"])),
+                "spent_usd": round(spent, 6),
+            }
+    return out
+
+
+def _collect_dynamic_providers(
+    catalog: List[Dict[str, Any]],
+    *,
+    agy_provider: Dict[str, Any],
+    ledger_by_provider: Dict[str, Dict[str, Any]],
+    provider_budgets: Dict[str, Dict[str, Any]],
+    open_breakers: set[str],
+    now: float,
+) -> List[Dict[str, Any]]:
+    agy_stats = ledger_by_provider.get("agy") or {}
+    agy_enriched = dict(agy_provider)
+    agy_enriched["meter_kind"] = "quota"
+    agy_enriched["budget_limit_usd"] = None
+    agy_enriched["budget_spent_24h_usd"] = 0.0
+    agy_enriched["requests_24h"] = int(agy_stats.get("requests") or 0)
+    agy_enriched["breaker_open"] = "agy" in open_breakers
+    agy_enriched["configured"] = agy_enriched.get("status") == "LIVE"
+
+    providers_out: List[Dict[str, Any]] = [agy_enriched]
+    seen = {"agy"}
+
+    for entry in catalog:
+        pid = str(entry.get("id") or "").strip().lower()
+        if not pid or pid in seen:
+            continue
+        seen.add(pid)
+        display_name = PROVIDER_HUD_NAMES.get(pid) or str(entry.get("name") or pid)
+        auth_kind = str(entry.get("auth") or "api").strip().lower()
+        stats = ledger_by_provider.get(pid) or {}
+        reqs_24h = int(stats.get("requests") or 0)
+        spent_24h = round(float(stats.get("cost_usd") or 0.0), 6)
+        breaker_open = pid in open_breakers
+        b_rule = provider_budgets.get(pid)
+        limit_usd = float(b_rule["limit_usd"]) if (b_rule and b_rule.get("limit_usd") is not None) else None
+        if b_rule and b_rule.get("spent_usd") is not None:
+            spent_24h = round(float(b_rule["spent_usd"]), 6)
+
+        if auth_kind == "api":
+            configured = _has_configured_key(entry)
+        else:
+            configured = reqs_24h > 0 or breaker_open
+
+        if limit_usd is not None and limit_usd > 0:
+            rem_pct = round(max(0.0, min(100.0, (1.0 - spent_24h / limit_usd) * 100.0)), 1)
+            providers_out.append(
+                {
+                    "id": pid,
+                    "name": display_name,
+                    "status": "LIVE",
+                    "meter_kind": "budget",
+                    "source": "clhub:ledger+budget",
+                    "observed_at": now,
+                    "primary_window_id": "budget-24h",
+                    "balance": None,
+                    "currency": "USD",
+                    "spend_rate_per_day": spent_24h,
+                    "budget_limit_usd": round(limit_usd, 6),
+                    "budget_spent_24h_usd": spent_24h,
+                    "requests_24h": reqs_24h,
+                    "breaker_open": breaker_open,
+                    "configured": True,
+                    "refresh_issue": None,
+                    "windows": [
+                        {
+                            "id": "budget-24h",
+                            "bucket_id": "budget-24h",
+                            "group_name": "24h 预算",
+                            "label": "24h 预算",
+                            "remaining_percent": rem_pct,
+                            "window_minutes": 1440,
+                            "resets_at": None,
+                            "disabled": False,
+                            "raw_period": "24h",
+                        }
+                    ],
+                }
+            )
+        else:
+            is_active = configured or reqs_24h > 0 or breaker_open
+            providers_out.append(
+                {
+                    "id": pid,
+                    "name": display_name,
+                    "status": "LIVE" if is_active else "NOT_CONNECTED",
+                    "meter_kind": "activity",
+                    "source": "clhub:ledger" if (reqs_24h > 0 or breaker_open) else "clhub:catalog",
+                    "observed_at": now if is_active else None,
+                    "primary_window_id": None,
+                    "balance": None,
+                    "currency": None,
+                    "spend_rate_per_day": spent_24h if spent_24h > 0 else None,
+                    "budget_limit_usd": None,
+                    "budget_spent_24h_usd": spent_24h,
+                    "requests_24h": reqs_24h,
+                    "breaker_open": breaker_open,
+                    "configured": configured,
+                    "refresh_issue": None,
+                    "windows": [],
+                }
+            )
+    return providers_out
+
+
 def collect_hud_snapshot(
     *,
     version: Optional[str] = None,
     state_dir: Optional[Path] = None,
     ledger_path: Optional[Path] = None,
+    budget_status: Optional[Dict[str, Any]] = None,
+    breakers_snapshot: Optional[Dict[str, Any]] = None,
+    root_dir: Path = ROOT_DIR,
 ) -> Dict[str, Any]:
     """Assemble a read-only, secret-free schema v2 HUD snapshot."""
-    ver = version or read_sidecar_version()
+    now = time.time()
+    ver = version or read_sidecar_version(root_dir)
     base_state = state_dir or Path(os.path.expanduser("~/.claude-agy"))
     db_path = ledger_path or Path(os.environ.get("CLHUB_LEDGER_DB") or str(base_state / "ledger.sqlite3"))
 
     agy_provider = _collect_agy_provider(base_state)
     burn_rate = _collect_ledger_and_burn(db_path)
+    ledger_by_provider = _collect_provider_ledger_24h(db_path)
+    provider_budgets = _collect_provider_budgets_map(budget_status, ledger_by_provider)
+    open_breakers = {
+        str(p).strip().lower()
+        for p in ((breakers_snapshot or {}).get("open_providers") or [])
+        if str(p).strip()
+    }
+    catalog = _load_provider_catalog(root_dir)
+    providers = _collect_dynamic_providers(
+        catalog,
+        agy_provider=agy_provider,
+        ledger_by_provider=ledger_by_provider,
+        provider_budgets=provider_budgets,
+        open_breakers=open_breakers,
+        now=now,
+    )
 
     return {
         "schema_version": SCHEMA_VERSION,
-        "generated_at": time.time(),
+        "generated_at": now,
         "kernel": {
             "mode": SIDECAR_MODE,
             "pid": os.getpid(),
@@ -246,7 +462,7 @@ def collect_hud_snapshot(
             "warm_pool_hit_rate": 0.0,
             "capabilities": list(CAPABILITIES),
         },
-        "providers": [agy_provider],
+        "providers": providers,
         "burn_rate": burn_rate,
         "budget": {
             "active": False,

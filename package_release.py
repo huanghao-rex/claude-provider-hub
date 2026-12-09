@@ -73,6 +73,7 @@ SIDECAR_FILES: tuple[str, ...] = (
     "clhub_bridge/agy_rotation.py",
     "clhub_bridge/agy_usage.py",
     "clhub_bridge/ledger.py",
+    "providers.json",
     "sidecar_server.py",
 )
 

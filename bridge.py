@@ -169,12 +169,16 @@ def build_full_hud_snapshot(active_requests=0):
     ver = read_bridge_version()
     ledger = get_ledger()
     base_state = os.path.dirname(os.path.abspath(quota_state_path()))
+    budget_raw = collect_budget_status(ledger=ledger)
+    breaker_raw = get_circuit_breaker().snapshot()
     try:
         import sidecar_server as _sidecar
         snap = _sidecar.collect_hud_snapshot(
             version=ver,
             state_dir=_sidecar.Path(base_state),
             ledger_path=_sidecar.Path(ledger.db_path),
+            budget_status=budget_raw,
+            breakers_snapshot=breaker_raw,
         )
     except Exception:
         snap = {
@@ -208,7 +212,6 @@ def build_full_hud_snapshot(active_requests=0):
         "capabilities": list(FULL_BRIDGE_CAPABILITIES),
     }
 
-    budget_raw = collect_budget_status(ledger=ledger)
     raw_warn = budget_raw.get("warn_pct")
     snap["budget"] = {
         "active": bool(budget_raw.get("active", False)),
@@ -220,7 +223,6 @@ def build_full_hud_snapshot(active_requests=0):
         "warn_pct": int(round(float(raw_warn if raw_warn is not None else 80))),
     }
 
-    breaker_raw = get_circuit_breaker().snapshot()
     snap["breakers"] = {
         "open_count": int(breaker_raw.get("open_count") or 0),
         "open_providers": list(breaker_raw.get("open_providers") or []),
