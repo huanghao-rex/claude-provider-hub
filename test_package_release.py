@@ -471,7 +471,41 @@ class TestPackageRelease(unittest.TestCase):
                 self.assertEqual(st_ref2, 200)
                 self.assertEqual(sorted(res_ref2["refreshed_accounts"]), ["account2", "default"])
 
-                # 5. Unknown control route returns 404.
+                # 5. Per-provider 24h budget control (USD, CNY conversion, zero-cost rejection, and clear).
+                st_b_unauth, _ = _invoke_post("/v1/control/budget/set", {"provider": "qwen", "limit_usd": 5.0}, token=None)
+                self.assertEqual(st_b_unauth, 401)
+                st_b_zero, _ = _invoke_post("/v1/control/budget/set", {"provider": "agy", "limit_usd": 5.0})
+                self.assertEqual(st_b_zero, 400)
+                st_b_usd, res_b_usd = _invoke_post("/v1/control/budget/set", {"provider": "qwen", "limit_usd": 5.0})
+                self.assertEqual(st_b_usd, 200)
+                self.assertTrue(res_b_usd["ok"])
+                self.assertEqual(res_b_usd["action"], "budget_set")
+                self.assertEqual(res_b_usd["provider"], "qwen")
+                self.assertEqual(res_b_usd["limit_usd"], 5.0)
+                self.assertFalse(res_b_usd["cleared"])
+                qwen_usd = next(p for p in res_b_usd["snapshot"]["providers"] if p["id"] == "qwen")
+                self.assertEqual(qwen_usd["meter_kind"], "budget")
+                self.assertEqual(qwen_usd["budget_limit_usd"], 5.0)
+
+                st_b_cny, res_b_cny = _invoke_post(
+                    "/v1/control/budget/set",
+                    {"provider": "kimi", "limit_cny": 36.0, "cny_per_usd": 7.2, "action": "warn"},
+                )
+                self.assertEqual(st_b_cny, 200)
+                self.assertEqual(res_b_cny["limit_usd"], 5.0)
+                kimi_cny = next(p for p in res_b_cny["snapshot"]["providers"] if p["id"] == "kimi")
+                self.assertEqual(kimi_cny["meter_kind"], "budget")
+                self.assertEqual(kimi_cny["budget_limit_usd"], 5.0)
+
+                st_b_clr, res_b_clr = _invoke_post("/v1/control/budget/set", {"provider": "qwen", "clear": True})
+                self.assertEqual(st_b_clr, 200)
+                self.assertTrue(res_b_clr["cleared"])
+                self.assertIsNone(res_b_clr["limit_usd"])
+                qwen_clr = next(p for p in res_b_clr["snapshot"]["providers"] if p["id"] == "qwen")
+                self.assertEqual(qwen_clr["meter_kind"], "activity")
+                self.assertIsNone(qwen_clr["budget_limit_usd"])
+
+                # 6. Unknown control route returns 404.
                 st_404, _ = _invoke_post("/v1/control/unknown", {})
                 self.assertEqual(st_404, 404)
             finally:

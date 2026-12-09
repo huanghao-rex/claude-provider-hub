@@ -83,7 +83,14 @@ from clhub_bridge.ingress import (
     parse_ingress_route,
 )
 from clhub_bridge.ledger import format_export_rows, get_ledger, parse_since_duration
-from clhub_bridge.budget import collect_budget_status, evaluate_budget
+from clhub_bridge.budget import (
+    VALID_ACTIONS,
+    ZERO_COST_PROVIDERS,
+    collect_budget_status,
+    evaluate_budget,
+    load_budget_config,
+    save_budget_config,
+)
 from clhub_bridge.alerts import emit_alert
 from clhub_bridge.dashboard import (
     DASHBOARD_SECURITY_HEADERS,
@@ -2251,6 +2258,97 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 "action": "refresh",
                 "force": force,
                 "refreshed_accounts": refreshed_accounts,
+                "snapshot": build_full_hud_snapshot(active_requests=active_requests),
+            })
+            return
+
+        if clean_path == "/v1/control/budget/set":
+            raw_provider = req_data.get("provider")
+            if not isinstance(raw_provider, str) or not AGY_ACCOUNT_ID_RE.match(raw_provider.strip()):
+                self.send_error_json(400, "invalid_request_error", "Invalid or missing 'provider'.")
+                return
+            pid = raw_provider.strip().lower()
+            if pid in ZERO_COST_PROVIDERS:
+                self.send_error_json(
+                    400,
+                    "invalid_request_error",
+                    f"Zero-cost provider '{pid}' does not support USD budget caps.",
+                )
+                return
+            clear_flag = bool(req_data.get("clear", False))
+            raw_usd = req_data.get("limit_usd")
+            raw_cny = req_data.get("limit_cny")
+            if clear_flag or ("limit_usd" in req_data and raw_usd is None and raw_cny is None):
+                cfg = load_budget_config()
+                (cfg.get("providers") or {}).pop(pid, None)
+                try:
+                    save_budget_config(cfg)
+                except Exception as exc:
+                    self.send_error_json(500, "api_error", f"Failed to clear provider budget: {exc}")
+                    return
+                self._send_json_response(200, {
+                    "ok": True,
+                    "action": "budget_set",
+                    "provider": pid,
+                    "limit_usd": None,
+                    "cleared": True,
+                    "snapshot": build_full_hud_snapshot(active_requests=active_requests),
+                })
+                return
+            limit_usd = None
+            if raw_usd is not None:
+                if isinstance(raw_usd, bool) or not isinstance(raw_usd, (int, float)):
+                    self.send_error_json(400, "invalid_request_error", "'limit_usd' must be a non-negative number.")
+                    return
+                val = float(raw_usd)
+                if not (val >= 0.0 and val < 1e9):
+                    self.send_error_json(400, "invalid_request_error", "'limit_usd' must be between 0 and 1e9.")
+                    return
+                limit_usd = round(val, 6)
+            elif raw_cny is not None:
+                if isinstance(raw_cny, bool) or not isinstance(raw_cny, (int, float)):
+                    self.send_error_json(400, "invalid_request_error", "'limit_cny' must be a non-negative number.")
+                    return
+                cny_val = float(raw_cny)
+                if not (cny_val >= 0.0 and cny_val < 1e10):
+                    self.send_error_json(400, "invalid_request_error", "'limit_cny' must be between 0 and 1e10.")
+                    return
+                raw_rate = req_data.get("cny_per_usd", 7.2)
+                if isinstance(raw_rate, bool) or not isinstance(raw_rate, (int, float)) or float(raw_rate) <= 0.0:
+                    self.send_error_json(400, "invalid_request_error", "'cny_per_usd' must be a positive number.")
+                    return
+                limit_usd = round(cny_val / float(raw_rate), 4)
+            else:
+                self.send_error_json(
+                    400,
+                    "invalid_request_error",
+                    "Provide 'limit_usd', 'limit_cny', or 'clear': true.",
+                )
+                return
+            raw_action = req_data.get("action")
+            entry = {"limit_usd": limit_usd}
+            if raw_action is not None:
+                if not isinstance(raw_action, str) or raw_action.strip().lower() not in VALID_ACTIONS:
+                    self.send_error_json(
+                        400,
+                        "invalid_request_error",
+                        f"'action' must be one of {', '.join(VALID_ACTIONS)}.",
+                    )
+                    return
+                entry["action"] = raw_action.strip().lower()
+            cfg = load_budget_config()
+            cfg.setdefault("providers", {})[pid] = entry
+            try:
+                save_budget_config(cfg)
+            except Exception as exc:
+                self.send_error_json(500, "api_error", f"Failed to persist provider budget: {exc}")
+                return
+            self._send_json_response(200, {
+                "ok": True,
+                "action": "budget_set",
+                "provider": pid,
+                "limit_usd": limit_usd,
+                "cleared": False,
                 "snapshot": build_full_hud_snapshot(active_requests=active_requests),
             })
             return
