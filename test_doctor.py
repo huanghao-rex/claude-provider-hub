@@ -208,6 +208,113 @@ class TestDoctorDiagnostics(unittest.TestCase):
             self.assertEqual(report["sections"]["bridge"]["open_breakers"], ["gemini"])
             self.assertTrue(any("clhub bridge breaker reset gemini" in r for r in report["recommendations"]))
 
+    def test_doctor_inspects_ingress_ledger_and_budget_readonly(self) -> None:
+        from clhub_bridge import budget as clhub_budget
+        from clhub_bridge.ledger import UsageLedger
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            home = tmp_path / "home"
+            snap_dir = tmp_path / "snaps"
+            self._setup_fake_home(home, link_ok=True)
+            config_snapshot.create_snapshot(
+                label="baseline",
+                repo_dir=ROOT,
+                home_dir=home,
+                snapshot_dir=snap_dir,
+            )
+
+            ledger_file = home / ".claude-agy" / "ledger.sqlite3"
+            budget_file = home / ".config" / "clhub" / "budgets.json"
+            fp = doctor.compute_bridge_fingerprint(ROOT)
+            health_ok = {
+                "status": "ok",
+                "fingerprint": fp,
+                "active_requests": 0,
+                "ingress_endpoints": ["/v1/messages", "/v1/chat/completions", "/v1/responses"],
+            }
+            with mock.patch.object(upgrade, "detect_claude_cli", return_value=self._ok_claude()), mock.patch.object(
+                doctor, "_fetch_bridge_health", return_value=health_ok
+            ):
+                rep_empty = doctor.collect_doctor_report(
+                    offline=True,
+                    repo_dir=ROOT,
+                    home_dir=home,
+                    snapshot_dir=snap_dir,
+                    auto_update_state_file=tmp_path / "au.json",
+                    launch_agent_plist=tmp_path / "missing.plist",
+                )
+            self.assertFalse(ledger_file.exists())
+            self.assertFalse(budget_file.exists())
+            self.assertEqual(rep_empty["overall_status"], "ok")
+            self.assertEqual(
+                rep_empty["sections"]["bridge"]["ingress_endpoints"],
+                ["/v1/messages", "/v1/chat/completions", "/v1/responses"],
+            )
+            self.assertFalse(rep_empty["sections"]["bridge"]["ledger"]["present"])
+            self.assertFalse(rep_empty["sections"]["bridge"]["budget"]["present"])
+
+            lg = UsageLedger(db_path=str(ledger_file))
+            lg.record(
+                provider="deepseek",
+                model="deepseek-chat",
+                task_id="TASK-A",
+                input_tokens=1000,
+                output_tokens=500,
+                cost_usd=0.0025,
+            )
+            cfg = clhub_budget.default_budget_config()
+            cfg["daily_usd"] = 1.0
+            cfg["tasks"] = {"TASK-A": {"limit_usd": 0.5, "action": "block"}}
+            clhub_budget.save_budget_config(cfg, config_path=str(budget_file))
+
+            with mock.patch.object(upgrade, "detect_claude_cli", return_value=self._ok_claude()), mock.patch.object(
+                doctor, "_fetch_bridge_health", return_value=health_ok
+            ):
+                rep_active = doctor.collect_doctor_report(
+                    offline=True,
+                    repo_dir=ROOT,
+                    home_dir=home,
+                    snapshot_dir=snap_dir,
+                    auto_update_state_file=tmp_path / "au.json",
+                    launch_agent_plist=tmp_path / "missing.plist",
+                )
+            self.assertEqual(rep_active["overall_status"], "ok")
+            self.assertEqual(rep_active["sections"]["bridge"]["ledger"]["requests_24h"], 1)
+            self.assertAlmostEqual(rep_active["sections"]["bridge"]["ledger"]["cost_24h_usd"], 0.0025, places=6)
+            self.assertTrue(rep_active["sections"]["bridge"]["budget"]["active"])
+            self.assertFalse(rep_active["sections"]["bridge"]["budget"]["daily_exceeded"])
+            self.assertEqual(rep_active["sections"]["bridge"]["budget"]["exceeded_tasks"], [])
+            rendered = doctor.format_doctor_report(rep_active)
+            self.assertIn("/v1/responses", rendered)
+            self.assertIn("ledger (24h)", rendered)
+            self.assertIn("budget        : ACTIVE", rendered)
+
+            cfg["tasks"]["TASK-A"]["limit_usd"] = 0.001
+            clhub_budget.save_budget_config(cfg, config_path=str(budget_file))
+            os.chmod(ledger_file, 0o644)
+            os.chmod(budget_file, 0o644)
+
+            with mock.patch.object(upgrade, "detect_claude_cli", return_value=self._ok_claude()), mock.patch.object(
+                doctor, "_fetch_bridge_health", return_value=health_ok
+            ):
+                rep_warn = doctor.collect_doctor_report(
+                    offline=True,
+                    repo_dir=ROOT,
+                    home_dir=home,
+                    snapshot_dir=snap_dir,
+                    auto_update_state_file=tmp_path / "au.json",
+                    launch_agent_plist=tmp_path / "missing.plist",
+                )
+            self.assertEqual(rep_warn["overall_status"], "warn")
+            self.assertEqual(rep_warn["sections"]["bridge"]["status"], "warn")
+            self.assertFalse(rep_warn["sections"]["bridge"]["ledger"]["mode_ok"])
+            self.assertFalse(rep_warn["sections"]["bridge"]["budget"]["mode_ok"])
+            self.assertEqual(rep_warn["sections"]["bridge"]["budget"]["exceeded_tasks"], ["TASK-A"])
+            self.assertTrue(any("chmod 600" in r and "ledger.sqlite3" in r for r in rep_warn["recommendations"]))
+            self.assertTrue(any("chmod 600" in r and "budgets.json" in r for r in rep_warn["recommendations"]))
+            self.assertTrue(any("clhub budget status" in r for r in rep_warn["recommendations"]))
+
 
 if __name__ == "__main__":
     unittest.main()

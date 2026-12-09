@@ -10,16 +10,20 @@ import json
 import os
 from pathlib import Path
 import platform
+import sqlite3
 import stat
 import sys
+import time
 import urllib.request
 
 from clhub_bridge.breaker import CircuitBreaker
+from clhub_bridge import budget as clhub_budget
 import config_snapshot
 import upgrade
 
 REPO_DIR = Path(__file__).resolve().parent
 DEFAULT_BRIDGE_PORT = 58488
+EXPECTED_INGRESS_ENDPOINTS = ("/v1/messages", "/v1/chat/completions", "/v1/responses")
 
 
 def _now_iso() -> str:
@@ -109,6 +113,139 @@ def _fetch_bridge_health(port: int, timeout: float = 1.5) -> dict | None:
     return None
 
 
+def _inspect_ledger_readonly(ledger_path: Path, issues: list[str]) -> tuple[dict, sqlite3.Connection | None]:
+    present = ledger_path.is_file()
+    info: dict = {
+        "present": present,
+        "path": str(ledger_path),
+        "mode_ok": None,
+        "readable": None,
+        "requests_24h": 0,
+        "tokens_24h": 0,
+        "cost_24h_usd": 0.0,
+    }
+    if not present:
+        return info, None
+
+    mode = stat.S_IMODE(ledger_path.stat().st_mode)
+    mode_ok = (mode & 0o077) == 0
+    info["mode_ok"] = mode_ok
+    if not mode_ok:
+        issues.append(f"Ledger DB permissions too broad ({oct(mode)}): run chmod 600 {ledger_path}")
+
+    conn: sqlite3.Connection | None = None
+    try:
+        uri = f"file:{ledger_path}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+        since_ts = time.time() - 86400.0
+        row = conn.execute(
+            """
+            SELECT
+                COUNT(*),
+                COALESCE(SUM(input_tokens + cache_read_tokens + cache_creation_tokens + output_tokens), 0),
+                COALESCE(SUM(cost_usd), 0.0)
+            FROM events
+            WHERE ts >= ?
+            """,
+            (since_ts,),
+        ).fetchone()
+        info["readable"] = True
+        if row:
+            info["requests_24h"] = int(row[0] or 0)
+            info["tokens_24h"] = int(row[1] or 0)
+            info["cost_24h_usd"] = round(float(row[2] or 0.0), 6)
+    except Exception as err:
+        info["readable"] = False
+        issues.append(f"Ledger DB unreadable ({ledger_path}): {err}")
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            conn = None
+    return info, conn
+
+
+def _inspect_budget_readonly(
+    budget_path: Path,
+    daily_spent_24h: float,
+    ledger_conn: sqlite3.Connection | None,
+    issues: list[str],
+) -> dict:
+    present = budget_path.is_file()
+    info: dict = {
+        "present": present,
+        "path": str(budget_path),
+        "mode_ok": None,
+        "valid": None,
+        "active": False,
+        "action": "downgrade",
+        "daily_usd": None,
+        "daily_spent_24h_usd": round(float(daily_spent_24h), 6),
+        "daily_exceeded": False,
+        "default_task_usd": None,
+        "task_count": 0,
+        "exceeded_tasks": [],
+    }
+    if not present:
+        return info
+
+    mode = stat.S_IMODE(budget_path.stat().st_mode)
+    mode_ok = (mode & 0o077) == 0
+    info["mode_ok"] = mode_ok
+    if not mode_ok:
+        issues.append(f"Budget config permissions too broad ({oct(mode)}): run chmod 600 {budget_path}")
+
+    try:
+        raw = json.loads(budget_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("top-level JSON must be an object")
+    except Exception as err:
+        info["valid"] = False
+        issues.append(f"Budget config invalid JSON ({budget_path}): {err}")
+        return info
+
+    info["valid"] = True
+    cfg = clhub_budget.load_budget_config(str(budget_path))
+    info["active"] = clhub_budget.has_active_limits(cfg)
+    info["action"] = str(cfg.get("action") or "downgrade")
+    info["daily_usd"] = cfg.get("daily_usd")
+    info["default_task_usd"] = cfg.get("default_task_usd")
+    tasks = cfg.get("tasks") or {}
+    info["task_count"] = len(tasks)
+
+    if info["daily_usd"] is not None and daily_spent_24h >= float(info["daily_usd"]):
+        info["daily_exceeded"] = True
+        issues.append(
+            f"Rolling 24h budget cap EXCEEDED (${daily_spent_24h:.4f} / ${float(info['daily_usd']):.4f} USD, "
+            f"action={info['action']}); run 'clhub budget status'"
+        )
+
+    exceeded_tasks: list[str] = []
+    for tid, rule in sorted(tasks.items()):
+        t_lim = float(rule["limit_usd"])
+        t_spent = 0.0
+        if ledger_conn is not None:
+            try:
+                row = ledger_conn.execute(
+                    "SELECT COALESCE(SUM(cost_usd), 0.0) FROM events WHERE task_id = ?",
+                    (tid,),
+                ).fetchone()
+                if row:
+                    t_spent = float(row[0] or 0.0)
+            except Exception:
+                t_spent = 0.0
+        if t_spent >= t_lim:
+            exceeded_tasks.append(tid)
+            t_act = str(rule.get("action") or info["action"])
+            issues.append(
+                f"Task '{tid}' budget cap EXCEEDED (${t_spent:.4f} / ${t_lim:.4f} USD, "
+                f"action={t_act}); run 'clhub budget status'"
+            )
+    info["exceeded_tasks"] = exceeded_tasks
+    return info
+
+
 def inspect_bridge(
     *,
     repo_dir: Path = REPO_DIR,
@@ -134,6 +271,7 @@ def inspect_bridge(
     running = health is not None
     fingerprint_match: bool | None = None
     active_requests: int | None = None
+    ingress_endpoints: list[str] | None = None
 
     if running and isinstance(health, dict):
         remote_fp = health.get("fingerprint")
@@ -147,6 +285,15 @@ def inspect_bridge(
         raw_active = health.get("active_requests")
         if isinstance(raw_active, int) and not isinstance(raw_active, bool):
             active_requests = raw_active
+        raw_ingress = health.get("ingress_endpoints")
+        if isinstance(raw_ingress, list):
+            ingress_endpoints = [str(ep) for ep in raw_ingress]
+            missing_ep = [ep for ep in EXPECTED_INGRESS_ENDPOINTS if ep not in ingress_endpoints]
+            if missing_ep:
+                issues.append(
+                    f"Running bridge missing expected ingress endpoint(s): {', '.join(missing_ep)}; "
+                    f"run clhub bridge restart"
+                )
 
     breaker_path = (
         str(breaker_state_file)
@@ -172,6 +319,23 @@ def inspect_bridge(
     except Exception:
         pass
 
+    ledger_path = home / ".claude-agy" / "ledger.sqlite3"
+    budget_path = home / ".config" / "clhub" / "budgets.json"
+    ledger_info, ledger_conn = _inspect_ledger_readonly(ledger_path, issues)
+    try:
+        budget_info = _inspect_budget_readonly(
+            budget_path,
+            ledger_info["cost_24h_usd"],
+            ledger_conn,
+            issues,
+        )
+    finally:
+        if ledger_conn is not None:
+            try:
+                ledger_conn.close()
+            except Exception:
+                pass
+
     status = "warn" if issues else "ok"
     return {
         "status": status,
@@ -180,9 +344,12 @@ def inspect_bridge(
         "running": running,
         "fingerprint_match": fingerprint_match,
         "active_requests": active_requests,
+        "ingress_endpoints": ingress_endpoints,
         "token_file_present": token_present,
         "token_file_mode_ok": token_mode_ok,
         "open_breakers": open_breakers,
+        "ledger": ledger_info,
+        "budget": budget_info,
         "issues": issues,
     }
 
@@ -435,6 +602,14 @@ def collect_doctor_report(
         recommendations.append("Restart stale bridge daemon: clhub bridge restart")
     for pid in bridge.get("open_breakers") or []:
         recommendations.append(f"Reset circuit breaker after provider recovers: clhub bridge breaker reset {pid}")
+    ledger_sec = bridge.get("ledger") or {}
+    if ledger_sec.get("present") and ledger_sec.get("mode_ok") is False:
+        recommendations.append(f"Tighten ledger DB permissions: chmod 600 {ledger_sec['path']}")
+    budget_sec = bridge.get("budget") or {}
+    if budget_sec.get("present") and budget_sec.get("mode_ok") is False:
+        recommendations.append(f"Tighten budget config permissions: chmod 600 {budget_sec['path']}")
+    if budget_sec.get("daily_exceeded") or budget_sec.get("exceeded_tasks"):
+        recommendations.append("Inspect or adjust exceeded USD budget caps: clhub budget status")
     for warn in providers["permission_warnings"]:
         recommendations.append(warn)
     if maintenance["snapshot_count"] == 0:
@@ -501,6 +676,37 @@ def format_doctor_report(report: dict) -> str:
     else:
         bridge_desc = f"stopped on 127.0.0.1:{bridge['port']} (starts on demand)"
     lines.append(f"Local Bridge    : [{bridge['status'].upper()}] {bridge_desc}")
+    if bridge.get("ingress_endpoints"):
+        lines.append(f"  ingress       : {', '.join(bridge['ingress_endpoints'])}")
+    ledger_sec = bridge.get("ledger") or {}
+    if ledger_sec.get("present"):
+        if ledger_sec.get("readable") is False:
+            lines.append(f"  ledger (24h)  : unreadable ({ledger_sec['path']})")
+        else:
+            lines.append(
+                f"  ledger (24h)  : {ledger_sec.get('requests_24h', 0)} req(s), "
+                f"{ledger_sec.get('tokens_24h', 0)} tok, "
+                f"${float(ledger_sec.get('cost_24h_usd', 0.0)):.4f} USD"
+            )
+    else:
+        lines.append("  ledger        : not initialized yet (created on first bridge request)")
+    budget_sec = bridge.get("budget") or {}
+    if budget_sec.get("valid") is False:
+        lines.append(f"  budget        : invalid JSON ({budget_sec['path']})")
+    elif budget_sec.get("active"):
+        daily_txt = (
+            f"daily=${float(budget_sec['daily_spent_24h_usd']):.4f}/${float(budget_sec['daily_usd']):.4f}"
+            if budget_sec.get("daily_usd") is not None
+            else "daily=unlimited"
+        )
+        ex_count = (1 if budget_sec.get("daily_exceeded") else 0) + len(budget_sec.get("exceeded_tasks") or [])
+        ex_txt = f", EXCEEDED={ex_count}" if ex_count else ""
+        lines.append(
+            f"  budget        : ACTIVE (action={budget_sec.get('action', 'downgrade')}, "
+            f"{daily_txt}, tasks={budget_sec.get('task_count', 0)}{ex_txt})"
+        )
+    else:
+        lines.append("  budget        : disabled (no caps configured)")
     for issue in bridge["issues"]:
         lines.append(f"  [WARN] {issue}")
 
