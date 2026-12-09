@@ -2,6 +2,15 @@
 
 All notable changes to `claude-provider-hub` (`clhub`) are documented in this file.
 
+## [0.9.1] - 2026-12-09
+
+### Fixed
+- **AGY Preferred-Account Snapshot Consistency (`sidecar_server.py`)**:
+  - Updated `_collect_agy_provider` to prioritize `CLHUB_AGY_PREFERRED_FILE` / `state_dir/preferred_account` when computing `is_active`, so `GET /v1/hud/snapshot` reflects `POST /v1/control/agy/prefer` immediately without waiting for the next probe cycle.
+- **Refresh Probe Accounting & Timeout (`bridge.py`)**:
+  - Updated `POST /v1/control/refresh` to count `refreshed_accounts` whenever `status == "ok"` or non-empty `buckets` are returned, and raised the per-account AGY usage probe timeout to `15.0s`.
+  - Added regression tests in `test_package_release.py` covering preferred-account snapshot consistency and forced refresh counting.
+
 ## [0.9.0] - 2026-12-09
 
 ### Added
