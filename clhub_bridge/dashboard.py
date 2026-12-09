@@ -985,8 +985,9 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       body.appendChild(empty);
       return;
     }
-    const anyExc = b.daily_exceeded || (b.tasks || []).some((t) => t.exceeded);
-    const anyWarn = b.daily_warning || (b.tasks || []).some((t) => t.warning);
+    const scopedAll = [].concat(b.tasks || [], b.worktrees || [], b.providers || []);
+    const anyExc = b.daily_exceeded || scopedAll.some((x) => x.exceeded);
+    const anyWarn = b.daily_warning || scopedAll.some((x) => x.warning);
     pill.className = anyExc ? "pill danger" : (anyWarn ? "pill warn" : "pill");
     pill.textContent = anyExc ? "EXCEEDED" : (anyWarn ? "WARN" : "ACTIVE");
 
@@ -1018,16 +1019,31 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     };
 
     if (b.daily_usd !== null && b.daily_usd !== undefined) {
-      const pct = b.daily_usd > 0 ? (Number(b.daily_spend_usd || 0) / Number(b.daily_usd)) * 100 : 100;
-      addBar("Rolling 24h Daily Cap", b.daily_spend_usd || 0, b.daily_usd, pct, !!b.daily_exceeded, !!b.daily_warning, b.action || "downgrade");
+      const spent24 = Number(b.daily_spent_24h_usd || b.daily_spend_usd || 0);
+      const pct = b.daily_usd > 0 ? (spent24 / Number(b.daily_usd)) * 100 : 100;
+      addBar("Rolling 24h Daily Cap", spent24, b.daily_usd, pct, !!b.daily_exceeded, !!b.daily_warning, b.action || "downgrade");
     }
     for (const t of b.tasks || []) {
-      const pct = t.limit_usd > 0 ? (Number(t.spend_usd || 0) / Number(t.limit_usd)) * 100 : 100;
-      addBar(`Task · ${t.task_id}`, t.spend_usd || 0, t.limit_usd, pct, !!t.exceeded, !!t.warning, t.action || b.action || "downgrade");
+      const sp = Number(t.spent_usd || t.spend_usd || 0);
+      const pct = t.limit_usd > 0 ? (sp / Number(t.limit_usd)) * 100 : 100;
+      addBar(`Task · ${t.task_id}`, sp, t.limit_usd, pct, !!t.exceeded, !!t.warning, t.action || b.action || "downgrade");
+    }
+    for (const w of b.worktrees || []) {
+      const sp = Number(w.spent_usd || 0);
+      const pct = w.limit_usd > 0 ? (sp / Number(w.limit_usd)) * 100 : 100;
+      addBar(`Worktree · ${w.worktree}`, sp, w.limit_usd, pct, !!w.exceeded, !!w.warning, w.action || b.action || "downgrade");
+    }
+    for (const p of b.providers || []) {
+      const sp = Number(p.spent_usd || 0);
+      const pct = p.limit_usd > 0 ? (sp / Number(p.limit_usd)) * 100 : 100;
+      addBar(`Provider (24h) · ${p.provider}`, sp, p.limit_usd, pct, !!p.exceeded, !!p.warning, p.action || b.action || "downgrade");
     }
     if (!body.children.length) {
+      const parts = [];
+      if (b.default_task_usd !== null && b.default_task_usd !== undefined) parts.push(`default task $${Number(b.default_task_usd).toFixed(2)}`);
+      if (b.default_worktree_usd !== null && b.default_worktree_usd !== undefined) parts.push(`default worktree $${Number(b.default_worktree_usd).toFixed(2)}`);
       const empty = el("div", { class: "empty" });
-      empty.appendChild(document.createTextNode(`Default task cap: $${Number(b.default_task_usd || 0).toFixed(2)} USD (action=${b.action}, warn=${warnPct}%).`));
+      empty.appendChild(document.createTextNode(`Active defaults: ${parts.join(" · ") || "configured"} (action=${b.action}, warn=${warnPct}%).`));
       body.appendChild(empty);
     }
   }
@@ -1219,7 +1235,8 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     $("kpi-toks-sub").textContent = `in ${fmtTokens(tot.input_tokens)} · out ${fmtTokens(tot.output_tokens)}`;
     setRing("ring-cache", "ring-cache-txt", Number(tot.cache_hit_rate || 0));
 
-    const guardState = !bud.active ? "OFF" : (bud.daily_exceeded || (bud.tasks || []).some((t) => t.exceeded) ? "EXCEEDED" : (bud.daily_warning || (bud.tasks || []).some((t) => t.warning) ? "WARN" : "ACTIVE"));
+    const budScoped = [].concat(bud.tasks || [], bud.worktrees || [], bud.providers || []);
+    const guardState = !bud.active ? "OFF" : (bud.daily_exceeded || budScoped.some((x) => x.exceeded) ? "EXCEEDED" : (bud.daily_warning || budScoped.some((x) => x.warning) ? "WARN" : "ACTIVE"));
     $("kpi-guard").textContent = guardState;
     $("kpi-guard-sub").textContent = `warm pool ${wp.pool_size || 0}/${wp.max_size || 6} · hits ${wp.hits || 0}`;
     setRing("ring-warm", "ring-warm-txt", Number(wp.continuation_hit_rate || 0));

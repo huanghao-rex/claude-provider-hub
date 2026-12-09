@@ -2082,7 +2082,12 @@ class ClagyHandler(BaseHTTPRequestHandler):
         if has_counter:
             server.begin_request()
         try:
-            budget_dec = evaluate_budget(provider_id, self._task_id, ledger=get_ledger())
+            budget_dec = evaluate_budget(
+                provider_id,
+                self._task_id,
+                worktree=self._worktree,
+                ledger=get_ledger(),
+            )
             if budget_dec.exceeded:
                 if budget_dec.action == "warn":
                     self._budget_warning_header = (

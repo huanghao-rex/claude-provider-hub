@@ -280,6 +280,94 @@ class TestBudgetGuardrails(unittest.TestCase):
                 self.assertTrue(dec_off.allowed)
                 self.assertFalse(dec_off.warning)
 
+    def test_worktree_and_provider_budget_guardrails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = os.path.join(td, "budgets.json")
+            db_path = os.path.join(td, "ledger.sqlite3")
+            breaker_file = os.path.join(td, "breaker.json")
+            tok = "local_tok_unit_wt_prov_123456"
+
+            lg = ledger.UsageLedger(db_path=db_path)
+            lg.record(provider="deepseek", model="deepseek-chat", task_id="T-A", worktree="feat-alpha", cost_usd=0.60)
+            lg.record(provider="qwen", model="qwen-plus", task_id="T-B", worktree="feat-beta", cost_usd=0.85)
+
+            with mock.patch.dict(os.environ, {"CLHUB_BUDGET_FILE": cfg_path, "CLHUB_LEDGER_DB": db_path}):
+                buf = io.StringIO()
+                with mock.patch("sys.stdout", buf):
+                    rc = budget.main([
+                        "set", "--worktree", "feat-alpha", "--limit", "0.50", "--action", "block", "--json"
+                    ])
+                self.assertEqual(rc, 0)
+                st = json.loads(buf.getvalue())
+                self.assertEqual(len(st["worktrees"]), 1)
+                self.assertTrue(st["worktrees"][0]["exceeded"])
+
+                buf_p = io.StringIO()
+                with mock.patch("sys.stdout", buf_p):
+                    rc_p = budget.main([
+                        "set", "--provider", "qwen", "--limit", "1.00", "--warn-pct", "80", "--json"
+                    ])
+                self.assertEqual(rc_p, 0)
+                st_p = json.loads(buf_p.getvalue())
+                self.assertEqual(len(st_p["providers"]), 1)
+                self.assertTrue(st_p["providers"][0]["warning"])
+                self.assertFalse(st_p["providers"][0]["exceeded"])
+                rendered = budget.format_budget_status(st_p)
+                self.assertIn("Per-Worktree Overrides:", rendered)
+                self.assertIn("Per-Provider Caps (24h):", rendered)
+
+                # Dry-run CLI check for worktree block & provider soft-warn
+                chk_wt = io.StringIO()
+                with mock.patch("sys.stdout", chk_wt):
+                    rc_chk = budget.main(["check", "deepseek", "--worktree", "feat-alpha", "--json"])
+                self.assertEqual(rc_chk, 1)
+                dec_wt = json.loads(chk_wt.getvalue())
+                self.assertEqual(dec_wt["scope"], "worktree")
+                self.assertTrue(dec_wt["exceeded"])
+
+                chk_pr = io.StringIO()
+                with mock.patch("sys.stdout", chk_pr):
+                    rc_pr = budget.main(["check", "qwen", "--task", "T-NEW", "--json"])
+                self.assertEqual(rc_pr, 0)
+                dec_pr = json.loads(chk_pr.getvalue())
+                self.assertEqual(dec_pr["scope"], "provider")
+                self.assertTrue(dec_pr["warning"])
+
+                # End-to-end handler enforcement on worktree path attribution
+                ds_provider = {
+                    "id": "deepseek",
+                    "name": "DeepSeek",
+                    "protocol": "anthropic",
+                    "auth": "api",
+                    "base_url": "https://upstream.example.test/anthropic",
+                    "default_model": "deepseek-chat",
+                    "models": ["deepseek-chat"],
+                }
+                with (
+                    mock.patch.object(bridge, "is_client_disconnected", return_value=False),
+                    mock.patch.object(bridge, "get_or_create_bridge_token", return_value=tok),
+                    mock.patch.object(bridge, "get_provider", return_value=ds_provider),
+                    mock.patch.object(bridge, "get_provider_key", return_value="stub_val"),
+                    mock.patch.dict(os.environ, {"CLHUB_BREAKER_STATE_FILE": breaker_file}),
+                ):
+                    h = _MemHandler(
+                        "/providers/deepseek/tasks/T-FRESH/wt/feat-alpha/v1/messages",
+                        {"Host": "127.0.0.1:58488", "x-api-key": tok},
+                        {"model": "deepseek-chat", "messages": [{"role": "user", "content": "hi"}]},
+                    )
+                    h.do_POST()
+                    self.assertEqual(h.status_code, 402)
+                    err_msg = json.loads(h.wfile.getvalue())["error"]["message"]
+                    self.assertIn("Worktree 'feat-alpha'", err_msg)
+
+                # Clear worktree & provider overrides cleanly
+                buf_clr = io.StringIO()
+                with mock.patch("sys.stdout", buf_clr):
+                    rc_clr = budget.main(["clear", "--worktree", "feat-alpha", "--provider", "qwen", "--json"])
+                self.assertEqual(rc_clr, 0)
+                st_clr = json.loads(buf_clr.getvalue())
+                self.assertFalse(st_clr["active"])
+
 
 if __name__ == "__main__":
     unittest.main()

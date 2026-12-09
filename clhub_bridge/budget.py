@@ -43,11 +43,34 @@ def default_budget_config() -> Dict[str, Any]:
         "schema_version": 1,
         "daily_usd": None,
         "default_task_usd": None,
+        "default_worktree_usd": None,
         "warn_pct": DEFAULT_WARN_PCT,
         "action": "downgrade",
         "downgrade_providers": list(DEFAULT_DOWNGRADE_PROVIDERS),
         "tasks": {},
+        "worktrees": {},
+        "providers": {},
     }
+
+
+def _clean_scoped_rules(raw_map: Any, *, lowercase_keys: bool = False) -> Dict[str, Dict[str, Any]]:
+    out: Dict[str, Dict[str, Any]] = {}
+    if not isinstance(raw_map, dict):
+        return out
+    for key, entry in raw_map.items():
+        if not isinstance(entry, dict) or entry.get("limit_usd") is None:
+            continue
+        k_str = str(key).strip()
+        if lowercase_keys:
+            k_str = k_str.lower()
+        if not k_str:
+            continue
+        r_act = str(entry.get("action") or "").strip().lower()
+        obj: Dict[str, Any] = {"limit_usd": max(0.0, float(entry["limit_usd"]))}
+        if r_act in VALID_ACTIONS:
+            obj["action"] = r_act
+        out[k_str] = obj
+    return out
 
 
 def load_budget_config(config_path: Optional[str] = None) -> Dict[str, Any]:
@@ -67,6 +90,8 @@ def load_budget_config(config_path: Optional[str] = None) -> Dict[str, Any]:
         cfg["daily_usd"] = max(0.0, float(raw["daily_usd"]))
     if raw.get("default_task_usd") is not None:
         cfg["default_task_usd"] = max(0.0, float(raw["default_task_usd"]))
+    if raw.get("default_worktree_usd") is not None:
+        cfg["default_worktree_usd"] = max(0.0, float(raw["default_worktree_usd"]))
     if raw.get("warn_pct") is not None:
         try:
             wp = float(raw["warn_pct"])
@@ -82,18 +107,9 @@ def load_budget_config(config_path: Optional[str] = None) -> Dict[str, Any]:
         cleaned = [str(p).strip().lower() for p in dp if str(p).strip()]
         if cleaned:
             cfg["downgrade_providers"] = cleaned
-    tasks = raw.get("tasks")
-    if isinstance(tasks, dict):
-        clean_tasks: Dict[str, Dict[str, Any]] = {}
-        for tid, entry in tasks.items():
-            if not isinstance(entry, dict) or entry.get("limit_usd") is None:
-                continue
-            t_act = str(entry.get("action") or "").strip().lower()
-            t_obj: Dict[str, Any] = {"limit_usd": max(0.0, float(entry["limit_usd"]))}
-            if t_act in VALID_ACTIONS:
-                t_obj["action"] = t_act
-            clean_tasks[str(tid).strip()] = t_obj
-        cfg["tasks"] = clean_tasks
+    cfg["tasks"] = _clean_scoped_rules(raw.get("tasks"))
+    cfg["worktrees"] = _clean_scoped_rules(raw.get("worktrees"))
+    cfg["providers"] = _clean_scoped_rules(raw.get("providers"), lowercase_keys=True)
     return cfg
 
 
@@ -125,7 +141,10 @@ def has_active_limits(cfg: Dict[str, Any]) -> bool:
     return (
         cfg.get("daily_usd") is not None
         or cfg.get("default_task_usd") is not None
+        or cfg.get("default_worktree_usd") is not None
         or bool(cfg.get("tasks"))
+        or bool(cfg.get("worktrees"))
+        or bool(cfg.get("providers"))
     )
 
 
@@ -147,11 +166,13 @@ def evaluate_budget(
     provider_id: str,
     task_id: Optional[str] = None,
     *,
+    worktree: Optional[str] = None,
     ledger: Optional[UsageLedger] = None,
     config_path: Optional[str] = None,
 ) -> BudgetDecision:
-    """Evaluate whether a request to `provider_id` under `task_id` exceeds configured budgets.
+    """Evaluate whether a request to `provider_id` under `task_id` / `worktree` exceeds budgets.
 
+    Precedence: per-task (lifetime) -> per-worktree (lifetime) -> per-provider (rolling 24h) -> global daily (rolling 24h).
     Zero-cost providers (`agy`, `ollama`, `codex`) are never restricted by USD budgets.
     """
     pid = (provider_id or "").strip().lower()
@@ -182,13 +203,58 @@ def evaluate_budget(
 
     lg = ledger or get_ledger()
     eff_task = (task_id or "").strip() or "unscoped"
+    eff_wt = (worktree or "").strip()
     global_action = cfg.get("action") or "downgrade"
     warn_pct = float(cfg.get("warn_pct", DEFAULT_WARN_PCT) or 0.0)
     dp = tuple(cfg.get("downgrade_providers") or DEFAULT_DOWNGRADE_PROVIDERS)
 
     soft_warn_hit: Optional[BudgetDecision] = None
+    first_active_limit: Optional[float] = None
 
-    # 1. Check per-task budget first (explicit task rule or default_task_usd for scoped tasks)
+    def _check_scope(
+        scope: str,
+        label: str,
+        spent: float,
+        limit: float,
+        action: str,
+    ) -> Optional[BudgetDecision]:
+        nonlocal soft_warn_hit, first_active_limit
+        if first_active_limit is None:
+            first_active_limit = limit
+        pct = round((spent / limit) * 100.0, 1) if limit > 0 else 100.0
+        if spent >= limit:
+            reason = f"{label} spend ${spent:.4f} reached limit ${limit:.4f} USD (action={action})"
+            return BudgetDecision(
+                allowed=(action == "warn"),
+                exceeded=True,
+                action=action,
+                scope=scope,
+                spent_usd=spent,
+                limit_usd=limit,
+                downgrade_providers=dp,
+                reason=reason,
+                warning=True,
+                pct_used=pct,
+            )
+        if soft_warn_hit is None and warn_pct > 0 and pct >= warn_pct:
+            soft_warn_hit = BudgetDecision(
+                allowed=True,
+                exceeded=False,
+                action="allow",
+                scope=scope,
+                spent_usd=spent,
+                limit_usd=limit,
+                downgrade_providers=dp,
+                reason=(
+                    f"{label} spend ${spent:.4f} reached {pct:.1f}% of "
+                    f"${limit:.4f} USD limit (soft warn at {warn_pct:.0f}%)"
+                ),
+                warning=True,
+                pct_used=pct,
+            )
+        return None
+
+    # 1. Per-task budget (explicit task rule or default_task_usd for scoped tasks)
     task_rule = (cfg.get("tasks") or {}).get(eff_task)
     task_limit: Optional[float] = None
     task_action = global_action
@@ -198,82 +264,46 @@ def evaluate_budget(
             task_action = str(task_rule["action"])
     elif eff_task != "unscoped" and cfg.get("default_task_usd") is not None:
         task_limit = float(cfg["default_task_usd"])
-
     if task_limit is not None:
         task_spent = float(lg.summary(since_seconds=None, task_id=eff_task)["totals"]["cost_usd"])
-        task_pct = round((task_spent / task_limit) * 100.0, 1) if task_limit > 0 else 100.0
-        if task_spent >= task_limit:
-            reason = (
-                f"Task '{eff_task}' spend ${task_spent:.4f} reached limit ${task_limit:.4f} USD "
-                f"(action={task_action})"
-            )
-            return BudgetDecision(
-                allowed=(task_action == "warn"),
-                exceeded=True,
-                action=task_action,
-                scope="task",
-                spent_usd=task_spent,
-                limit_usd=task_limit,
-                downgrade_providers=dp,
-                reason=reason,
-                warning=True,
-                pct_used=task_pct,
-            )
-        if warn_pct > 0 and task_pct >= warn_pct:
-            soft_warn_hit = BudgetDecision(
-                allowed=True,
-                exceeded=False,
-                action="allow",
-                scope="task",
-                spent_usd=task_spent,
-                limit_usd=task_limit,
-                downgrade_providers=dp,
-                reason=(
-                    f"Task '{eff_task}' spend ${task_spent:.4f} reached {task_pct:.1f}% of "
-                    f"${task_limit:.4f} USD limit (soft warn at {warn_pct:.0f}%)"
-                ),
-                warning=True,
-                pct_used=task_pct,
-            )
+        hit = _check_scope("task", f"Task '{eff_task}'", task_spent, task_limit, task_action)
+        if hit is not None:
+            return hit
 
-    # 2. Check rolling 24h global daily budget
+    # 2. Per-worktree budget (explicit worktree rule or default_worktree_usd)
+    if eff_wt:
+        wt_rule = (cfg.get("worktrees") or {}).get(eff_wt)
+        wt_limit: Optional[float] = None
+        wt_action = global_action
+        if isinstance(wt_rule, dict) and wt_rule.get("limit_usd") is not None:
+            wt_limit = float(wt_rule["limit_usd"])
+            if wt_rule.get("action") in VALID_ACTIONS:
+                wt_action = str(wt_rule["action"])
+        elif cfg.get("default_worktree_usd") is not None:
+            wt_limit = float(cfg["default_worktree_usd"])
+        if wt_limit is not None:
+            wt_spent = float(lg.summary(since_seconds=None, worktree=eff_wt)["totals"]["cost_usd"])
+            hit = _check_scope("worktree", f"Worktree '{eff_wt}'", wt_spent, wt_limit, wt_action)
+            if hit is not None:
+                return hit
+
+    # 3. Per-provider rolling 24h budget
+    prov_rule = (cfg.get("providers") or {}).get(pid)
+    if isinstance(prov_rule, dict) and prov_rule.get("limit_usd") is not None:
+        prov_limit = float(prov_rule["limit_usd"])
+        prov_action = str(prov_rule["action"]) if prov_rule.get("action") in VALID_ACTIONS else global_action
+        prov_spent = float(lg.summary(since_seconds=86400.0, provider=pid)["totals"]["cost_usd"])
+        hit = _check_scope("provider", f"Provider '{pid}' (24h)", prov_spent, prov_limit, prov_action)
+        if hit is not None:
+            return hit
+
+    # 4. Rolling 24h global daily budget
     if cfg.get("daily_usd") is not None:
         daily_limit = float(cfg["daily_usd"])
         daily_spent = float(lg.summary(since_seconds=86400.0)["totals"]["cost_usd"])
-        daily_pct = round((daily_spent / daily_limit) * 100.0, 1) if daily_limit > 0 else 100.0
-        if daily_spent >= daily_limit:
-            reason = (
-                f"Rolling 24h spend ${daily_spent:.4f} reached daily limit ${daily_limit:.4f} USD "
-                f"(action={global_action})"
-            )
-            return BudgetDecision(
-                allowed=(global_action == "warn"),
-                exceeded=True,
-                action=global_action,
-                scope="daily",
-                spent_usd=daily_spent,
-                limit_usd=daily_limit,
-                downgrade_providers=dp,
-                reason=reason,
-                warning=True,
-                pct_used=daily_pct,
-            )
-        if soft_warn_hit is None and warn_pct > 0 and daily_pct >= warn_pct:
-            soft_warn_hit = BudgetDecision(
-                allowed=True,
-                exceeded=False,
-                action="allow",
-                scope="daily",
-                spent_usd=daily_spent,
-                limit_usd=daily_limit,
-                downgrade_providers=dp,
-                reason=(
-                    f"Rolling 24h spend ${daily_spent:.4f} reached {daily_pct:.1f}% of "
-                    f"${daily_limit:.4f} USD daily limit (soft warn at {warn_pct:.0f}%)"
-                ),
-                warning=True,
-                pct_used=daily_pct,
-            )
+        hit = _check_scope("daily", "Rolling 24h", daily_spent, daily_limit, global_action)
+        if hit is not None:
+            return hit
 
     if soft_warn_hit is not None:
         return soft_warn_hit
@@ -284,7 +314,7 @@ def evaluate_budget(
         action="allow",
         scope="",
         spent_usd=0.0,
-        limit_usd=task_limit if task_limit is not None else cfg.get("daily_usd"),
+        limit_usd=first_active_limit,
         downgrade_providers=dp,
         reason="within budget",
     )
@@ -321,6 +351,40 @@ def collect_budget_status(
             "action": rule.get("action") or cfg.get("action") or "downgrade",
         })
 
+    worktree_statuses: List[Dict[str, Any]] = []
+    for wt, rule in sorted((cfg.get("worktrees") or {}).items()):
+        w_spent = float(lg.summary(since_seconds=None, worktree=wt)["totals"]["cost_usd"])
+        w_lim = float(rule["limit_usd"])
+        w_pct = round((w_spent / w_lim) * 100.0, 1) if w_lim > 0 else 100.0
+        w_exceeded = w_spent >= w_lim
+        w_warning = (not w_exceeded) and warn_pct > 0 and w_pct >= warn_pct
+        worktree_statuses.append({
+            "worktree": wt,
+            "spent_usd": round(w_spent, 6),
+            "limit_usd": round(w_lim, 6),
+            "pct_used": w_pct,
+            "exceeded": w_exceeded,
+            "warning": w_warning,
+            "action": rule.get("action") or cfg.get("action") or "downgrade",
+        })
+
+    provider_statuses: List[Dict[str, Any]] = []
+    for pid, rule in sorted((cfg.get("providers") or {}).items()):
+        p_spent = float(lg.summary(since_seconds=86400.0, provider=pid)["totals"]["cost_usd"])
+        p_lim = float(rule["limit_usd"])
+        p_pct = round((p_spent / p_lim) * 100.0, 1) if p_lim > 0 else 100.0
+        p_exceeded = p_spent >= p_lim
+        p_warning = (not p_exceeded) and warn_pct > 0 and p_pct >= warn_pct
+        provider_statuses.append({
+            "provider": pid,
+            "spent_usd": round(p_spent, 6),
+            "limit_usd": round(p_lim, 6),
+            "pct_used": p_pct,
+            "exceeded": p_exceeded,
+            "warning": p_warning,
+            "action": rule.get("action") or cfg.get("action") or "downgrade",
+        })
+
     return {
         "config_path": budget_config_path(config_path),
         "active": has_active_limits(cfg),
@@ -333,7 +397,10 @@ def collect_budget_status(
         "daily_exceeded": daily_exceeded,
         "daily_warning": daily_warning,
         "default_task_usd": cfg.get("default_task_usd"),
+        "default_worktree_usd": cfg.get("default_worktree_usd"),
         "tasks": task_statuses,
+        "worktrees": worktree_statuses,
+        "providers": provider_statuses,
     }
 
 
@@ -358,17 +425,28 @@ def format_budget_status(st: Dict[str, Any]) -> str:
     else:
         lines.append("Default Task Cap: unlimited")
 
-    if st["tasks"]:
+    if st.get("default_worktree_usd") is not None:
+        lines.append(f"Default WT Cap  : ${float(st['default_worktree_usd']):.4f} USD")
+    else:
+        lines.append("Default WT Cap  : unlimited")
+
+    def _append_table(heading: str, col_name: str, rows: List[Dict[str, Any]], key_field: str) -> None:
+        if not rows:
+            return
         lines.append("")
-        lines.append("Per-Task Overrides:")
-        lines.append(f"{'TASK':<22} {'SPENT':>10} {'LIMIT':>10} {'USED':>8} {'ACTION':<10} {'STATE'}")
+        lines.append(heading)
+        lines.append(f"{col_name:<22} {'SPENT':>10} {'LIMIT':>10} {'USED':>8} {'ACTION':<10} {'STATE'}")
         lines.append("-" * 74)
-        for t in st["tasks"]:
-            state = "EXCEEDED" if t["exceeded"] else ("WARN" if t.get("warning") else "OK")
+        for item in rows:
+            state = "EXCEEDED" if item["exceeded"] else ("WARN" if item.get("warning") else "OK")
             lines.append(
-                f"{t['task_id'][:21]:<22} ${t['spent_usd']:>9.4f} ${t['limit_usd']:>9.4f} "
-                f"{t['pct_used']:>7.1f}% {t['action']:<10} {state}"
+                f"{str(item[key_field])[:21]:<22} ${item['spent_usd']:>9.4f} ${item['limit_usd']:>9.4f} "
+                f"{item['pct_used']:>7.1f}% {item['action']:<10} {state}"
             )
+
+    _append_table("Per-Task Overrides:", "TASK", st.get("tasks") or [], "task_id")
+    _append_table("Per-Worktree Overrides:", "WORKTREE", st.get("worktrees") or [], "worktree")
+    _append_table("Per-Provider Caps (24h):", "PROVIDER", st.get("providers") or [], "provider")
     return "\n".join(lines)
 
 
@@ -382,11 +460,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_st = sub.add_parser("status", help="Show active budget caps and live spend (default)")
     p_st.add_argument("--json", action="store_true")
 
-    p_set = sub.add_parser("set", help="Set daily, default-task, or per-task USD budget caps")
+    p_set = sub.add_parser("set", help="Set daily, task, worktree, or per-provider USD budget caps")
     p_set.add_argument("--daily", type=float, help="Rolling 24h global USD limit")
     p_set.add_argument("--default-task", type=float, dest="default_task", help="Default USD limit per scoped task")
+    p_set.add_argument("--default-worktree", type=float, dest="default_worktree", help="Default USD limit per scoped worktree")
     p_set.add_argument("--task", dest="task_id", help="Specific task ID to set a cap for")
-    p_set.add_argument("--limit", type=float, dest="task_limit", help="USD limit for --task")
+    p_set.add_argument("--worktree", dest="worktree", help="Specific worktree name to set a cap for")
+    p_set.add_argument("--provider", dest="provider_id", help="Specific paid provider ID to set a 24h cap for")
+    p_set.add_argument("--limit", type=float, dest="scoped_limit", help="USD limit for --task, --worktree, or --provider")
     p_set.add_argument("--action", choices=VALID_ACTIONS, help="Action when exceeded: downgrade, block, or warn")
     p_set.add_argument("--warn-pct", type=float, dest="warn_pct", help="Soft warning threshold percent (0-100, default 80; 0 disables)")
     p_set.add_argument("--downgrade", help="Comma-separated zero-cost fallback providers (e.g. agy,ollama)")
@@ -395,13 +476,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_clr = sub.add_parser("clear", help="Remove one or all budget caps")
     p_clr.add_argument("--daily", action="store_true")
     p_clr.add_argument("--default-task", action="store_true", dest="default_task")
+    p_clr.add_argument("--default-worktree", action="store_true", dest="default_worktree")
     p_clr.add_argument("--task", dest="task_id")
+    p_clr.add_argument("--worktree", dest="worktree")
+    p_clr.add_argument("--provider", dest="provider_id")
     p_clr.add_argument("--all", action="store_true", dest="clear_all")
     p_clr.add_argument("--json", action="store_true")
 
-    p_chk = sub.add_parser("check", help="Dry-run budget evaluation for a provider and optional task")
+    p_chk = sub.add_parser("check", help="Dry-run budget evaluation for a provider and optional task/worktree")
     p_chk.add_argument("provider", help="Provider ID (e.g. deepseek, qwen, agy)")
     p_chk.add_argument("--task", dest="task_id", help="Optional task ID")
+    p_chk.add_argument("--worktree", dest="worktree", help="Optional worktree name")
     p_chk.add_argument("--json", action="store_true")
 
     return parser
@@ -428,6 +513,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     if cmd == "set":
         cfg = load_budget_config()
         changed = False
+        scoped_targets = sum(1 for x in (args.task_id, args.worktree, args.provider_id) if x)
+        if scoped_targets > 1:
+            print("clhub budget error: specify at most one of --task, --worktree, or --provider per set command", file=sys.stderr)
+            return 2
         if args.daily is not None:
             if args.daily < 0:
                 print("clhub budget error: --daily must be >= 0", file=sys.stderr)
@@ -440,6 +529,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                 return 2
             cfg["default_task_usd"] = round(float(args.default_task), 6)
             changed = True
+        if args.default_worktree is not None:
+            if args.default_worktree < 0:
+                print("clhub budget error: --default-worktree must be >= 0", file=sys.stderr)
+                return 2
+            cfg["default_worktree_usd"] = round(float(args.default_worktree), 6)
+            changed = True
         if args.warn_pct is not None:
             if args.warn_pct < 0 or args.warn_pct > 100:
                 print("clhub budget error: --warn-pct must be between 0 and 100", file=sys.stderr)
@@ -447,13 +542,31 @@ def main(argv: Optional[List[str]] = None) -> int:
             cfg["warn_pct"] = round(float(args.warn_pct), 2)
             changed = True
         if args.task_id:
-            if args.task_limit is None or args.task_limit < 0:
+            if args.scoped_limit is None or args.scoped_limit < 0:
                 print("clhub budget error: --task requires --limit <usd> (>= 0)", file=sys.stderr)
                 return 2
-            entry: Dict[str, Any] = {"limit_usd": round(float(args.task_limit), 6)}
+            entry: Dict[str, Any] = {"limit_usd": round(float(args.scoped_limit), 6)}
             if args.action:
                 entry["action"] = args.action
             cfg.setdefault("tasks", {})[args.task_id.strip()] = entry
+            changed = True
+        elif args.worktree:
+            if args.scoped_limit is None or args.scoped_limit < 0:
+                print("clhub budget error: --worktree requires --limit <usd> (>= 0)", file=sys.stderr)
+                return 2
+            entry = {"limit_usd": round(float(args.scoped_limit), 6)}
+            if args.action:
+                entry["action"] = args.action
+            cfg.setdefault("worktrees", {})[args.worktree.strip()] = entry
+            changed = True
+        elif args.provider_id:
+            if args.scoped_limit is None or args.scoped_limit < 0:
+                print("clhub budget error: --provider requires --limit <usd> (>= 0)", file=sys.stderr)
+                return 2
+            entry = {"limit_usd": round(float(args.scoped_limit), 6)}
+            if args.action:
+                entry["action"] = args.action
+            cfg.setdefault("providers", {})[args.provider_id.strip().lower()] = entry
             changed = True
         elif args.action:
             cfg["action"] = args.action
@@ -464,7 +577,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 cfg["downgrade_providers"] = provs
                 changed = True
         if not changed:
-            print("clhub budget set: specify at least one of --daily, --default-task, --task/--limit, --action, --warn-pct, or --downgrade", file=sys.stderr)
+            print("clhub budget set: specify at least one of --daily, --default-task, --default-worktree, --task/--worktree/--provider with --limit, --action, --warn-pct, or --downgrade", file=sys.stderr)
             return 2
         save_budget_config(cfg)
         st = collect_budget_status()
@@ -483,8 +596,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 cfg["daily_usd"] = None
             if args.default_task:
                 cfg["default_task_usd"] = None
+            if args.default_worktree:
+                cfg["default_worktree_usd"] = None
             if args.task_id:
                 (cfg.get("tasks") or {}).pop(args.task_id.strip(), None)
+            if args.worktree:
+                (cfg.get("worktrees") or {}).pop(args.worktree.strip(), None)
+            if args.provider_id:
+                (cfg.get("providers") or {}).pop(args.provider_id.strip().lower(), None)
         save_budget_config(cfg)
         st = collect_budget_status()
         if args.json:
@@ -494,10 +613,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if cmd == "check":
-        dec = evaluate_budget(args.provider, args.task_id)
+        dec = evaluate_budget(args.provider, args.task_id, worktree=args.worktree)
         payload = {
             "provider": args.provider,
             "task_id": args.task_id or "unscoped",
+            "worktree": args.worktree or "",
             "allowed": dec.allowed,
             "exceeded": dec.exceeded,
             "warning": dec.warning,
@@ -513,7 +633,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(json.dumps(payload, indent=2, ensure_ascii=False))
         else:
             verdict = "WARN" if (dec.allowed and dec.warning) else ("ALLOW" if dec.allowed else dec.action.upper())
-            print(f"[{verdict}] provider={args.provider} task={payload['task_id']} -> {dec.reason}")
+            wt_part = f" worktree={payload['worktree']}" if payload["worktree"] else ""
+            print(f"[{verdict}] provider={args.provider} task={payload['task_id']}{wt_part} -> {dec.reason}")
         return 0 if dec.allowed else 1
 
     parser.print_help()
