@@ -125,13 +125,13 @@ def test_security_and_fail_closed():
     except urllib.error.HTTPError as e:
         assert e.code == 401, f"Expected 401, got {e.code}"
     
-    # 2. Native direct provider routed to bridge should fail with 400
+    # 2. External subscription bridge (codex) routed to local bridge should still fail with 400
     token = get_auth_token()
     headers = {"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
-    req2 = urllib.request.Request(f"{BASE_URL}/providers/deepseek/v1/messages", data=body, headers=headers, method="POST")
+    req2 = urllib.request.Request(f"{BASE_URL}/providers/codex/v1/messages", data=body, headers=headers, method="POST")
     try:
         with urllib.request.urlopen(req2, timeout=5) as resp:
-            assert False, "Native direct provider routed to bridge should have failed with 400"
+            assert False, "External subscription provider routed to bridge should have failed with 400"
     except urllib.error.HTTPError as e:
         assert e.code == 400, f"Expected 400, got {e.code}"
         

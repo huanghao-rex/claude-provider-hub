@@ -120,6 +120,7 @@ def build_export_spec(
     model_override: Optional[str] = None,
     task_id: Optional[str] = None,
     reveal_secrets: bool = False,
+    direct_anthropic: bool = False,
     port: int = DEFAULT_BRIDGE_PORT,
     registry_path: Path = DEFAULT_REGISTRY,
     home_dir: Optional[Path] = None,
@@ -148,10 +149,12 @@ def build_export_spec(
     effective_model = explicit_model or saved_model or default_model
 
     secret_val, secret_source = _resolve_secret(provider, home_dir=home, environ=env_src)
-    requires_bridge = proto in ("local-process", "openai-chat")
+    use_direct = bool(direct_anthropic or env_src.get("CLHUB_DIRECT_ANTHROPIC") == "1")
+    requires_bridge = proto in ("local-process", "openai-chat") or (proto == "anthropic" and not use_direct)
 
     if proto == "local-process":
         anthropic_base_url = f"http://127.0.0.1:{port}"
+        openai_base_url = f"http://127.0.0.1:{port}/v1"
         sonnet_model = env_src.get("CLHUB_AGY_SONNET_MODEL") or "gemini-4-carbon-medium"
         opus_model = env_src.get("CLHUB_AGY_OPUS_MODEL") or "gemini-4-hydrogen-high"
         fast_model = env_src.get("CLHUB_AGY_FAST_MODEL") or "gemini-3.8-flash-high"
@@ -159,12 +162,15 @@ def build_export_spec(
         subagent_model = env_src.get("CLHUB_SUBAGENT_MODEL") or fast_model
     elif proto == "openai-chat":
         anthropic_base_url = f"http://127.0.0.1:{port}/providers/{pid}"
+        openai_base_url = f"http://127.0.0.1:{port}/providers/{pid}/v1"
         opus_model = sonnet_model = haiku_model = subagent_model = effective_model
     elif proto == "anthropic":
-        anthropic_base_url = base_url
+        anthropic_base_url = base_url if use_direct else f"http://127.0.0.1:{port}/providers/{pid}"
+        openai_base_url = f"http://127.0.0.1:{port}/providers/{pid}/v1"
         opus_model = sonnet_model = haiku_model = subagent_model = effective_model
     elif pid == "codex" and auth == "subscription":
         anthropic_base_url = base_url
+        openai_base_url = base_url
         opus_model = sonnet_model = haiku_model = subagent_model = effective_model
     else:
         raise ValueError(f"Unsupported protocol '{proto}' for provider '{pid}'")
@@ -240,6 +246,7 @@ def build_export_spec(
         "auth": auth,
         "requires_bridge": requires_bridge,
         "bridge_port": port if requires_bridge else None,
+        "openai_base_url": openai_base_url,
         "ready": ready,
         "secrets_revealed": bool(reveal_secrets),
         "secret_source": secret_source,
@@ -330,6 +337,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Include real API key / local bridge token instead of redacted placeholder",
     )
+    parser.add_argument(
+        "--direct",
+        action="store_true",
+        help="Bypass local bridge for native Anthropic providers (same as CLHUB_DIRECT_ANTHROPIC=1)",
+    )
     parser.add_argument("--json", action="store_true", dest="force_json", help="Emit machine-readable JSON")
     return parser
 
@@ -343,6 +355,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             model_override=args.model,
             task_id=args.task_id,
             reveal_secrets=args.reveal_secrets,
+            direct_anthropic=args.direct,
             port=args.port,
         )
     except ValueError as err:

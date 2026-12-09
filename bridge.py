@@ -69,6 +69,16 @@ from clhub_bridge.upstream import (
     UpstreamRetryStats,
     open_upstream_with_retry,
 )
+from clhub_bridge.ingress import (
+    AnthropicToOpenAIChatSSETranslator,
+    AnthropicToOpenAIResponsesSSETranslator,
+    anthropic_to_openai_chat_response,
+    anthropic_to_openai_responses_response,
+    normalize_model_name,
+    openai_chat_to_anthropic,
+    openai_responses_to_anthropic,
+    parse_ingress_route,
+)
 
 SESSION_USAGE_LRU = SessionUsageLRU(max_size=100)
 TELEMETRY = UsageTelemetry()
@@ -1705,18 +1715,85 @@ class ClagyHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, socket.error):
             self.close_connection = True
 
-    def send_chunk(self, data: bytes):
+    def _raw_send_chunk(self, data: bytes):
+        if not data:
+            return
         length = hex(len(data))[2:].encode('ascii')
         self.wfile.write(length + b'\r\n' + data + b'\r\n')
         self.wfile.flush()
 
+    def _feed_ingress_raw_sse(self, raw_bytes: bytes):
+        buf = getattr(self, "_ingress_sse_buf", "") + raw_bytes.decode("utf-8", errors="ignore")
+        lines = buf.split("\n")
+        self._ingress_sse_buf = lines.pop()
+        cur_event = getattr(self, "_ingress_sse_event", "")
+        translator = getattr(self, "_ingress_translator", None)
+        for line in lines:
+            stripped = line.strip()
+            if not stripped:
+                cur_event = ""
+                continue
+            if stripped.startswith("event:"):
+                cur_event = stripped[6:].strip()
+            elif stripped.startswith("data:"):
+                data_str = stripped[5:].strip()
+                if not data_str or data_str == "[DONE]":
+                    continue
+                try:
+                    parsed = json.loads(data_str)
+                except Exception:
+                    continue
+                if translator is not None and isinstance(parsed, dict):
+                    for out_chunk in translator.feed_event(cur_event, parsed):
+                        self._raw_send_chunk(out_chunk)
+        self._ingress_sse_event = cur_event
+
+    def _format_ingress_json_body(self, body, model=None) -> bytes:
+        mode = getattr(self, "_ingress_mode", "anthropic_messages")
+        if mode == "anthropic_messages":
+            if isinstance(body, (bytes, bytearray)):
+                return bytes(body)
+            return json.dumps(body).encode("utf-8")
+        if isinstance(body, (bytes, bytearray)):
+            try:
+                parsed = json.loads(body.decode("utf-8", errors="ignore"))
+            except Exception:
+                return bytes(body)
+        else:
+            parsed = body
+        if not isinstance(parsed, dict):
+            return json.dumps(parsed).encode("utf-8")
+        eff_model = model or getattr(self, "_ingress_model", None) or parsed.get("model")
+        if mode == "openai_chat":
+            return json.dumps(anthropic_to_openai_chat_response(parsed, model=eff_model)).encode("utf-8")
+        if mode == "openai_responses":
+            return json.dumps(anthropic_to_openai_responses_response(parsed, model=eff_model)).encode("utf-8")
+        return json.dumps(parsed).encode("utf-8")
+
+    def send_chunk(self, data: bytes):
+        if getattr(self, "_ingress_mode", "anthropic_messages") != "anthropic_messages":
+            self._feed_ingress_raw_sse(data)
+            return
+        self._raw_send_chunk(data)
+
     def end_chunks(self):
+        translator = getattr(self, "_ingress_translator", None)
+        if getattr(self, "_ingress_mode", "anthropic_messages") != "anthropic_messages" and translator is not None:
+            if getattr(self, "_ingress_sse_buf", ""):
+                self._feed_ingress_raw_sse(b"\n")
+            for out_chunk in translator.finish():
+                self._raw_send_chunk(out_chunk)
         self.wfile.write(b'0\r\n\r\n')
         self.wfile.flush()
 
     def send_sse_event(self, event: str, data: dict):
+        translator = getattr(self, "_ingress_translator", None)
+        if getattr(self, "_ingress_mode", "anthropic_messages") != "anthropic_messages" and translator is not None:
+            for out_chunk in translator.feed_event(event, data):
+                self._raw_send_chunk(out_chunk)
+            return
         line = f"event: {event}\ndata: {json.dumps(data)}\n\n".encode('utf-8')
-        self.send_chunk(line)
+        self._raw_send_chunk(line)
 
     def extract_provider_id(self):
         clean_path = self.path.split('?')[0]
@@ -1785,6 +1862,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 "telemetry": TELEMETRY.snapshot(),
                 "upstream_retry": UPSTREAM_RETRY_STATS.snapshot(),
                 "breakers": get_circuit_breaker().snapshot(),
+                "ingress_endpoints": ["/v1/messages", "/v1/chat/completions", "/v1/responses"],
                 "supported_providers": providers
             }).encode())
             return
@@ -1815,10 +1893,16 @@ class ClagyHandler(BaseHTTPRequestHandler):
         if not self.check_security():
             return
 
-        clean_path = self.path.split('?')[0]
-        
+        self._ingress_mode = "anthropic_messages"
+        self._ingress_translator = None
+        self._ingress_sse_buf = ""
+        self._ingress_sse_event = ""
+        self._ingress_model = None
+
+        route_provider, endpoint_kind = parse_ingress_route(self.path)
+
         # Token count endpoint
-        if clean_path.endswith('/count_tokens'):
+        if endpoint_kind == "count_tokens":
             length = int(self.headers.get('Content-Length', 0))
             body = self.rfile.read(length)
             est_tokens = max(1, length // 4)
@@ -1829,7 +1913,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
             self.wfile.write(json.dumps({"input_tokens": est_tokens}).encode())
             return
 
-        if not clean_path.endswith('/messages'):
+        if endpoint_kind not in ("anthropic_messages", "openai_chat", "openai_responses"):
             self.send_error_json(404, "not_found_error", "Endpoint not found.")
             return
 
@@ -1838,7 +1922,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
         token = auth_header.replace("Bearer ", "").strip()
         bridge_token = get_or_create_bridge_token()
 
-        provider_id = self.extract_provider_id()
+        provider_id = route_provider or self.extract_provider_id()
         provider = get_provider(provider_id)
 
         # Provider existence check
@@ -1848,20 +1932,23 @@ class ClagyHandler(BaseHTTPRequestHandler):
 
         protocol = provider.get("protocol") if provider else "local-process"
 
-        # Routing check: Fail closed if client routes native Anthropic / Codex through local bridge
-        if protocol not in ("local-process", "openai-chat"):
-            self.send_error_json(400, "invalid_request_error", 
-                f"Provider '{provider_id}' uses protocol '{protocol}', which connects directly via native HTTPS or external subscription. Do not route through the local bridge daemon.")
+        # Routing check: External subscription bridges (e.g. codex/clcd) stay out-of-band
+        if protocol not in ("local-process", "openai-chat", "anthropic"):
+            self.send_error_json(400, "invalid_request_error",
+                f"Provider '{provider_id}' uses protocol '{protocol}', which runs via an external subscription bridge. Do not route through the local bridge daemon.")
             return
 
         # Validate authorization token
         is_authed = False
         if token == bridge_token:
             is_authed = True
-        elif provider and protocol == "openai-chat":
-            provider_key = get_provider_key(provider, auth_header)
-            if token and token == provider_key:
+        elif provider and protocol in ("openai-chat", "anthropic"):
+            if provider.get("auth") == "local" and token in (bridge_token, "ollama-local-key", "clhub-local-auth"):
                 is_authed = True
+            else:
+                provider_key = get_provider_key(provider, auth_header)
+                if token and token == provider_key:
+                    is_authed = True
 
         if not is_authed:
             self.send_error_json(401, "authentication_error", "Unauthorized: Valid local bridge session token or provider API key required.")
@@ -1876,6 +1963,21 @@ class ClagyHandler(BaseHTTPRequestHandler):
             self.send_error_json(400, "invalid_request_error", f"Malformed JSON: {e}")
             return
 
+        if endpoint_kind == "openai_chat":
+            self._ingress_mode = "openai_chat"
+            self._ingress_model = normalize_model_name(req_data.get("model")) or (provider.get("default_model") if provider else DEFAULT_MODEL)
+            self._ingress_translator = AnthropicToOpenAIChatSSETranslator(self._ingress_model)
+            req_data = openai_chat_to_anthropic(req_data)
+            if not req_data.get("model"):
+                req_data["model"] = self._ingress_model
+        elif endpoint_kind == "openai_responses":
+            self._ingress_mode = "openai_responses"
+            self._ingress_model = normalize_model_name(req_data.get("model")) or (provider.get("default_model") if provider else DEFAULT_MODEL)
+            self._ingress_translator = AnthropicToOpenAIResponsesSSETranslator(self._ingress_model)
+            req_data = openai_responses_to_anthropic(req_data)
+            if not req_data.get("model"):
+                req_data["model"] = self._ingress_model
+
         server = getattr(self, "server", None)
         has_counter = hasattr(server, "begin_request") and hasattr(server, "end_request")
         if has_counter:
@@ -1883,6 +1985,8 @@ class ClagyHandler(BaseHTTPRequestHandler):
         try:
             if protocol == "openai-chat":
                 self.handle_openai_chat(provider, req_data)
+            elif protocol == "anthropic":
+                self.handle_anthropic_proxy(provider, req_data, fallback=False)
             else:
                 self.handle_agy(req_data)
         finally:
@@ -1911,7 +2015,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
             self.send_error_json(401, "authentication_error", message)
             return
 
-        target_model = req_data.get("model") or provider.get("default_model")
+        target_model = normalize_model_name(req_data.get("model")) or provider.get("default_model")
         provider_models = provider.get("models", [])
         if (
             target_model.startswith("claude-")
@@ -2042,7 +2146,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
             if cross_provider:
                 self.send_header('x-clhub-routed-provider', pid)
             self.end_headers()
-            self.wfile.write(json.dumps(resp_body).encode())
+            self.wfile.write(self._format_ingress_json_body(resp_body, model=target_model))
 
     def _build_providers_map(self, extra_ids=()):
         pmap = {}
@@ -2104,8 +2208,18 @@ class ClagyHandler(BaseHTTPRequestHandler):
             self.send_error_json(401, "authentication_error", message, should_retry=False)
             return
 
+        breaker = get_circuit_breaker()
+        if not fallback and not is_fallback_chain:
+            allowed, rem, b_reason = breaker.try_acquire_probe(pid)
+            if not allowed:
+                msg = f"Provider '{pid}' circuit breaker is OPEN ({b_reason or 'cooldown'}, {rem}s remaining). Run 'clhub bridge breaker reset {pid}' after recovery."
+                if raise_prestream:
+                    raise PrestreamFailure(503, "api_error", msg, retry_after=rem, should_retry=False)
+                self.send_error_json(503, "api_error", msg, retry_after=rem, should_retry=False)
+                return
+
         payload = dict(req_data)
-        target_model = payload.get("model") or provider.get("default_model")
+        target_model = normalize_model_name(payload.get("model")) or provider.get("default_model")
         provider_models = provider.get("models", [])
         if target_model.startswith(("claude-", "gemini-")) or (provider_models and target_model not in provider_models):
             target_model = provider.get("default_model")
@@ -2254,7 +2368,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
                     self.send_header("x-clhub-routed-provider", pid)
                 self.send_header("Connection", "close")
                 self.end_headers()
-                self.wfile.write(raw_body)
+                self.wfile.write(self._format_ingress_json_body(raw_body, model=target_model))
         breaker.record_success(pid)
 
     def dispatch_fallback(self, provider, req_data, *, raise_prestream=False, ollama_num_ctx=None, session_id=None, scenario="default", is_fallback_chain=False):
@@ -2939,7 +3053,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 self.send_header('Content-Type', 'application/json')
                 self.send_header('Connection', 'close')
                 self.end_headers()
-                self.wfile.write(json.dumps(resp_body).encode())
+                self.wfile.write(self._format_ingress_json_body(resp_body, model=requested_model))
                 completed_cleanly = True
             if completed_cleanly:
                 TELEMETRY.record(

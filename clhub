@@ -992,12 +992,21 @@ elif [ "$PROTOCOL" = "local-process" ]; then
   fi
   run_claude "$@"
 elif [ "$PROTOCOL" = "anthropic" ]; then
-  # Native Anthropic-compatible HTTPS endpoints (DeepSeek, z.ai, Kimi, MiniMax, Ollama)
+  # Anthropic-compatible providers (DeepSeek, z.ai, Kimi, MiniMax, Ollama):
+  # Route through local clhub bridge kernel by default for circuit breaker,
+  # bounded pre-stream retry, telemetry, and model-suffix normalization.
+  # Set CLHUB_DIRECT_ANTHROPIC=1 to bypass directly to the upstream endpoint.
   PROFILE_MODEL=$(ensure_profile_default_model "$DEFAULT_MODEL" 2>/dev/null || echo "$DEFAULT_MODEL")
   MODEL="${EXPLICIT_MODEL:-$PROFILE_MODEL}"
   BARE_FALLBACK_MODEL="$MODEL"
-  export ANTHROPIC_BASE_URL="$BASE_URL"
-  export ANTHROPIC_AUTH_TOKEN="${API_KEY:-ollama-local-key}"
+  if [ "${CLHUB_DIRECT_ANTHROPIC:-0}" = "1" ]; then
+    export ANTHROPIC_BASE_URL="$BASE_URL"
+    export ANTHROPIC_AUTH_TOKEN="${API_KEY:-ollama-local-key}"
+  else
+    ensure_bridge
+    export ANTHROPIC_BASE_URL="http://127.0.0.1:$BRIDGE_PORT/providers/$ID"
+    export ANTHROPIC_AUTH_TOKEN="${API_KEY:-${BRIDGE_TOKEN:-clhub-local-auth}}"
+  fi
   export ANTHROPIC_DEFAULT_OPUS_MODEL="$MODEL"
   export ANTHROPIC_DEFAULT_SONNET_MODEL="$MODEL"
   export ANTHROPIC_DEFAULT_HAIKU_MODEL="$MODEL"
