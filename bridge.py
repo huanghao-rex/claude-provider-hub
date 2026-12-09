@@ -81,6 +81,7 @@ from clhub_bridge.ingress import (
     parse_ingress_route,
 )
 from clhub_bridge.ledger import get_ledger
+from clhub_bridge.budget import collect_budget_status, evaluate_budget
 
 SESSION_USAGE_LRU = SessionUsageLRU(max_size=100)
 TELEMETRY = UsageTelemetry()
@@ -1865,6 +1866,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 "upstream_retry": UPSTREAM_RETRY_STATS.snapshot(),
                 "breakers": get_circuit_breaker().snapshot(),
                 "ledger_24h": get_ledger().summary(since_seconds=86400.0).get("totals"),
+                "budget": collect_budget_status(ledger=get_ledger()),
                 "ingress_endpoints": ["/v1/messages", "/v1/chat/completions", "/v1/responses"],
                 "supported_providers": providers
             }).encode())
@@ -1988,6 +1990,75 @@ class ClagyHandler(BaseHTTPRequestHandler):
         if has_counter:
             server.begin_request()
         try:
+            budget_dec = evaluate_budget(provider_id, self._task_id, ledger=get_ledger())
+            if budget_dec.exceeded:
+                if budget_dec.action == "warn":
+                    self.log_message(
+                        "WARN [BUDGET] provider=%s task=%s %s",
+                        provider_id, self._task_id, budget_dec.reason,
+                    )
+                elif budget_dec.action == "downgrade":
+                    downgraded = False
+                    for dp in budget_dec.downgrade_providers:
+                        if dp == "agy":
+                            agy_exists = os.path.exists(AGY_BIN) or bool(shutil.which("agy"))
+                            if agy_exists:
+                                self.log_message(
+                                    "BUDGET_DOWNGRADE from=%s to=agy task=%s (%s)",
+                                    provider_id, self._task_id, budget_dec.reason,
+                                )
+                                self.handle_agy(dict(req_data, model=DEFAULT_MODEL))
+                                downgraded = True
+                                break
+                        else:
+                            dp_prov = get_provider(dp)
+                            if dp_prov and dp_prov.get("auth") == "local" and dp_prov.get("protocol") == "anthropic":
+                                allowed_dp, _, _ = get_circuit_breaker().try_acquire_probe(dp)
+                                if allowed_dp:
+                                    self.log_message(
+                                        "BUDGET_DOWNGRADE from=%s to=%s task=%s (%s)",
+                                        provider_id, dp, self._task_id, budget_dec.reason,
+                                    )
+                                    self.handle_anthropic_proxy(
+                                        dp_prov,
+                                        dict(req_data, model=dp_prov.get("default_model")),
+                                        fallback=True,
+                                        scenario="budget_downgrade",
+                                    )
+                                    downgraded = True
+                                    break
+                    if downgraded:
+                        return
+                    self._record_ledger(
+                        provider_id,
+                        normalize_model_name(req_data.get("model")) or (provider.get("default_model") if provider else ""),
+                        scenario="budget_guard",
+                        status="budget_blocked",
+                        http_status=402,
+                    )
+                    self.send_error_json(
+                        402,
+                        "budget_exceeded",
+                        f"Budget limit reached ({budget_dec.reason}) and no free downgrade target ({','.join(budget_dec.downgrade_providers)}) is available. Run 'clhub budget status'.",
+                        should_retry=False,
+                    )
+                    return
+                else:
+                    self._record_ledger(
+                        provider_id,
+                        normalize_model_name(req_data.get("model")) or (provider.get("default_model") if provider else ""),
+                        scenario="budget_guard",
+                        status="budget_blocked",
+                        http_status=402,
+                    )
+                    self.send_error_json(
+                        402,
+                        "budget_exceeded",
+                        f"Budget limit reached: {budget_dec.reason}. Inspect with 'clhub budget status' or raise cap with 'clhub budget set'.",
+                        should_retry=False,
+                    )
+                    return
+
             if protocol == "openai-chat":
                 self.handle_openai_chat(provider, req_data)
             elif protocol == "anthropic":

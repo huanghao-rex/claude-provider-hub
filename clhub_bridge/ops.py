@@ -86,6 +86,7 @@ def collect_bridge_status(
         "telemetry": health.get("telemetry") if running and isinstance(health, dict) else None,
         "upstream_retry": health.get("upstream_retry") if running and isinstance(health, dict) else None,
         "ledger_24h": health.get("ledger_24h") if running and isinstance(health, dict) else None,
+        "budget": health.get("budget") if running and isinstance(health, dict) else None,
         "breakers": breaker_snap,
     }
 
@@ -167,6 +168,13 @@ def format_bridge_status(status: Dict[str, Any]) -> str:
             lines.append(
                 f"Ledger (24h)    : req={l24.get('requests', 0)} tokens={l24.get('total_tokens', 0)} "
                 f"est_spend=${float(l24.get('cost_usd') or 0.0):.4f} USD"
+            )
+        bud = status.get("budget")
+        if isinstance(bud, dict) and bud.get("active"):
+            d_cap = f"${float(bud['daily_usd']):.2f}/24h" if bud.get("daily_usd") is not None else "unlimited"
+            t_cap = f"${float(bud['default_task_usd']):.2f}/task" if bud.get("default_task_usd") is not None else "unlimited"
+            lines.append(
+                f"Budget Guard    : ACTIVE (daily={d_cap}, task={t_cap}, action={bud.get('action')})"
             )
     else:
         lines.append(f"Daemon          : STOPPED on 127.0.0.1:{port}")
