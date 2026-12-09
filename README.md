@@ -203,6 +203,10 @@ clhub upgrade --clhub-only
 clhub upgrade --from-archive ./clhub-v0.5.1.tar.gz --clhub-only --dry-run
 clhub upgrade --from-archive ./clhub-v0.5.1.tar.gz --sha256 <64-hex-sha256> --clhub-only
 
+# Download from a trusted HTTPS release URL and auto-verify against sibling SHA256SUMS
+clhub upgrade --from-url <https-release-archive-url> --clhub-only --dry-run
+clhub upgrade --from-url <https-release-archive-url> --sha256sums-url <https-sha256sums-url> --clhub-only
+
 # Roll back Claude Code CLI to a prior verified version
 clhub rollback 2.1.287
 ```
@@ -212,6 +216,7 @@ Optional environment variables:
 - `CLHUB_OFFLINE=1`: Skip remote manifest fetches and use cached/local `compatibility.json`.
 - `CLHUB_COMPAT_URL`: Override the compatibility manifest URL (HTTPS or localhost only).
 - `CLHUB_NPM_REGISTRY`: Override the npm registry used by `clhub upgrade` / `clhub rollback` (e.g., `https://registry.npmmirror.com`; HTTPS or localhost only).
+- `CLHUB_ALLOWED_DOWNLOAD_HOSTS`: Comma-separated extra trusted HTTPS hostnames allowed by `clhub upgrade --from-url`.
 
 > **Claude CLI `2.1.337` note**: Upstream Claude CLI `2.1.337` moved the `--permission-mode auto` classifier server-side, so `--permission-mode auto` fails closed over third-party bridges. Use standard interactive prompts or explicit `CLHUB_SKIP_PERMISSIONS=1` for daily use, or run `clhub rollback 2.1.287` if you rely on the client-side auto-mode classifier.
 

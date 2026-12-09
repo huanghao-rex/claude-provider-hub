@@ -848,5 +848,151 @@ class TestArchiveUpgrade(unittest.TestCase):
             self.assertFalse((install_dir / "new_sub" / "file.txt").exists())
 
 
+class TestUrlArchiveUpgrade(TestArchiveUpgrade):
+    def test_validate_download_url_and_parse_sha256sums(self) -> None:
+        safe, host = upgrade.validate_download_url("https://localhost/clhub-v0.5.1.tar.gz")
+        self.assertEqual(host, "localhost")
+        self.assertTrue(safe.startswith("https://"))
+
+        with self.assertRaises(ValueError):
+            upgrade.validate_download_url("https://untrusted.invalid/clhub-v0.5.1.tar.gz")
+
+        with mock.patch.dict(
+            os.environ, {"CLHUB_ALLOWED_DOWNLOAD_HOSTS": "mirror.invalid"}, clear=False
+        ):
+            _, host2 = upgrade.validate_download_url("https://mirror.invalid/clhub-v0.5.1.tar.gz")
+            self.assertEqual(host2, "mirror.invalid")
+
+        sums_text = (
+            "# comment\n"
+            f"{'A' * 64}  ./clhub-v0.5.1.tar.gz\n"
+            f"{'b' * 64} *clhub-v0.5.1.zip\n"
+            "bad-line\n"
+        )
+        parsed = upgrade.parse_sha256sums(sums_text)
+        self.assertEqual(parsed["clhub-v0.5.1.tar.gz"], "a" * 64)
+        self.assertEqual(parsed["clhub-v0.5.1.zip"], "b" * 64)
+
+    def test_from_url_auto_discovers_sibling_sha256sums_and_upgrades(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            install_dir = tmp_path / "clhub-install"
+            self._write_install_dir(install_dir, "0.5.0")
+
+            tar_path = tmp_path / "clhub-v0.5.1.tar.gz"
+            tar_sha = self._build_tar_gz(tar_path, "clhub-v0.5.1", self._package_files("0.5.1"))
+            tar_bytes = tar_path.read_bytes()
+            sums_bytes = f"{tar_sha}  clhub-v0.5.1.tar.gz\n".encode("utf-8")
+
+            archive_url = "https://localhost/releases/v0.5.1/clhub-v0.5.1.tar.gz"
+            sums_url = "https://localhost/releases/v0.5.1/SHA256SUMS"
+
+            def fake_download(url: str, *, max_bytes: int, timeout: float = 30.0) -> bytes:
+                if url == sums_url:
+                    return sums_bytes
+                if url == archive_url:
+                    return tar_bytes
+                raise RuntimeError(f"Unexpected URL: {url}")
+
+            with mock.patch.object(upgrade, "_download_bytes", side_effect=fake_download):
+                ok_dry, msgs_dry, tx_dry = upgrade.upgrade_clhub_from_url(
+                    archive_url, dry_run=True, repo_dir=install_dir
+                )
+                self.assertTrue(ok_dry, msgs_dry)
+                self.assertIsNone(tx_dry)
+                self.assertIn("Auto-resolved expected SHA-256", "\n".join(msgs_dry))
+                self.assertEqual(upgrade.read_local_clhub_version(install_dir), "0.5.0")
+
+                ok, msgs, tx = upgrade.upgrade_clhub_from_url(
+                    archive_url, dry_run=False, repo_dir=install_dir
+                )
+                try:
+                    self.assertTrue(ok, msgs)
+                    self.assertIsNotNone(tx)
+                    self.assertEqual(upgrade.read_local_clhub_version(install_dir), "0.5.1")
+                    self.assertEqual(
+                        (install_dir / ".installed_marker").read_text(encoding="utf-8").strip(),
+                        "installed-0.5.1",
+                    )
+                finally:
+                    if tx:
+                        tx.cleanup()
+
+    def test_from_url_fail_closed_on_missing_or_mismatched_sha256sums(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            install_dir = tmp_path / "clhub-install"
+            self._write_install_dir(install_dir, "0.5.0")
+
+            zip_path = tmp_path / "clhub-v0.5.1.zip"
+            zip_sha = self._build_zip(zip_path, "clhub-v0.5.1", self._package_files("0.5.1"))
+            zip_bytes = zip_path.read_bytes()
+
+            archive_url = "https://localhost/releases/clhub-v0.5.1.zip"
+            custom_sums_url = "https://localhost/checksums/custom.sha256"
+
+            def fake_no_sums(url: str, *, max_bytes: int, timeout: float = 30.0) -> bytes:
+                if url == archive_url:
+                    return zip_bytes
+                raise RuntimeError("404 Not Found")
+
+            with mock.patch.object(upgrade, "_download_bytes", side_effect=fake_no_sums):
+                ok_fail, msgs_fail, _ = upgrade.upgrade_clhub_from_url(archive_url, repo_dir=install_dir)
+                self.assertFalse(ok_fail)
+                self.assertIn("Unable to verify checksum", "\n".join(msgs_fail))
+
+                ok_force, msgs_force, tx_f = upgrade.upgrade_clhub_from_url(
+                    archive_url, force=True, dry_run=True, repo_dir=install_dir
+                )
+                self.assertTrue(ok_force, msgs_force)
+                self.assertIsNone(tx_f)
+
+            def fake_bad_sums(url: str, *, max_bytes: int, timeout: float = 30.0) -> bytes:
+                if url == custom_sums_url:
+                    return f"{'0' * 64}  clhub-v0.5.1.zip\n".encode("utf-8")
+                if url == archive_url:
+                    return zip_bytes
+                raise RuntimeError(f"Unexpected URL: {url}")
+
+            with mock.patch.object(upgrade, "_download_bytes", side_effect=fake_bad_sums):
+                ok_bad, msgs_bad, _ = upgrade.upgrade_clhub_from_url(
+                    archive_url, sha256sums_url=custom_sums_url, force=True, repo_dir=install_dir
+                )
+                self.assertFalse(ok_bad)
+                self.assertIn("SHA-256 mismatch", "\n".join(msgs_bad))
+
+            def fake_good_sums(url: str, *, max_bytes: int, timeout: float = 30.0) -> bytes:
+                if url == custom_sums_url:
+                    return f"{zip_sha}  clhub-v0.5.1.zip\n".encode("utf-8")
+                if url == archive_url:
+                    return zip_bytes
+                raise RuntimeError(f"Unexpected URL: {url}")
+
+            with mock.patch.object(upgrade, "_download_bytes", side_effect=fake_good_sums):
+                ok_good, msgs_good, tx_g = upgrade.upgrade_clhub_from_url(
+                    archive_url, sha256sums_url=custom_sums_url, repo_dir=install_dir
+                )
+                try:
+                    self.assertTrue(ok_good, msgs_good)
+                    self.assertEqual(upgrade.read_local_clhub_version(install_dir), "0.5.1")
+                finally:
+                    if tx_g:
+                        tx_g.cleanup()
+
+    def test_from_url_cli_flag_validation(self) -> None:
+        url = "https://localhost/releases/v0.5.1/clhub-v0.5.1.tar.gz"
+        for argv, expected in (
+            (["upgrade", "--from-url", url, "--from-archive", "a.tar.gz"], "mutually exclusive"),
+            (["upgrade", "--from-url", url, "--claude-only"], "cannot be combined"),
+            (["upgrade", "--from-url", url, "--offline"], "cannot be combined with --offline"),
+            (["upgrade", "--sha256sums-url", url], "requires --from-url"),
+        ):
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = upgrade.main(argv)
+            self.assertEqual(rc, 1, f"Expected exit 1 for {argv}")
+            self.assertIn(expected, err.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

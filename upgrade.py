@@ -97,6 +97,22 @@ ARCHIVE_EXECUTABLE_FILES = {
 }
 ARCHIVE_MAX_FILES = 500
 ARCHIVE_MAX_TOTAL_BYTES = 50 * 1024 * 1024
+ARCHIVE_MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024
+SHA256SUMS_MAX_BYTES = 256 * 1024
+ARCHIVE_SUPPORTED_SUFFIXES = (".tar.gz", ".tgz", ".tar", ".zip")
+DEFAULT_ALLOWED_DOWNLOAD_HOSTS = frozenset(
+    {
+        "www.huanghao.ink",
+        "huanghao.ink",
+        "feed.huanghao.ink",
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "raw.githubusercontent.com",
+        "127.0.0.1",
+        "localhost",
+    }
+)
 
 
 def parse_semver(raw: str) -> tuple[int, int, int, tuple[tuple[int, object], ...]] | None:
@@ -1105,6 +1121,185 @@ def upgrade_clhub_from_archive(
     return True, messages, tx
 
 
+def get_allowed_download_hosts() -> set[str]:
+    hosts = set(DEFAULT_ALLOWED_DOWNLOAD_HOSTS)
+    extra = os.environ.get("CLHUB_ALLOWED_DOWNLOAD_HOSTS", "").strip()
+    if extra:
+        for item in extra.split(","):
+            cleaned = item.strip().lower()
+            if cleaned:
+                hosts.add(cleaned)
+    return hosts
+
+
+def validate_download_url(url: str) -> tuple[str, str]:
+    safe_url = validate_manifest_url(url.strip())
+    parsed = urllib.parse.urlparse(safe_url)
+    host = (parsed.hostname or "").lower()
+    allowed = get_allowed_download_hosts()
+    if host not in allowed:
+        raise ValueError(
+            f"Refusing untrusted download host {host!r}. "
+            "Add to CLHUB_ALLOWED_DOWNLOAD_HOSTS only if you trust this mirror."
+        )
+    return safe_url, host
+
+
+def _archive_filename_from_url(url: str) -> str:
+    parsed = urllib.parse.urlparse(url)
+    name = Path(urllib.parse.unquote(parsed.path)).name
+    if not name or name in (".", "..") or "/" in name or "\\" in name:
+        raise ValueError(f"Unable to determine archive filename from URL: {url!r}")
+    if not name.lower().endswith(ARCHIVE_SUPPORTED_SUFFIXES):
+        raise ValueError(
+            f"Unsupported archive filename {name!r} in URL (expected .tar.gz, .tgz, .tar, or .zip)"
+        )
+    return name
+
+
+def _derive_sibling_sha256sums_url(archive_url: str) -> str:
+    parsed = urllib.parse.urlparse(archive_url)
+    parent_path = parsed.path.rsplit("/", 1)[0] if "/" in parsed.path else ""
+    sums_path = f"{parent_path}/SHA256SUMS"
+    return urllib.parse.urlunparse((parsed.scheme, parsed.netloc, sums_path, "", "", ""))
+
+
+def parse_sha256sums(text: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        digest, raw_name = parts[0].strip(), parts[1].strip()
+        if not SHA256_RE.match(digest):
+            continue
+        clean_name = raw_name.lstrip("*")
+        if clean_name.startswith("./"):
+            clean_name = clean_name[2:]
+        fname = Path(clean_name).name
+        if fname:
+            out[fname] = digest.lower()
+    return out
+
+
+class _SafeDownloadRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        validate_download_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _download_bytes(url: str, *, max_bytes: int, timeout: float = 30.0) -> bytes:
+    safe_url, _ = validate_download_url(url)
+    headers = {"User-Agent": f"clhub/{read_local_clhub_version()}"}
+    req = urllib.request.Request(safe_url, headers=headers)
+    opener = urllib.request.build_opener(_SafeDownloadRedirectHandler())
+    chunks: list[bytes] = []
+    total = 0
+    with opener.open(req, timeout=timeout) as resp:
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"Download from {safe_url} exceeded limit ({max_bytes} bytes)")
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def upgrade_clhub_from_url(
+    archive_url: str,
+    *,
+    expected_sha256: str | None = None,
+    sha256sums_url: str | None = None,
+    dry_run: bool = False,
+    force: bool = False,
+    repo_dir: Path = REPO_DIR,
+    run_install: bool = True,
+    timeout: float = 30.0,
+) -> tuple[bool, list[str], _ArchiveApplyTransaction | None]:
+    messages: list[str] = []
+    try:
+        safe_archive_url, _ = validate_download_url(archive_url)
+        archive_name = _archive_filename_from_url(safe_archive_url)
+    except Exception as err:
+        messages.append(f"Invalid --from-url: {err}")
+        return False, messages, None
+
+    resolved_sha256: str | None = None
+    if expected_sha256 is not None:
+        clean_exp = expected_sha256.strip()
+        if not SHA256_RE.match(clean_exp):
+            messages.append(f"Invalid --sha256 value (expected 64 hex chars): {expected_sha256!r}")
+            return False, messages, None
+        resolved_sha256 = clean_exp.lower()
+
+    if sha256sums_url is not None:
+        try:
+            safe_sums_url, _ = validate_download_url(sha256sums_url)
+            sums_raw = _download_bytes(safe_sums_url, max_bytes=SHA256SUMS_MAX_BYTES, timeout=timeout)
+            sums_map = parse_sha256sums(sums_raw.decode("utf-8", errors="replace"))
+        except Exception as err:
+            messages.append(f"Failed to fetch SHA256SUMS from {sha256sums_url}: {err}")
+            return False, messages, None
+        sums_digest = sums_map.get(archive_name)
+        if not sums_digest:
+            messages.append(f"SHA256SUMS at {safe_sums_url} does not contain an entry for {archive_name}")
+            return False, messages, None
+        if resolved_sha256 is not None and resolved_sha256 != sums_digest:
+            messages.append(
+                f"--sha256 ({resolved_sha256}) disagrees with SHA256SUMS entry ({sums_digest}) for {archive_name}"
+            )
+            return False, messages, None
+        resolved_sha256 = sums_digest
+        messages.append(f"Resolved expected SHA-256 for {archive_name} from {safe_sums_url}")
+    elif resolved_sha256 is None:
+        sibling_sums_url = _derive_sibling_sha256sums_url(safe_archive_url)
+        try:
+            sums_raw = _download_bytes(sibling_sums_url, max_bytes=SHA256SUMS_MAX_BYTES, timeout=min(timeout, 15.0))
+            sums_map = parse_sha256sums(sums_raw.decode("utf-8", errors="replace"))
+            sums_digest = sums_map.get(archive_name)
+        except Exception:
+            sums_digest = None
+        if sums_digest:
+            resolved_sha256 = sums_digest
+            messages.append(f"Auto-resolved expected SHA-256 for {archive_name} from {sibling_sums_url}")
+        elif not force:
+            messages.append(
+                f"Unable to verify checksum for {archive_name}: no SHA256SUMS entry found at {sibling_sums_url} "
+                "and no --sha256 provided. Pass --sha256 <hex>, --sha256sums-url <url>, or --force to skip checksum."
+            )
+            return False, messages, None
+        else:
+            messages.append(
+                f"Warning: proceeding without checksum verification (--force; no SHA256SUMS found at {sibling_sums_url})."
+            )
+
+    try:
+        archive_bytes = _download_bytes(safe_archive_url, max_bytes=ARCHIVE_MAX_DOWNLOAD_BYTES, timeout=timeout)
+    except Exception as err:
+        messages.append(f"Failed to download archive from {safe_archive_url}: {err}")
+        return False, messages, None
+    messages.append(f"Downloaded {archive_name} ({len(archive_bytes)} bytes) from {safe_archive_url}")
+
+    with tempfile.TemporaryDirectory(prefix="clhub-url-dl-") as dl_dir:
+        local_archive = Path(dl_dir) / archive_name
+        local_archive.write_bytes(archive_bytes)
+        ok, arc_msgs, tx = upgrade_clhub_from_archive(
+            local_archive,
+            expected_sha256=resolved_sha256,
+            dry_run=dry_run,
+            force=force,
+            repo_dir=repo_dir,
+            run_install=run_install,
+        )
+        messages.extend(arc_msgs)
+        return ok, messages, tx
+
+
 def _upgrade_clhub_repo(manifest: dict, dry_run: bool, repo_dir: Path = REPO_DIR) -> tuple[bool, list[str]]:
     messages: list[str] = []
     git_dir = repo_dir / ".git"
@@ -1242,15 +1437,26 @@ def _create_pre_upgrade_snapshot(
 
 def cmd_upgrade(args: argparse.Namespace) -> int:
     from_archive = getattr(args, "from_archive", None)
+    from_url = getattr(args, "from_url", None)
     expected_sha256 = getattr(args, "sha256", None)
+    sha256sums_url = getattr(args, "sha256sums_url", None)
     if args.clhub_only and args.claude_only:
         print("clhub upgrade error: --clhub-only and --claude-only are mutually exclusive.", file=sys.stderr)
         return 1
-    if from_archive and args.claude_only:
-        print("clhub upgrade error: --from-archive cannot be combined with --claude-only.", file=sys.stderr)
+    if from_archive and from_url:
+        print("clhub upgrade error: --from-archive and --from-url are mutually exclusive.", file=sys.stderr)
         return 1
-    if expected_sha256 and not from_archive:
-        print("clhub upgrade error: --sha256 requires --from-archive.", file=sys.stderr)
+    if (from_archive or from_url) and args.claude_only:
+        print("clhub upgrade error: --from-archive/--from-url cannot be combined with --claude-only.", file=sys.stderr)
+        return 1
+    if from_url and args.offline:
+        print("clhub upgrade error: --from-url cannot be combined with --offline.", file=sys.stderr)
+        return 1
+    if expected_sha256 and not (from_archive or from_url):
+        print("clhub upgrade error: --sha256 requires --from-archive or --from-url.", file=sys.stderr)
+        return 1
+    if sha256sums_url and not from_url:
+        print("clhub upgrade error: --sha256sums-url requires --from-url.", file=sys.stderr)
         return 1
 
     manifest, source, fetch_error = load_manifest(
@@ -1279,6 +1485,15 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
                 ok_repo, repo_msgs, archive_tx = upgrade_clhub_from_archive(
                     from_archive,
                     expected_sha256=expected_sha256,
+                    dry_run=args.dry_run,
+                    force=args.force,
+                    repo_dir=REPO_DIR,
+                )
+            elif from_url:
+                ok_repo, repo_msgs, archive_tx = upgrade_clhub_from_url(
+                    from_url,
+                    expected_sha256=expected_sha256,
+                    sha256sums_url=sha256sums_url,
                     dry_run=args.dry_run,
                     force=args.force,
                     repo_dir=REPO_DIR,
@@ -1421,7 +1636,9 @@ def cmd_rollback(args: argparse.Namespace) -> int:
         clhub_only=False,
         claude_only=True,
         from_archive=None,
+        from_url=None,
         sha256=None,
+        sha256sums_url=None,
         version=args.version,
         force=args.force,
         no_verify=args.no_verify,
@@ -2136,8 +2353,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Upgrade clhub in place from a local release archive (.tar.gz/.tgz/.zip)",
     )
     p_upgrade.add_argument(
+        "--from-url",
+        help="Download a release archive from a trusted HTTPS URL and upgrade clhub in place",
+    )
+    p_upgrade.add_argument(
         "--sha256",
-        help="Expected SHA-256 hex digest for --from-archive verification",
+        help="Expected SHA-256 hex digest for --from-archive or --from-url verification",
+    )
+    p_upgrade.add_argument(
+        "--sha256sums-url",
+        help="Explicit SHA256SUMS URL for --from-url verification (defaults to sibling SHA256SUMS)",
     )
     p_upgrade.add_argument("--version", help="Explicit Claude Code CLI version to install")
     p_upgrade.add_argument("--force", action="store_true", help="Reinstall even if already at target or blocked")
