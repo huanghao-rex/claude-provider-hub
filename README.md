@@ -14,21 +14,21 @@
 Instead of being restricted to Anthropic's credit card billing, `clhub` allows you to channel Claude Code requests through whatever AI engine or subscription you already own:
 1. **Google Antigravity (`agy` / `clagy`)**: Bridges directly to the official local `agy` binary via standard process stdio (avoids reverse-engineered private endpoints and OAuth token extraction). *(See compliance notice below).*
 2. **OpenAI Codex / ChatGPT (`clcd`)**: Reuses your ChatGPT Team/Pro subscription quota via independent local CLI bridge.
-3. **Native Anthropic Providers (`clds`, `clza`, `clki`, `clmm`, `clol`)**: Direct HTTPS routing to providers natively supporting Anthropic Messages format.
-4. **OpenAI Chat Protocol Adapter (`clqw`, `clgr`, `clmi`)**: Local high-performance streaming adapter translating Anthropic SSE events to standard OpenAI `/chat/completions` chunks.
+3. **Native Anthropic Providers (`clds`, `clza`, `clki`, `clmm`, `clol`)**: Routed through the local `clhub` kernel by default for circuit breaking, bounded pre-stream retry, `[1m]`/`[200k]` model suffix stripping, task/worktree ledger accounting, and USD budget guardrails (set `CLHUB_DIRECT_ANTHROPIC=1` or `--direct` to bypass).
+4. **OpenAI Chat Protocol Adapter (`clqw`, `clgr`, `clmi`, `clge`)**: Local streaming adapter translating between Anthropic Messages, OpenAI `/v1/chat/completions`, and OpenAI `/v1/responses`.
 
 ### Architecture
 
 ```mermaid
 flowchart TD
-    CC["Claude Code CLI\n(`claude`)"]
+    Clients["Clients & Orchestrators\n(Claude Code, Codex CLI, OpenCode, Multica, Orca)"]
 
-    CC -->|"clds / clza / clki / clmm / clol\n(Native Anthropic HTTPS)"| Direct["Direct Native Endpoints\n(DeepSeek, Zhipu, Kimi, MiniMax, Ollama)"]
-    CC -->|"clcd\n(Subscription)"| Codex["Independent Codex / ChatGPT Subscription Bridge"]
-    CC -->|"clhub / clagy / clqw / clgr / clmi\n(Local Bridge 127.0.0.1:58488)"| Bridge["Local clhub Bridge Daemon\n(bridge.py)"]
+    Clients -->|"/v1/messages · /v1/chat/completions · /v1/responses\n(Local Kernel 127.0.0.1:58488)"| Bridge["Local clhub Bridge Kernel\n(Ingress + Ledger + Budget Guard + Breaker)"]
+    Clients -->|"clcd\n(Subscription)"| Codex["Independent Codex / ChatGPT Subscription Bridge"]
 
     Bridge -->|"Process stdio\n(stream-json)"| AGY["Official agy Binary\n(`~/.local/bin/agy`)"]
-    Bridge -->|"SSE Translation\n(/chat/completions)"| OpenAIStyle["OpenAI-Compatible APIs\n(Qwen, Grok, Xiaomi MiMo)"]
+    Bridge -->|"Anthropic Proxy\n(/v1/messages)"| AnthNative["Native Anthropic APIs\n(DeepSeek, Zhipu, Kimi, MiniMax, Ollama)"]
+    Bridge -->|"SSE Translation\n(/chat/completions)"| OpenAIStyle["OpenAI-Compatible APIs\n(Qwen, Grok, Xiaomi MiMo, Gemini)"]
 ```
 
 ---
@@ -200,8 +200,8 @@ clhub upgrade --claude-only
 clhub upgrade --clhub-only
 
 # In-place upgrade for non-git / archive installations (optional SHA-256 verification)
-clhub upgrade --from-archive ./clhub-v0.5.3.tar.gz --clhub-only --dry-run
-clhub upgrade --from-archive ./clhub-v0.5.3.tar.gz --sha256 <64-hex-sha256> --clhub-only
+clhub upgrade --from-archive ./clhub-v0.6.0.tar.gz --clhub-only --dry-run
+clhub upgrade --from-archive ./clhub-v0.6.0.tar.gz --sha256 <64-hex-sha256> --clhub-only
 
 # Download from a trusted HTTPS release URL and auto-verify against sibling SHA256SUMS
 clhub upgrade --from-url <https-release-archive-url> --clhub-only --dry-run
@@ -290,6 +290,53 @@ Optional upstream retry environment variables (pre-stream only, never retries af
 - `CLHUB_UPSTREAM_MAX_RETRIES`: Bounded retries for transient `429`/`408`/`500`/`502`/`503`/`504`/`529` or network errors on direct requests (default: `2`).
 - `CLHUB_UPSTREAM_FALLBACK_RETRIES`: Retries inside cross-provider fallback hops (default: `0` for fast failover).
 - `CLHUB_UPSTREAM_RETRY_BASE_SEC` / `CLHUB_UPSTREAM_RETRY_MAX_WAIT_SEC`: Exponential backoff base and cap in seconds (defaults: `0.5` / `5.0`; `Retry-After` headers longer than the cap fail fast and propagate to the circuit breaker).
+
+### 6. Multi-Protocol Ingress & Zero-Modification Export (`clhub export`)
+
+`clhub bridge` exposes three OpenAI/Anthropic ingress protocols on `127.0.0.1:58488` (`/v1/messages`, `/v1/chat/completions`, `/v1/responses`), with optional `/providers/<pid>/tasks/<tid>/wt/<worktree>` path attribution. Use `clhub export` to generate ready-to-paste configs for external orchestrators and coding CLIs without modifying them:
+
+```bash
+# Multica (Execution settings env vars; add --reveal-secrets when pasting live token)
+clhub export agy --target multica --task-id DEMO-1
+clhub export qwen --target multica --task-id DEMO-2 --reveal-secrets
+
+# Orca (Custom CLI Agent or native Claude Code worktree env injection)
+clhub export deepseek --target orca
+
+# Codex CLI (/v1/responses one-liner + ~/.codex/config.toml profile, uses local bridge_token)
+clhub export deepseek --target codex --task-id CODEX-1 --worktree clhub@main
+
+# OpenCode (opencode.json with {env:CLHUB_BRIDGE_TOKEN} so secrets stay out of git)
+clhub export agy --target opencode --task-id OC-1 --worktree clhub@main
+
+# Shell env injection for any worktree
+eval "$(clhub export agy --target env --reveal-secrets)" && claude
+```
+
+### 7. Task & Worktree Usage/Cost Ledger (`clhub ledger`)
+
+Every request routed through `clhub bridge` is recorded to a local SQLite WAL ledger (`~/.claude-agy/ledger.sqlite3`, mode `0600`) with token breakdown, estimated USD spend (customizable via `~/.config/clhub/pricing.json`), task ID, and git worktree (`repo@branch` auto-detected by `clhub`):
+
+```bash
+clhub ledger summary
+clhub ledger tasks
+clhub ledger worktrees
+clhub ledger tail --limit 20
+clhub ledger export --format csv
+clhub ledger prune --older-than 30d
+```
+
+### 8. Active USD Budget Guardrails (`clhub budget`)
+
+Set rolling 24h daily caps, default per-task caps, or per-task overrides in `~/.config/clhub/budgets.json` (`0600`). Zero-cost providers (`agy`, `ollama`, `codex`) are permanently exempt; paid API requests exceeding a cap either automatically downgrade to `agy,ollama` (`--action downgrade`, default), fail closed with HTTP `402 Payment Required` (`--action block`), or log a warning (`--action warn`):
+
+```bash
+clhub budget status
+clhub budget set --daily 5.0 --default-task 1.0 --action downgrade
+clhub budget set --task DEMO-1 --limit 0.25 --action block
+clhub budget check --provider deepseek --task DEMO-1
+clhub budget clear --task DEMO-1
+```
 
 ---
 
