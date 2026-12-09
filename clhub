@@ -262,6 +262,7 @@ print("  <alias> [claude args...]                      # Run directly via alias 
 print("  clhub list [--json]                           # List providers and key status")
 print("  clhub doctor [--json] [--offline] [--refresh] # Unified health & config diagnostics")
 print("  clhub bridge <status|breaker|start|stop|restart> # Inspect bridge, telemetry & circuit breakers")
+print("  clhub ledger [summary|tasks|worktrees|tail|export|prune] # Task & worktree usage/cost ledger")
 print("  clhub export <provider> [--target multica|orca|env|json] # Zero-mod config for Multica/Orca")
 print("  clhub key set <provider>                      # Configure API key for provider")
 print("  clhub check <provider> [--dry-run] [--json]   # Probe or inspect provider configuration")
@@ -745,6 +746,10 @@ validate_account_id(sys.argv[1])
           shift
           PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m clhub_bridge.ops "$@"
           exit $? ;;
+        ledger)
+          shift
+          PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m clhub_bridge.ledger "$@"
+          exit $? ;;
         export)
           shift
           PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m clhub_bridge.orchestrator "$@"
@@ -922,8 +927,41 @@ with os.fdopen(fd_lock, "w", encoding="utf-8") as lock:
 EOF
 }
 
+# Auto-detect git worktree/branch for local ledger attribution (zero overhead)
+detect_clhub_worktree() {
+  if [ -n "${CLHUB_WORKTREE:-}" ]; then
+    printf '%s' "$CLHUB_WORKTREE"
+    return 0
+  fi
+  local top branch repo
+  top=$(git rev-parse --show-toplevel 2>/dev/null || true)
+  if [ -n "$top" ]; then
+    repo=$(basename "$top")
+    branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+    if [ -n "$branch" ] && [ "$branch" != "HEAD" ]; then
+      printf '%s@%s' "$repo" "$branch"
+    else
+      printf '%s' "$repo"
+    fi
+  else
+    basename "$PWD"
+  fi
+}
+
 # Optional permission skip flag (explicit opt-in only)
 run_claude() {
+  local wt_tag custom_hdrs
+  wt_tag="$(detect_clhub_worktree)"
+  custom_hdrs="${ANTHROPIC_CUSTOM_HEADERS:-}"
+  if [ -n "${CLHUB_TASK_ID:-}" ] && [[ "$custom_hdrs" != *"X-Clhub-Task-Id:"* ]]; then
+    custom_hdrs="${custom_hdrs:+${custom_hdrs}$'\n'}X-Clhub-Task-Id: ${CLHUB_TASK_ID}"
+  fi
+  if [ -n "$wt_tag" ] && [[ "$custom_hdrs" != *"X-Clhub-Worktree:"* ]]; then
+    custom_hdrs="${custom_hdrs:+${custom_hdrs}$'\n'}X-Clhub-Worktree: ${wt_tag}"
+  fi
+  if [ -n "$custom_hdrs" ]; then
+    export ANTHROPIC_CUSTOM_HEADERS="$custom_hdrs"
+  fi
   # Current Claude --bare deliberately ignores AUTH_TOKEN/keychain auth and settings.json.
   for arg in "$@"; do
     if [ "$arg" = "--bare" ]; then

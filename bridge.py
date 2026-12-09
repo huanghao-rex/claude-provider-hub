@@ -74,11 +74,13 @@ from clhub_bridge.ingress import (
     AnthropicToOpenAIResponsesSSETranslator,
     anthropic_to_openai_chat_response,
     anthropic_to_openai_responses_response,
+    extract_request_context,
     normalize_model_name,
     openai_chat_to_anthropic,
     openai_responses_to_anthropic,
     parse_ingress_route,
 )
+from clhub_bridge.ledger import get_ledger
 
 SESSION_USAGE_LRU = SessionUsageLRU(max_size=100)
 TELEMETRY = UsageTelemetry()
@@ -1862,6 +1864,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 "telemetry": TELEMETRY.snapshot(),
                 "upstream_retry": UPSTREAM_RETRY_STATS.snapshot(),
                 "breakers": get_circuit_breaker().snapshot(),
+                "ledger_24h": get_ledger().summary(since_seconds=86400.0).get("totals"),
                 "ingress_endpoints": ["/v1/messages", "/v1/chat/completions", "/v1/responses"],
                 "supported_providers": providers
             }).encode())
@@ -1898,6 +1901,8 @@ class ClagyHandler(BaseHTTPRequestHandler):
         self._ingress_sse_buf = ""
         self._ingress_sse_event = ""
         self._ingress_model = None
+        self._req_start_mono = time.monotonic()
+        self._task_id, self._worktree = extract_request_context(self.path, self.headers)
 
         route_provider, endpoint_kind = parse_ingress_route(self.path)
 
@@ -2000,6 +2005,39 @@ class ClagyHandler(BaseHTTPRequestHandler):
             "Usage summary: scenario=%s provider=%s model=%s in=%d cache_read=%d cache_create=%d out=%d hit=%.1f%%",
             scenario or "default", provider_id, model or "unknown",
             int(in_tok or 0), int(cache_read or 0), int(cache_create or 0), int(out_tok or 0), hit_pct,
+        )
+
+    def _record_ledger(
+        self,
+        provider_id,
+        model,
+        *,
+        scenario="default",
+        input_tokens=0,
+        cache_read_tokens=0,
+        cache_creation_tokens=0,
+        output_tokens=0,
+        paid_fallback=False,
+        status="ok",
+        http_status=200,
+    ):
+        start_mono = getattr(self, "_req_start_mono", None)
+        latency_ms = int((time.monotonic() - start_mono) * 1000) if start_mono is not None else 0
+        get_ledger().record(
+            provider=provider_id,
+            model=model or "unknown",
+            task_id=getattr(self, "_task_id", "unscoped"),
+            worktree=getattr(self, "_worktree", ""),
+            ingress=getattr(self, "_ingress_mode", "anthropic_messages"),
+            scenario=scenario or "default",
+            input_tokens=input_tokens,
+            cache_read_tokens=cache_read_tokens,
+            cache_creation_tokens=cache_creation_tokens,
+            output_tokens=output_tokens,
+            latency_ms=latency_ms,
+            status=status,
+            paid_fallback=paid_fallback,
+            http_status=http_status,
         )
 
     def handle_openai_chat(self, provider, req_data, raise_prestream=False, cross_provider=False, session_id=None, scenario="default", is_fallback_chain=False):
@@ -2119,6 +2157,14 @@ class ClagyHandler(BaseHTTPRequestHandler):
                     output_tokens=out_tok,
                     paid_fallback=paid_fallback,
                 )
+                self._record_ledger(
+                    pid, target_model,
+                    scenario=scenario,
+                    input_tokens=in_tok or est_in,
+                    cache_read_tokens=cache_read,
+                    output_tokens=out_tok,
+                    paid_fallback=paid_fallback,
+                )
                 self._log_usage_summary(scenario, pid, target_model, in_tok or est_in, cache_read, 0, out_tok)
             breaker.record_success(pid)
         else:
@@ -2133,6 +2179,14 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 SESSION_USAGE_LRU.set(session_id, in_tok)
             TELEMETRY.record(
                 scenario, pid, target_model,
+                input_tokens=in_tok_only,
+                cache_read_tokens=cache_read,
+                output_tokens=out_tok,
+                paid_fallback=paid_fallback,
+            )
+            self._record_ledger(
+                pid, target_model,
+                scenario=scenario,
                 input_tokens=in_tok_only,
                 cache_read_tokens=cache_read,
                 output_tokens=out_tok,
@@ -2213,6 +2267,10 @@ class ClagyHandler(BaseHTTPRequestHandler):
             allowed, rem, b_reason = breaker.try_acquire_probe(pid)
             if not allowed:
                 msg = f"Provider '{pid}' circuit breaker is OPEN ({b_reason or 'cooldown'}, {rem}s remaining). Run 'clhub bridge breaker reset {pid}' after recovery."
+                self._record_ledger(
+                    pid, normalize_model_name(req_data.get("model")) or provider.get("default_model"),
+                    scenario=scenario, status="breaker_open", http_status=503,
+                )
                 if raise_prestream:
                     raise PrestreamFailure(503, "api_error", msg, retry_after=rem, should_retry=False)
                 self.send_error_json(503, "api_error", msg, retry_after=rem, should_retry=False)
@@ -2333,6 +2391,15 @@ class ClagyHandler(BaseHTTPRequestHandler):
                         output_tokens=out_tok,
                         paid_fallback=paid_fallback,
                     )
+                    self._record_ledger(
+                        pid, target_model,
+                        scenario=scenario,
+                        input_tokens=in_tok,
+                        cache_read_tokens=cache_read,
+                        cache_creation_tokens=cache_create,
+                        output_tokens=out_tok,
+                        paid_fallback=paid_fallback,
+                    )
                     self._log_usage_summary(scenario, pid, target_model, in_tok, cache_read, cache_create, out_tok)
             else:
                 raw_body = upstream_resp.read()
@@ -2351,6 +2418,15 @@ class ClagyHandler(BaseHTTPRequestHandler):
                     pass
                 TELEMETRY.record(
                     scenario, pid, target_model,
+                    input_tokens=in_tok,
+                    cache_read_tokens=cache_read,
+                    cache_creation_tokens=cache_create,
+                    output_tokens=out_tok,
+                    paid_fallback=paid_fallback,
+                )
+                self._record_ledger(
+                    pid, target_model,
+                    scenario=scenario,
                     input_tokens=in_tok,
                     cache_read_tokens=cache_read,
                     cache_creation_tokens=cache_create,
@@ -3056,10 +3132,18 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 self.wfile.write(self._format_ingress_json_body(resp_body, model=requested_model))
                 completed_cleanly = True
             if completed_cleanly:
+                agy_in = max(1, len(prompt)//4)
+                agy_out = max(1, total_output_tokens or len(full_text)//4)
                 TELEMETRY.record(
                     scenario, "agy", agy_model,
-                    input_tokens=max(1, len(prompt)//4),
-                    output_tokens=max(1, total_output_tokens or len(full_text)//4),
+                    input_tokens=agy_in,
+                    output_tokens=agy_out,
+                )
+                self._record_ledger(
+                    "agy", agy_model,
+                    scenario=scenario,
+                    input_tokens=agy_in,
+                    output_tokens=agy_out,
                 )
             if completed_cleanly and warm_enabled and warm_session is not None and proc.poll() is None:
                 warm_session.msg_count = len(eff_messages)

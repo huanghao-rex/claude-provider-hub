@@ -85,6 +85,7 @@ def collect_bridge_status(
         "warm_pool": health.get("warm_pool") if running and isinstance(health, dict) else None,
         "telemetry": health.get("telemetry") if running and isinstance(health, dict) else None,
         "upstream_retry": health.get("upstream_retry") if running and isinstance(health, dict) else None,
+        "ledger_24h": health.get("ledger_24h") if running and isinstance(health, dict) else None,
         "breakers": breaker_snap,
     }
 
@@ -161,6 +162,12 @@ def format_bridge_status(status: Dict[str, Any]) -> str:
                     f"cache_read={b.get('cache_read_tokens', 0)} out={b.get('output_tokens', 0)} "
                     f"cache_hit={hit_pct:.1f}%"
                 )
+        l24 = status.get("ledger_24h")
+        if isinstance(l24, dict):
+            lines.append(
+                f"Ledger (24h)    : req={l24.get('requests', 0)} tokens={l24.get('total_tokens', 0)} "
+                f"est_spend=${float(l24.get('cost_usd') or 0.0):.4f} USD"
+            )
     else:
         lines.append(f"Daemon          : STOPPED on 127.0.0.1:{port}")
 

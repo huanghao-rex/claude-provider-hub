@@ -13,8 +13,9 @@ from __future__ import annotations
 import json
 import re
 import time
+import urllib.parse
 import uuid
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple
 
 _MODEL_CONTEXT_SUFFIX_RE = re.compile(r"\[\w+\]$")
 
@@ -26,20 +27,76 @@ def normalize_model_name(model: Optional[str]) -> str:
     return _MODEL_CONTEXT_SUFFIX_RE.sub("", model.strip())
 
 
+def _split_route_segments(path: str) -> Tuple[Optional[str], Optional[str], Optional[str], str]:
+    """Extract optional /providers/<pid>, /tasks/<tid>, /wt/<wt> prefixes from path."""
+    clean = (path or "").split("?", 1)[0].rstrip("/")
+    parts = [p for p in clean.split("/") if p]
+    provider_id: Optional[str] = None
+    task_id: Optional[str] = None
+    worktree: Optional[str] = None
+
+    idx = 0
+    while idx + 1 < len(parts):
+        seg = parts[idx]
+        val = urllib.parse.unquote(parts[idx + 1]).strip()
+        if seg == "providers" and provider_id is None and val:
+            provider_id = val
+            idx += 2
+        elif seg == "tasks" and task_id is None and val:
+            task_id = val
+            idx += 2
+        elif seg in ("wt", "worktrees") and worktree is None and val:
+            worktree = val
+            idx += 2
+        else:
+            break
+
+    rest = "/" + "/".join(parts[idx:]) if idx < len(parts) else ""
+    return provider_id, task_id, worktree, rest
+
+
+def extract_request_context(path: str, headers: Optional[Mapping[str, Any]] = None) -> Tuple[str, str]:
+    """Extract (task_id, worktree) from HTTP headers, URL path prefixes, or query params.
+
+    Precedence: HTTP header > URL path prefix > URL query param > default.
+    """
+    _, path_task, path_wt, _ = _split_route_segments(path)
+
+    query_task: Optional[str] = None
+    query_wt: Optional[str] = None
+    if "?" in (path or ""):
+        qs = urllib.parse.parse_qs(path.split("?", 1)[1], keep_blank_values=False)
+        if qs.get("task_id"):
+            query_task = qs["task_id"][0].strip()
+        if qs.get("worktree"):
+            query_wt = qs["worktree"][0].strip()
+
+    hdr_task = ""
+    hdr_wt = ""
+    if headers is not None:
+        hdr_task = str(
+            headers.get("x-clhub-task-id")
+            or headers.get("X-Clhub-Task-Id")
+            or ""
+        ).strip()
+        hdr_wt = str(
+            headers.get("x-clhub-worktree")
+            or headers.get("X-Clhub-Worktree")
+            or ""
+        ).strip()
+
+    task_id = (hdr_task or path_task or query_task or "unscoped")[:128]
+    worktree = (hdr_wt or path_wt or query_wt or "")[:128]
+    return task_id, worktree
+
+
 def parse_ingress_route(path: str) -> Tuple[Optional[str], Optional[str]]:
     """Parse HTTP request path into (provider_id_or_None, endpoint_kind).
 
     endpoint_kind is one of:
       'anthropic_messages', 'openai_chat', 'openai_responses', 'count_tokens', None
     """
-    clean = (path or "").split("?", 1)[0].rstrip("/")
-    provider_id: Optional[str] = None
-    rest = clean
-    if clean.startswith("/providers/"):
-        parts = clean.split("/", 3)
-        if len(parts) >= 3 and parts[2]:
-            provider_id = parts[2]
-            rest = "/" + parts[3] if len(parts) == 4 else ""
+    provider_id, _, _, rest = _split_route_segments(path)
 
     if rest.endswith("/count_tokens"):
         return provider_id, "count_tokens"

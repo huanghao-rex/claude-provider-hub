@@ -119,6 +119,7 @@ def build_export_spec(
     *,
     model_override: Optional[str] = None,
     task_id: Optional[str] = None,
+    worktree: Optional[str] = None,
     reveal_secrets: bool = False,
     direct_anthropic: bool = False,
     port: int = DEFAULT_BRIDGE_PORT,
@@ -199,8 +200,15 @@ def build_export_spec(
     else:
         env_map["CLCD_MODEL"] = effective_model
 
-    if task_id:
+    custom_headers: List[str] = []
+    if task_id and task_id.strip():
         env_map["CLHUB_TASK_ID"] = task_id.strip()
+        custom_headers.append(f"X-Clhub-Task-Id: {task_id.strip()}")
+    if worktree and worktree.strip():
+        env_map["CLHUB_WORKTREE"] = worktree.strip()
+        custom_headers.append(f"X-Clhub-Worktree: {worktree.strip()}")
+    if custom_headers and pid != "codex":
+        env_map["ANTHROPIC_CUSTOM_HEADERS"] = "\n".join(custom_headers)
 
     prerequisites: List[str] = []
     if requires_bridge:
@@ -330,7 +338,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output target format (default: multica)",
     )
     parser.add_argument("--model", help="Override default/profile model")
-    parser.add_argument("--task-id", help="Optional task/issue tag (exported as CLHUB_TASK_ID)")
+    parser.add_argument("--task-id", help="Optional task/issue tag (exported as CLHUB_TASK_ID + X-Clhub-Task-Id)")
+    parser.add_argument("--worktree", help="Optional worktree/branch tag (exported as CLHUB_WORKTREE + X-Clhub-Worktree)")
     parser.add_argument("--port", type=int, default=DEFAULT_BRIDGE_PORT, help="Local bridge port (default: 58488)")
     parser.add_argument(
         "--reveal-secrets",
@@ -354,6 +363,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             args.provider,
             model_override=args.model,
             task_id=args.task_id,
+            worktree=args.worktree,
             reveal_secrets=args.reveal_secrets,
             direct_anthropic=args.direct,
             port=args.port,

@@ -1,0 +1,709 @@
+"""Task & Worktree usage and cost ledger for clhub (`clhub ledger`).
+
+Persists per-request token usage, estimated USD cost, latency, retries, and
+fallback events in a local SQLite database (WAL mode, 0o600 permissions) so
+solo developers and multi-agent orchestrators (Multica, Orca) can audit spend
+and reliability by task, worktree, provider, model, and ingress protocol.
+
+Zero external dependencies (Python 3.8+ standard library only).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import threading
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+DEFAULT_LEDGER_DB = os.path.expanduser("~/.claude-agy/ledger.sqlite3")
+CUSTOM_PRICING_FILE = os.path.expanduser("~/.config/clhub/pricing.json")
+
+# Conservative estimated USD per 1M tokens: (input, cache_read, cache_creation, output).
+# Subscription / local providers (agy, ollama) are $0.00 direct API spend.
+DEFAULT_PRICING_PER_1M: Dict[str, Tuple[float, float, float, float]] = {
+    "deepseek-chat": (0.27, 0.07, 0.27, 1.10),
+    "deepseek-reasoner": (0.55, 0.14, 0.55, 2.19),
+    "qwen3-max": (1.60, 0.40, 1.60, 6.40),
+    "qwen-plus": (0.40, 0.10, 0.40, 1.20),
+    "qwen-turbo": (0.05, 0.01, 0.05, 0.20),
+    "qwen2.5-coder-32b-instruct": (0.20, 0.05, 0.20, 0.60),
+    "glm-5.3": (0.60, 0.15, 0.60, 2.20),
+    "glm-4-plus": (0.70, 0.18, 0.70, 2.10),
+    "glm-4-air": (0.14, 0.04, 0.14, 0.42),
+    "kimi-k3": (0.60, 0.15, 0.60, 2.50),
+    "moonshot-v1-auto": (0.80, 0.20, 0.80, 2.40),
+    "moonshot-v1-128k": (1.20, 0.30, 1.20, 3.60),
+    "grok-4.6": (3.00, 0.75, 3.00, 15.00),
+    "grok-beta": (5.00, 1.25, 5.00, 15.00),
+    "grok-2-1212": (2.00, 0.50, 2.00, 10.00),
+    "minimax-m3.1-flash": (0.30, 0.08, 0.30, 1.20),
+    "minimax-text-01": (0.20, 0.05, 0.20, 1.10),
+    "mimo-v1": (0.20, 0.05, 0.20, 0.80),
+    "mimo-chat": (0.20, 0.05, 0.20, 0.80),
+    "gemini-2.5-pro": (1.25, 0.31, 1.25, 10.00),
+    "gemini-2.5-flash": (0.15, 0.04, 0.15, 0.60),
+    "gemini-3.8-flash": (0.15, 0.04, 0.15, 0.60),
+    "gemini-4-hydrogen": (1.25, 0.31, 1.25, 10.00),
+    "gemini-4-neon": (1.25, 0.31, 1.25, 10.00),
+}
+
+ZERO_COST_PROVIDERS = {"agy", "ollama", "codex"}
+
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    task_id TEXT NOT NULL DEFAULT 'unscoped',
+    worktree TEXT NOT NULL DEFAULT '',
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    ingress TEXT NOT NULL DEFAULT 'anthropic_messages',
+    scenario TEXT NOT NULL DEFAULT 'default',
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL NOT NULL DEFAULT 0.0,
+    latency_ms INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'ok',
+    paid_fallback INTEGER NOT NULL DEFAULT 0,
+    retries INTEGER NOT NULL DEFAULT 0,
+    http_status INTEGER NOT NULL DEFAULT 200
+);
+CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
+CREATE INDEX IF NOT EXISTS idx_events_task_ts ON events(task_id, ts);
+CREATE INDEX IF NOT EXISTS idx_events_worktree_ts ON events(worktree, ts);
+CREATE INDEX IF NOT EXISTS idx_events_provider_ts ON events(provider, ts);
+"""
+
+
+def _load_custom_pricing(pricing_path: Optional[str] = None) -> Dict[str, Tuple[float, float, float, float]]:
+    path = pricing_path or os.environ.get("CLHUB_PRICING_FILE") or CUSTOM_PRICING_FILE
+    if not path or not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict):
+            return {}
+        out: Dict[str, Tuple[float, float, float, float]] = {}
+        for k, v in raw.items():
+            if isinstance(v, dict):
+                inp = float(v.get("input", 0.0))
+                cr = float(v.get("cache_read", inp * 0.25))
+                cc = float(v.get("cache_creation", inp))
+                outp = float(v.get("output", 0.0))
+                out[str(k).strip().lower()] = (inp, cr, cc, outp)
+            elif isinstance(v, (list, tuple)) and len(v) == 4:
+                out[str(k).strip().lower()] = (float(v[0]), float(v[1]), float(v[2]), float(v[3]))
+        return out
+    except Exception:
+        return {}
+
+
+def estimate_cost_usd(
+    provider: str,
+    model: str,
+    *,
+    input_tokens: int = 0,
+    cache_read_tokens: int = 0,
+    cache_creation_tokens: int = 0,
+    output_tokens: int = 0,
+    pricing_path: Optional[str] = None,
+) -> float:
+    """Estimate USD spend for a single request using built-in + optional user rates."""
+    pid = (provider or "").strip().lower()
+    if pid in ZERO_COST_PROVIDERS:
+        return 0.0
+
+    mkey = (model or "").strip().lower()
+    custom = _load_custom_pricing(pricing_path)
+    rates = custom.get(mkey) or DEFAULT_PRICING_PER_1M.get(mkey)
+    if rates is None:
+        # Prefix match fallback (e.g. deepseek-chat-v3 -> deepseek-chat)
+        for catalog in (custom, DEFAULT_PRICING_PER_1M):
+            for k, v in catalog.items():
+                if mkey.startswith(k):
+                    rates = v
+                    break
+            if rates is not None:
+                break
+    if rates is None:
+        return 0.0
+
+    in_rate, cr_rate, cc_rate, out_rate = rates
+    cost = (
+        max(0, int(input_tokens)) * in_rate
+        + max(0, int(cache_read_tokens)) * cr_rate
+        + max(0, int(cache_creation_tokens)) * cc_rate
+        + max(0, int(output_tokens)) * out_rate
+    ) / 1_000_000.0
+    return round(cost, 8)
+
+
+def parse_since_duration(spec: Optional[str]) -> Optional[float]:
+    """Parse durations like '24h', '7d', '30d', '15m', or 'all' into seconds."""
+    if not spec:
+        return 7 * 86400.0
+    raw = str(spec).strip().lower()
+    if raw in ("all", "ever", "0", "none"):
+        return None
+    multipliers = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0, "w": 604800.0}
+    unit = raw[-1]
+    if unit in multipliers:
+        val = float(raw[:-1])
+        if val <= 0:
+            raise ValueError(f"Duration must be positive: '{spec}'")
+        return val * multipliers[unit]
+    val = float(raw)
+    if val <= 0:
+        raise ValueError(f"Duration must be positive: '{spec}'")
+    return val * 86400.0
+
+
+class UsageLedger:
+    """Thread-safe local SQLite ledger for per-task / per-worktree usage and cost."""
+
+    def __init__(self, db_path: Optional[str] = None) -> None:
+        self.db_path = os.path.abspath(
+            os.path.expanduser(db_path or os.environ.get("CLHUB_LEDGER_DB") or DEFAULT_LEDGER_DB)
+        )
+        self._lock = threading.Lock()
+        self._initialized = False
+
+    def _connect(self) -> sqlite3.Connection:
+        parent = os.path.dirname(self.db_path)
+        if parent:
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+        conn = sqlite3.connect(self.db_path, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+        if not self._initialized:
+            conn.executescript(_SCHEMA_SQL)
+            self._initialized = True
+            try:
+                os.chmod(self.db_path, 0o600)
+            except OSError:
+                pass
+        return conn
+
+    def record(
+        self,
+        *,
+        provider: str,
+        model: str,
+        task_id: Optional[str] = None,
+        worktree: Optional[str] = None,
+        ingress: str = "anthropic_messages",
+        scenario: str = "default",
+        input_tokens: int = 0,
+        cache_read_tokens: int = 0,
+        cache_creation_tokens: int = 0,
+        output_tokens: int = 0,
+        latency_ms: int = 0,
+        status: str = "ok",
+        paid_fallback: bool = False,
+        retries: int = 0,
+        http_status: int = 200,
+        ts: Optional[float] = None,
+        cost_usd: Optional[float] = None,
+    ) -> Optional[int]:
+        """Append one request event. Fail-safe: never raises to callers."""
+        try:
+            eff_task = (task_id or "").strip() or "unscoped"
+            eff_wt = (worktree or "").strip()
+            eff_ts = float(ts) if ts is not None else time.time()
+            in_t = max(0, int(input_tokens or 0))
+            cr_t = max(0, int(cache_read_tokens or 0))
+            cc_t = max(0, int(cache_creation_tokens or 0))
+            out_t = max(0, int(output_tokens or 0))
+            lat = max(0, int(latency_ms or 0))
+            eff_cost = (
+                float(cost_usd)
+                if cost_usd is not None
+                else estimate_cost_usd(
+                    provider,
+                    model,
+                    input_tokens=in_t,
+                    cache_read_tokens=cr_t,
+                    cache_creation_tokens=cc_t,
+                    output_tokens=out_t,
+                )
+            )
+            with self._lock:
+                with self._connect() as conn:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO events (
+                            ts, task_id, worktree, provider, model, ingress, scenario,
+                            input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens,
+                            cost_usd, latency_ms, status, paid_fallback, retries, http_status
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            eff_ts,
+                            eff_task,
+                            eff_wt,
+                            str(provider or "unknown"),
+                            str(model or "unknown"),
+                            str(ingress or "anthropic_messages"),
+                            str(scenario or "default"),
+                            in_t,
+                            cr_t,
+                            cc_t,
+                            out_t,
+                            eff_cost,
+                            lat,
+                            str(status or "ok"),
+                            1 if paid_fallback else 0,
+                            max(0, int(retries or 0)),
+                            int(http_status or 200),
+                        ),
+                    )
+                    return int(cur.lastrowid) if cur.lastrowid is not None else None
+        except Exception:
+            return None
+
+    def _build_where(
+        self,
+        *,
+        since_seconds: Optional[float] = None,
+        task_id: Optional[str] = None,
+        worktree: Optional[str] = None,
+        provider: Optional[str] = None,
+    ) -> Tuple[str, List[Any]]:
+        clauses: List[str] = []
+        params: List[Any] = []
+        if since_seconds is not None:
+            clauses.append("ts >= ?")
+            params.append(time.time() - float(since_seconds))
+        if task_id:
+            clauses.append("task_id = ?")
+            params.append(task_id.strip())
+        if worktree:
+            clauses.append("worktree = ?")
+            params.append(worktree.strip())
+        if provider:
+            clauses.append("provider = ?")
+            params.append(provider.strip())
+        where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        return where_sql, params
+
+    @staticmethod
+    def _row_to_agg(row: sqlite3.Row, label_key: Optional[str] = None) -> Dict[str, Any]:
+        in_t = int(row["input_tokens"] or 0)
+        cr_t = int(row["cache_read_tokens"] or 0)
+        cc_t = int(row["cache_creation_tokens"] or 0)
+        out_t = int(row["output_tokens"] or 0)
+        denom = in_t + cr_t + cc_t
+        hit_rate = round(cr_t / denom, 4) if denom > 0 else 0.0
+        reqs = int(row["requests"] or 0)
+        out: Dict[str, Any] = {
+            "requests": reqs,
+            "ok_requests": int(row["ok_requests"] or 0),
+            "error_requests": int(row["error_requests"] or 0),
+            "input_tokens": in_t,
+            "cache_read_tokens": cr_t,
+            "cache_creation_tokens": cc_t,
+            "output_tokens": out_t,
+            "total_tokens": in_t + cr_t + cc_t + out_t,
+            "cache_hit_rate": hit_rate,
+            "cost_usd": round(float(row["cost_usd"] or 0.0), 6),
+            "paid_fallbacks": int(row["paid_fallbacks"] or 0),
+            "avg_latency_ms": int(round(float(row["avg_latency_ms"] or 0.0))),
+        }
+        if label_key is not None:
+            out[label_key] = row["group_key"]
+        return out
+
+    def summary(
+        self,
+        *,
+        since_seconds: Optional[float] = 7 * 86400.0,
+        task_id: Optional[str] = None,
+        worktree: Optional[str] = None,
+        provider: Optional[str] = None,
+        top_n: int = 10,
+    ) -> Dict[str, Any]:
+        where_sql, params = self._build_where(
+            since_seconds=since_seconds,
+            task_id=task_id,
+            worktree=worktree,
+            provider=provider,
+        )
+        agg_cols = """
+            COUNT(*) AS requests,
+            SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) AS ok_requests,
+            SUM(CASE WHEN status != 'ok' THEN 1 ELSE 0 END) AS error_requests,
+            COALESCE(SUM(input_tokens), 0) AS input_tokens,
+            COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+            COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
+            COALESCE(SUM(output_tokens), 0) AS output_tokens,
+            COALESCE(SUM(cost_usd), 0.0) AS cost_usd,
+            COALESCE(SUM(paid_fallback), 0) AS paid_fallbacks,
+            COALESCE(AVG(latency_ms), 0.0) AS avg_latency_ms
+        """
+        with self._lock:
+            with self._connect() as conn:
+                tot_row = conn.execute(f"SELECT {agg_cols} FROM events{where_sql}", params).fetchone()
+                prov_rows = conn.execute(
+                    f"SELECT provider AS group_key, {agg_cols} FROM events{where_sql} "
+                    f"GROUP BY provider ORDER BY cost_usd DESC, requests DESC LIMIT ?",
+                    params + [top_n],
+                ).fetchall()
+                task_rows = conn.execute(
+                    f"SELECT task_id AS group_key, {agg_cols} FROM events{where_sql} "
+                    f"GROUP BY task_id ORDER BY cost_usd DESC, (input_tokens + cache_read_tokens + output_tokens) DESC, requests DESC LIMIT ?",
+                    params + [top_n],
+                ).fetchall()
+                wt_rows = conn.execute(
+                    f"SELECT COALESCE(NULLIF(worktree, ''), '(none)') AS group_key, {agg_cols} FROM events{where_sql} "
+                    f"GROUP BY group_key ORDER BY cost_usd DESC, requests DESC LIMIT ?",
+                    params + [top_n],
+                ).fetchall()
+                ingress_rows = conn.execute(
+                    f"SELECT ingress AS group_key, {agg_cols} FROM events{where_sql} "
+                    f"GROUP BY ingress ORDER BY requests DESC LIMIT ?",
+                    params + [top_n],
+                ).fetchall()
+
+        return {
+            "db_path": self.db_path,
+            "filters": {
+                "since_seconds": since_seconds,
+                "task_id": task_id,
+                "worktree": worktree,
+                "provider": provider,
+            },
+            "totals": self._row_to_agg(tot_row),
+            "by_provider": [self._row_to_agg(r, "provider") for r in prov_rows],
+            "by_task": [self._row_to_agg(r, "task_id") for r in task_rows],
+            "by_worktree": [self._row_to_agg(r, "worktree") for r in wt_rows],
+            "by_ingress": [self._row_to_agg(r, "ingress") for r in ingress_rows],
+        }
+
+    def group_breakdown(
+        self,
+        dimension: str,
+        *,
+        since_seconds: Optional[float] = 7 * 86400.0,
+        limit: int = 25,
+    ) -> List[Dict[str, Any]]:
+        if dimension not in ("task_id", "worktree", "provider", "model", "ingress"):
+            raise ValueError(f"Unsupported dimension: {dimension}")
+        where_sql, params = self._build_where(since_seconds=since_seconds)
+        group_expr = "COALESCE(NULLIF(worktree, ''), '(none)')" if dimension == "worktree" else dimension
+        with self._lock:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    f"""
+                    SELECT
+                        {group_expr} AS group_key,
+                        COUNT(*) AS requests,
+                        SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) AS ok_requests,
+                        SUM(CASE WHEN status != 'ok' THEN 1 ELSE 0 END) AS error_requests,
+                        COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                        COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+                        COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
+                        COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                        COALESCE(SUM(cost_usd), 0.0) AS cost_usd,
+                        COALESCE(SUM(paid_fallback), 0) AS paid_fallbacks,
+                        COALESCE(AVG(latency_ms), 0.0) AS avg_latency_ms
+                    FROM events{where_sql}
+                    GROUP BY group_key
+                    ORDER BY cost_usd DESC, requests DESC
+                    LIMIT ?
+                    """,
+                    params + [max(1, int(limit))],
+                ).fetchall()
+        return [self._row_to_agg(r, dimension) for r in rows]
+
+    def recent(
+        self,
+        *,
+        limit: int = 20,
+        task_id: Optional[str] = None,
+        worktree: Optional[str] = None,
+        provider: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        where_sql, params = self._build_where(
+            since_seconds=None,
+            task_id=task_id,
+            worktree=worktree,
+            provider=provider,
+        )
+        with self._lock:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    f"SELECT * FROM events{where_sql} ORDER BY ts DESC, id DESC LIMIT ?",
+                    params + [max(1, int(limit))],
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def export_rows(
+        self,
+        *,
+        since_seconds: Optional[float] = None,
+        task_id: Optional[str] = None,
+        worktree: Optional[str] = None,
+        provider: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        where_sql, params = self._build_where(
+            since_seconds=since_seconds,
+            task_id=task_id,
+            worktree=worktree,
+            provider=provider,
+        )
+        with self._lock:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    f"SELECT * FROM events{where_sql} ORDER BY ts ASC, id ASC",
+                    params,
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def prune(self, keep_days: int = 30) -> int:
+        cutoff = time.time() - max(1, int(keep_days)) * 86400.0
+        with self._lock:
+            with self._connect() as conn:
+                cur = conn.execute("DELETE FROM events WHERE ts < ?", (cutoff,))
+                return int(cur.rowcount or 0)
+
+
+_DEFAULT_LEDGER: Optional[UsageLedger] = None
+_DEFAULT_LEDGER_LOCK = threading.Lock()
+
+
+def get_ledger(db_path: Optional[str] = None) -> UsageLedger:
+    if db_path or os.environ.get("CLHUB_LEDGER_DB"):
+        return UsageLedger(db_path=db_path)
+    global _DEFAULT_LEDGER
+    with _DEFAULT_LEDGER_LOCK:
+        if _DEFAULT_LEDGER is None:
+            _DEFAULT_LEDGER = UsageLedger()
+        return _DEFAULT_LEDGER
+
+
+def _fmt_tokens(n: int) -> str:
+    n = int(n or 0)
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.2f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}k"
+    return str(n)
+
+
+def format_summary(data: Dict[str, Any], since_label: str = "7d") -> str:
+    tot = data["totals"]
+    hit_pct = float(tot.get("cache_hit_rate") or 0.0) * 100.0
+    lines = [
+        f"=== CLHUB USAGE & COST LEDGER (window={since_label}) ===",
+        f"Database        : {data['db_path']}",
+        f"Requests        : {tot['requests']} (ok={tot['ok_requests']}, err={tot['error_requests']}, paid_fallbacks={tot['paid_fallbacks']})",
+        f"Tokens          : in={_fmt_tokens(tot['input_tokens'])} cache_read={_fmt_tokens(tot['cache_read_tokens'])} "
+        f"out={_fmt_tokens(tot['output_tokens'])} (total={_fmt_tokens(tot['total_tokens'])}, cache_hit={hit_pct:.1f}%)",
+        f"Estimated Spend : ${tot['cost_usd']:.4f} USD (avg_latency={tot['avg_latency_ms']}ms)",
+    ]
+    if tot["requests"] == 0:
+        lines.append("Status          : no recorded requests in this window.")
+        return "\n".join(lines)
+
+    def _append_table(title: str, rows: List[Dict[str, Any]], key_field: str) -> None:
+        if not rows:
+            return
+        lines.append("")
+        lines.append(title)
+        lines.append(f"{'NAME':<28} {'REQS':>6} {'TOKENS':>10} {'CACHE':>7} {'COST(USD)':>11} {'LAT(ms)':>8}")
+        lines.append("-" * 76)
+        for r in rows:
+            name = str(r.get(key_field) or "")
+            if len(name) > 27:
+                name = name[:24] + "..."
+            lines.append(
+                f"{name:<28} {r['requests']:>6} {_fmt_tokens(r['total_tokens']):>10} "
+                f"{r['cache_hit_rate'] * 100:>6.1f}% ${r['cost_usd']:>10.4f} {r['avg_latency_ms']:>8}"
+            )
+
+    _append_table("By Provider:", data.get("by_provider") or [], "provider")
+    _append_table("By Task (CLHUB_TASK_ID):", data.get("by_task") or [], "task_id")
+    _append_table("By Worktree:", data.get("by_worktree") or [], "worktree")
+    return "\n".join(lines)
+
+
+def format_group_table(title: str, rows: List[Dict[str, Any]], key_field: str) -> str:
+    lines = [f"=== {title} ==="]
+    if not rows:
+        lines.append("No recorded requests in this window.")
+        return "\n".join(lines)
+    lines.append(f"{'NAME':<32} {'REQS':>6} {'IN':>8} {'OUT':>8} {'CACHE':>7} {'COST(USD)':>11} {'FALLBACK':>8}")
+    lines.append("-" * 86)
+    for r in rows:
+        name = str(r.get(key_field) or "")
+        if len(name) > 31:
+            name = name[:28] + "..."
+        lines.append(
+            f"{name:<32} {r['requests']:>6} {_fmt_tokens(r['input_tokens']):>8} "
+            f"{_fmt_tokens(r['output_tokens']):>8} {r['cache_hit_rate'] * 100:>6.1f}% "
+            f"${r['cost_usd']:>10.4f} {r['paid_fallbacks']:>8}"
+        )
+    return "\n".join(lines)
+
+
+def format_tail(rows: List[Dict[str, Any]]) -> str:
+    lines = ["=== CLHUB LEDGER RECENT REQUESTS ==="]
+    if not rows:
+        lines.append("No recorded requests.")
+        return "\n".join(lines)
+    lines.append(f"{'TIME':<19} {'TASK':<14} {'WORKTREE':<18} {'PROVIDER':<10} {'INGRESS':<10} {'TOK(I/O)':<13} {'COST':>9} {'ST'}")
+    lines.append("-" * 104)
+    ingress_short = {
+        "anthropic_messages": "anthropic",
+        "openai_chat": "oai-chat",
+        "openai_responses": "oai-resp",
+    }
+    for r in rows:
+        t_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(r.get("ts") or 0)))
+        task = str(r.get("task_id") or "unscoped")[:13]
+        wt = (str(r.get("worktree") or "-") or "-")[:17]
+        prov = str(r.get("provider") or "")[:9]
+        ing = ingress_short.get(str(r.get("ingress") or ""), str(r.get("ingress") or ""))[:9]
+        toks = f"{_fmt_tokens(r.get('input_tokens', 0))}/{_fmt_tokens(r.get('output_tokens', 0))}"
+        cost = f"${float(r.get('cost_usd') or 0.0):.4f}"
+        st = str(r.get("status") or "ok")[:6]
+        lines.append(f"{t_str:<19} {task:<14} {wt:<18} {prov:<10} {ing:<10} {toks:<13} {cost:>9} {st}")
+    return "\n".join(lines)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="clhub ledger",
+        description="Inspect local per-task and per-worktree token usage, cost, and routing ledger.",
+    )
+    sub = parser.add_subparsers(dest="command")
+
+    p_sum = sub.add_parser("summary", help="Show aggregated usage and estimated USD spend (default)")
+    p_sum.add_argument("--since", default="7d", help="Time window: e.g. 24h, 7d, 30d, all (default: 7d)")
+    p_sum.add_argument("--task", dest="task_id", help="Filter by task ID")
+    p_sum.add_argument("--worktree", help="Filter by worktree name")
+    p_sum.add_argument("--provider", help="Filter by provider ID")
+    p_sum.add_argument("--json", action="store_true")
+
+    p_tasks = sub.add_parser("tasks", help="Rank tasks by cost and token usage")
+    p_tasks.add_argument("--since", default="7d")
+    p_tasks.add_argument("--limit", type=int, default=25)
+    p_tasks.add_argument("--json", action="store_true")
+
+    p_wt = sub.add_parser("worktrees", help="Rank worktrees by cost and token usage")
+    p_wt.add_argument("--since", default="7d")
+    p_wt.add_argument("--limit", type=int, default=25)
+    p_wt.add_argument("--json", action="store_true")
+
+    p_tail = sub.add_parser("tail", help="Show most recent recorded requests")
+    p_tail.add_argument("--limit", type=int, default=20)
+    p_tail.add_argument("--task", dest="task_id")
+    p_tail.add_argument("--worktree")
+    p_tail.add_argument("--provider")
+    p_tail.add_argument("--json", action="store_true")
+
+    p_exp = sub.add_parser("export", help="Export ledger events as JSONL")
+    p_exp.add_argument("--since", default="all")
+    p_exp.add_argument("--task", dest="task_id")
+    p_exp.add_argument("--worktree")
+    p_exp.add_argument("--provider")
+
+    p_prune = sub.add_parser("prune", help="Delete ledger events older than N days")
+    p_prune.add_argument("--keep-days", type=int, default=30)
+    p_prune.add_argument("--json", action="store_true")
+
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args_list = list(argv) if argv is not None else sys.argv[1:]
+    known_cmds = {"summary", "tasks", "worktrees", "tail", "export", "prune", "-h", "--help"}
+    if not args_list or (args_list[0] not in known_cmds):
+        args_list = ["summary"] + args_list
+
+    parser = build_parser()
+    args = parser.parse_args(args_list)
+    cmd = args.command or "summary"
+    ledger = get_ledger()
+
+    if cmd == "summary":
+        since_sec = parse_since_duration(args.since)
+        data = ledger.summary(
+            since_seconds=since_sec,
+            task_id=args.task_id,
+            worktree=args.worktree,
+            provider=args.provider,
+        )
+        if args.json:
+            print(json.dumps(data, indent=2, ensure_ascii=False))
+        else:
+            print(format_summary(data, since_label=args.since))
+        return 0
+
+    if cmd == "tasks":
+        since_sec = parse_since_duration(args.since)
+        rows = ledger.group_breakdown("task_id", since_seconds=since_sec, limit=args.limit)
+        if args.json:
+            print(json.dumps({"window": args.since, "tasks": rows}, indent=2, ensure_ascii=False))
+        else:
+            print(format_group_table(f"CLHUB LEDGER BY TASK (window={args.since})", rows, "task_id"))
+        return 0
+
+    if cmd == "worktrees":
+        since_sec = parse_since_duration(args.since)
+        rows = ledger.group_breakdown("worktree", since_seconds=since_sec, limit=args.limit)
+        if args.json:
+            print(json.dumps({"window": args.since, "worktrees": rows}, indent=2, ensure_ascii=False))
+        else:
+            print(format_group_table(f"CLHUB LEDGER BY WORKTREE (window={args.since})", rows, "worktree"))
+        return 0
+
+    if cmd == "tail":
+        rows = ledger.recent(
+            limit=args.limit,
+            task_id=args.task_id,
+            worktree=args.worktree,
+            provider=args.provider,
+        )
+        if args.json:
+            print(json.dumps({"events": rows}, indent=2, ensure_ascii=False))
+        else:
+            print(format_tail(rows))
+        return 0
+
+    if cmd == "export":
+        since_sec = parse_since_duration(args.since)
+        rows = ledger.export_rows(
+            since_seconds=since_sec,
+            task_id=args.task_id,
+            worktree=args.worktree,
+            provider=args.provider,
+        )
+        for row in rows:
+            print(json.dumps(row, ensure_ascii=False))
+        return 0
+
+    if cmd == "prune":
+        deleted = ledger.prune(keep_days=args.keep_days)
+        if args.json:
+            print(json.dumps({"deleted": deleted, "keep_days": args.keep_days}, indent=2))
+        else:
+            print(f"Pruned {deleted} ledger event(s) older than {args.keep_days} day(s).")
+        return 0
+
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
