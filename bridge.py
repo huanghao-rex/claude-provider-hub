@@ -86,6 +86,7 @@ from clhub_bridge.budget import collect_budget_status, evaluate_budget
 from clhub_bridge.dashboard import (
     DASHBOARD_SECURITY_HEADERS,
     collect_dashboard_payload,
+    get_dashboard_icon_bytes,
     normalize_window,
     render_dashboard_html,
 )
@@ -1867,6 +1868,21 @@ class ClagyHandler(BaseHTTPRequestHandler):
             self.send_header('Connection', 'close')
             self.end_headers()
             self.wfile.write(html_bytes)
+            return
+
+        if clean_path == '/dashboard/icon.png':
+            icon_bytes = get_dashboard_icon_bytes()
+            if not icon_bytes:
+                self.send_error_json(404, "not_found_error", "Dashboard icon not found.")
+                return
+            self.send_response(200)
+            self.send_header('Content-Type', 'image/png')
+            self.send_header('Content-Length', str(len(icon_bytes)))
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.send_header('Cache-Control', 'public, max-age=86400')
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.wfile.write(icon_bytes)
             return
 
         if clean_path == '/dashboard/api/overview':
