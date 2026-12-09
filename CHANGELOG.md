@@ -2,6 +2,21 @@
 
 All notable changes to `claude-provider-hub` (`clhub`) are documented in this file.
 
+## [0.14.0] - 2026-12-09
+
+### Added
+- **Full-Module Health Checks & Atomic Bridge Log Rotation (`doctor.py`, `clhub_bridge/ops.py`)**:
+  - Extended `clhub doctor` (under `sections["bridge"]`) with read-only JSON validity and `0600` permission checks for optional `pricing.json`, `router.json`, and `alerts.json`, plus a `bridge.log` size warning (`>= 20 MiB`) recommending `clhub bridge logs --rotate`.
+  - Added `rotate_bridge_logs()` and CLI `clhub bridge logs --rotate [--keep-lines 2000] [--dry-run] [--json]` to atomically truncate `~/.claude-agy/bridge.log` while preserving tail lines and enforcing `0600` permissions.
+  - Extended `redact_log_line()` to also mask `AIza*` API keys and Slack/Discord/Feishu/DingTalk webhook URLs.
+- **Provider Reliability & P50 / P95 Latency Percentiles (`clhub_bridge/ledger.py`, `clhub_bridge/dashboard.py`)**:
+  - Added `UsageLedger.provider_reliability()` and CLI `clhub ledger reliability [--since 7d] [--limit 25] [--json]` reporting per-provider requests, success rate, P50/P95/avg latency, retries, paid fallbacks, and HTTP error status distribution.
+  - Exposed additive `reliability` in `collect_dashboard_payload()` and added a bilingual (`中文` / `EN`) read-only **Provider Reliability & Latency (P50 / P95) / 厂商可靠性与延迟分布** card in `/dashboard`.
+- **One-Click Redacted Diagnostic Bundle (`clhub doctor --bundle`, `doctor.py`)**:
+  - Added `create_diagnostic_bundle()` and CLI `clhub doctor --bundle [output.tar.gz]` generating a `0600`-permission `.tar.gz` containing strictly redacted `doctor.json`, `bridge-logs-tail.txt`, `ledger-stats.json`, and `alerts-status.json` (with raw `webhook_url` stripped; never includes API keys, `bridge_token`, prompts, or host `~/.claude.json`).
+- **Regression Coverage & CLI Help Sync (`test_p6_doctor_reliability_bundle.py`, `clhub`)**:
+  - Added offline regression suite `test_p6_doctor_reliability_bundle.py` covering config/log health checks, log rotation, P50/P95 reliability metrics, dashboard JS lexer balance validation, and byte-level secret zero-leakage scanning across all bundle members.
+
 ## [0.13.0] - 2026-12-09
 
 ### Added

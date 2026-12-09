@@ -101,9 +101,10 @@ The installer:
 clhub list
 clhub list --json
 
-# Run unified read-only diagnostics (install, compatibility, bridge, providers, snapshots)
+# Run unified read-only diagnostics or export a 0600 redacted diagnostic bundle
 clhub doctor
 clhub doctor --offline --json
+clhub doctor --bundle ./clhub-diag.tar.gz
 
 # Check connectivity or inspect configuration safely with --dry-run
 clhub check deepseek
@@ -275,10 +276,11 @@ clhub snapshot delete <snapshot_id>
 clhub bridge status
 clhub bridge status --json
 
-# Inspect or live-tail secret-redacted bridge logs (~/.claude-agy/bridge.log)
+# Inspect, live-tail, or atomically rotate secret-redacted bridge logs (~/.claude-agy/bridge.log)
 clhub bridge logs -n 50
 clhub bridge logs --level warn --grep deepseek
 clhub bridge logs -f
+clhub bridge logs --rotate --keep-lines 2000 --dry-run
 
 # Inspect or manually reset provider circuit breakers (after top-up / key fix / recovery)
 clhub bridge breaker
@@ -338,6 +340,7 @@ clhub ledger tasks
 clhub ledger worktrees
 clhub ledger models
 clhub ledger protocols
+clhub ledger reliability --since 7d
 clhub ledger tail --limit 20
 clhub ledger stats
 clhub ledger export --format csv --since 7d -o ledger-7d.csv
