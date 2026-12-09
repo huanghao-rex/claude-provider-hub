@@ -2,12 +2,12 @@
   "schema_version": 1,
   "updated_at": "2026-12-09",
   "clhub": {
-    "latest": "0.12.0",
+    "latest": "0.13.0",
     "min_supported": "0.4.0",
     "repo_url": "https://github.com/huangzigen666/claude-provider-hub.git",
     "branch": "main",
     "release_url": "https://www.huanghao.ink/tools/clhub/",
-    "release_notes": "v0.12.0 Ledger Governance, Zero-Token Provider Probe & Dashboard Full Observability: added Prompt Cache Savings accounting, clhub ledger stats and clhub ledger prune (--older-than/--dry-run/--vacuum), concurrent zero-token clhub ping reachability/auth/latency prober, and read-only Smart Routing, Custom Pricing, Proactive Alerts & Cache Savings cards in /dashboard."
+    "release_notes": "v0.13.0 Bilingual Dashboard, Redacted Bridge Logs, On-Demand Dashboard Ping & Aider/OpenAI Exporters: added zero-dependency ZH/EN toggle and manual Provider Connectivity & Latency card (GET /dashboard/api/ping) in /dashboard, secret-redacted clhub bridge logs (-n/--level/--grep/-f/--json), and clhub export --target aider|openai."
   },
   "claude_cli": {
     "package": "@anthropic-ai/claude-code",

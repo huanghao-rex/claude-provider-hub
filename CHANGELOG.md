@@ -2,6 +2,20 @@
 
 All notable changes to `claude-provider-hub` (`clhub`) are documented in this file.
 
+## [0.13.0] - 2026-12-09
+
+### Added
+- **Zero-Dependency Bilingual Dashboard (`中文` / `EN`) & On-Demand Connectivity Probe (`clhub_bridge/dashboard.py`, `bridge.py`)**:
+  - Added a top-bar `中文` / `EN` language toggle (`#lang-btn`, persisted in `localStorage` under `clhub_dash_lang` with `navigator.language` auto-detection) translating all static copy, dynamic badges, trend tooltips, and table states in `/dashboard`.
+  - Added read-only `GET /dashboard/api/ping` (`?configured_only=`, `?timeout=`, `DASHBOARD_SECURITY_HEADERS`) and a manual **Provider Connectivity & Latency / 厂商连通性与延迟** card in `/dashboard` (triggered only on user click, never during 5s polling).
+  - Updated `/dashboard/api/overview` `bridge.version` to report the live `VERSION` via `read_bridge_version()` instead of a hardcoded string.
+- **Secret-Redacted Bridge Log Viewer & Live Tailer (`clhub bridge logs`, `clhub_bridge/ops.py`)**:
+  - Added `clhub bridge logs [-n/--lines] [--level all|warn|error] [--grep] [-f/--follow] [--json]` reading `~/.claude-agy/bridge.log` with automatic redaction of `Bearer`, `x-api-key`, `clhub_tok_*`, and `sk-*` tokens.
+- **Aider & OpenAI-Compatible IDE/SDK Exporters (`clhub export`, `clhub_bridge/orchestrator.py`)**:
+  - Added `clhub export <provider> --target aider` (one-liner + `.aider.conf.yml`) and `clhub export <provider> --target openai` (env vars for Cursor/Cline/Continue + Python OpenAI SDK snippet, bridge token redacted by default unless `--reveal-secrets` is passed).
+- **Regression & CLI Help Sync (`test_p5_ops_ping_export.py`, `test_p4_ledger_ping_dashboard.py`, `clhub`)**:
+  - Added offline regression suite `test_p5_ops_ping_export.py` covering log redaction/filtering, dashboard `<script>` JS lexer balance validation, `GET /dashboard/api/ping`, and `aider`/`openai` exporters, and synced `clhub list` usage text.
+
 ## [0.12.0] - 2026-12-09
 
 ### Added

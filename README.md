@@ -268,17 +268,26 @@ clhub snapshot restore <snapshot_id>
 clhub snapshot delete <snapshot_id>
 ```
 
-### 5. Managing Background Bridge Daemon & Circuit Breakers
+### 5. Managing Background Bridge Daemon, Logs & Circuit Breakers
 
 ```bash
 # Inspect live bridge health, warm pool hit rate, telemetry, upstream retries & circuit breakers
 clhub bridge status
 clhub bridge status --json
 
+# Inspect or live-tail secret-redacted bridge logs (~/.claude-agy/bridge.log)
+clhub bridge logs -n 50
+clhub bridge logs --level warn --grep deepseek
+clhub bridge logs -f
+
 # Inspect or manually reset provider circuit breakers (after top-up / key fix / recovery)
 clhub bridge breaker
 clhub bridge breaker reset gemini
 clhub bridge breaker reset --all
+
+# Zero-token concurrent provider reachability & latency probe
+clhub ping --configured-only
+clhub ping deepseek --json
 
 # Start, stop, or restart the local bridge daemon
 clhub bridge start
@@ -293,7 +302,7 @@ Optional upstream retry environment variables (pre-stream only, never retries af
 
 ### 6. Multi-Protocol Ingress & Zero-Modification Export (`clhub export`)
 
-`clhub bridge` exposes three OpenAI/Anthropic ingress protocols on `127.0.0.1:58488` (`/v1/messages`, `/v1/chat/completions`, `/v1/responses`), with optional `/providers/<pid>/tasks/<tid>/wt/<worktree>` path attribution. Use `clhub export` to generate ready-to-paste configs for external orchestrators and coding CLIs without modifying them:
+`clhub bridge` exposes three OpenAI/Anthropic ingress protocols on `127.0.0.1:58488` (`/v1/messages`, `/v1/chat/completions`, `/v1/responses`), with optional `/providers/<pid>/tasks/<tid>/wt/<worktree>` path attribution. Use `clhub export` to generate ready-to-paste configs for external orchestrators, coding CLIs, and OpenAI-compatible IDEs/SDKs without modifying them:
 
 ```bash
 # Multica (Execution settings env vars; add --reveal-secrets when pasting live token)
@@ -309,13 +318,19 @@ clhub export deepseek --target codex --task-id CODEX-1 --worktree clhub@main
 # OpenCode (opencode.json with {env:CLHUB_BRIDGE_TOKEN} so secrets stay out of git)
 clhub export agy --target opencode --task-id OC-1 --worktree clhub@main
 
+# Aider (one-liner + .aider.conf.yml)
+clhub export deepseek --target aider
+
+# OpenAI-compatible IDEs & SDKs (Cursor, Cline, Continue, Python OpenAI SDK; bridge token redacted by default)
+clhub export deepseek --target openai
+
 # Shell env injection for any worktree
 eval "$(clhub export agy --target env --reveal-secrets)" && claude
 ```
 
 ### 7. Task & Worktree Usage/Cost Ledger (`clhub ledger`)
 
-Every request routed through `clhub bridge` is recorded to a local SQLite WAL ledger (`~/.claude-agy/ledger.sqlite3`, mode `0600`) with token breakdown, estimated USD spend (customizable via `~/.config/clhub/pricing.json`), task ID, and git worktree (`repo@branch` auto-detected by `clhub`):
+Every request routed through `clhub bridge` is recorded to a local SQLite WAL ledger (`~/.claude-agy/ledger.sqlite3`, mode `0600`) with token breakdown, estimated USD spend & prompt cache savings (customizable via `clhub pricing`), task ID, and git worktree (`repo@branch` auto-detected by `clhub`):
 
 ```bash
 clhub ledger summary
@@ -324,9 +339,11 @@ clhub ledger worktrees
 clhub ledger models
 clhub ledger protocols
 clhub ledger tail --limit 20
+clhub ledger stats
 clhub ledger export --format csv --since 7d -o ledger-7d.csv
 clhub ledger export --format json --since 7d --model deepseek-chat
-clhub ledger prune --keep-days 30
+clhub ledger prune --older-than 30d --dry-run
+clhub ledger prune --older-than 30d --vacuum
 ```
 
 ### 8. Active USD Budget Guardrails (`clhub budget`)
@@ -345,7 +362,7 @@ clhub budget clear --task DEMO-1 --worktree clhub@main --provider deepseek
 
 ### 9. Local Read-Only Telemetry Dashboard (`clhub ui`)
 
-Inspect live bridge health, warm AGY pool hit rates, cache hit ratios, circuit breaker states, scoped budget guardrails (global, task, worktree, and 24h provider bars with `warn_pct` tick markers), and searchable recent requests in a zero-dependency local web UI (`127.0.0.1:58488/dashboard`) with Warm Obsidian Studio and Xuan Paper Light themes:
+Inspect live bridge health, warm AGY pool hit rates, cache hit ratios, circuit breaker states, spend & request SVG trend charts, scoped budget guardrails (global, task, worktree, and 24h provider bars with `warn_pct` tick markers), read-only Smart Routing / Custom Pricing / Proactive Alerts summaries, on-demand Provider Connectivity & Latency probing (`GET /dashboard/api/ping`), and searchable recent requests in a zero-dependency bilingual (`中文` / `EN`) local web UI (`127.0.0.1:58488/dashboard`) with Warm Obsidian Studio and Xuan Paper Light themes:
 
 ```bash
 clhub ui
