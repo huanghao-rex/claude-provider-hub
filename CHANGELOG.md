@@ -2,6 +2,22 @@
 
 All notable changes to `claude-provider-hub` (`clhub`) are documented in this file.
 
+## [0.9.0] - 2026-12-09
+
+### Added
+- **Schema v2 Unified HUD Snapshot & Kernel Discovery Contract**:
+  - Added `GET /v1/hud/snapshot` and upgraded `GET /health` in `bridge.py` (`mode: "full_bridge"`, `schema_version: 2`, `capabilities: ["quota_probes", "burn_rate", "ledger_readonly", "control_mutations"]`), exposing live `providers`, `burn_rate`, `budget`, and `breakers` telemetry for desktop HUDs.
+- **Frozen Read-Only Sidecar & Whitelisted Sidecar Packaging (`sidecar_server.py`)**:
+  - Added `sidecar_server.py` (`mode: "readonly_sidecar"`, loopback-only, `--port 0 --parent-pid <pid>` stdout JSON handshake, HTTP `405` on all non-GET/HEAD requests).
+  - Extended `package_release.py` to build and offline-verify `clhub-sidecar-v<VERSION>.tar.gz` (strictly excluding `bridge.py`, CLI wrappers, and mutation/credential modules).
+- **Authenticated Local Control Mutations (`POST /v1/control/*`)**:
+  - Added constant-time `bridge_token` authentication (`Authorization: Bearer` / `X-Clhub-Token`, `401` on unauthorized calls) for:
+    - `POST /v1/control/agy/prefer` (regex-validated, `0600` atomic write of preferred AGY account).
+    - `POST /v1/control/breaker/reset` (reset single provider or `"all"`).
+    - `POST /v1/control/refresh` (optional forced AGY usage probe + fresh Schema v2 snapshot).
+- **Local Budget & Circuit-Breaker Alerts (`clhub_bridge/alerts.py`)**:
+  - Added local alert emission for budget warnings/downgrades/blocks and circuit-breaker openings, wired into `bridge.py`, ledger, and CLI.
+
 ## [0.8.0] - 2026-12-09
 
 ### Added

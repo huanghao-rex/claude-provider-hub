@@ -2,12 +2,12 @@
   "schema_version": 1,
   "updated_at": "2026-12-09",
   "clhub": {
-    "latest": "0.8.0",
+    "latest": "0.9.0",
     "min_supported": "0.4.0",
     "repo_url": "https://github.com/huangzigen666/claude-provider-hub.git",
     "branch": "main",
     "release_url": "https://www.huanghao.ink/tools/clhub/",
-    "release_notes": "v0.8.0 Local Telemetry Dashboard & Scoped Budget Guardrails: zero-dependency local read-only web dashboard (clhub ui / /dashboard, /dashboard/data, /dashboard/icon.png) featuring Warm Obsidian Studio & Xuan Paper Light themes, SVG radial gauges (Cache Hit %, Warm Pool Hit %), live recent-requests search, and loopback-only isolation; extended clhub budget guardrails with per-worktree lifetime caps (--worktree, --default-worktree) and per-provider rolling 24h caps (--provider) under 4-tier evaluation precedence (task -> worktree -> provider 24h -> global 24h), full warn_pct soft-threshold headers, worktree path attribution in bridge.py, and synchronized dashboard budget progress bars. Verified with Claude Code CLI 2.1.337 (core chat, streaming, model picker, and tools). Note: Claude CLI 2.1.337 moved --permission-mode auto classifier server-side (fails closed over third-party bridges); use interactive prompts, CLHUB_SKIP_PERMISSIONS=1, or run 'clhub rollback 2.1.287' if you rely on client-side auto mode."
+    "release_notes": "v0.9.0 Schema v2 HUD Kernel, Frozen Read-Only Sidecar & Authenticated Control Mutations: added /v1/hud/snapshot and upgraded /health (mode=full_bridge, schema_version=2, capabilities including control_mutations); added zero-dependency read-only sidecar_server.py and whitelisted clhub-sidecar-v0.9.0.tar.gz bundle for desktop HUD consumers (e.g., rex-quota); added Bearer/X-Clhub-Token authenticated POST /v1/control/{agy/prefer,breaker/reset,refresh} mutation endpoints; and wired local budget and circuit-breaker alert emission with ledger/CLI integration."
   },
   "claude_cli": {
     "package": "@anthropic-ai/claude-code",
