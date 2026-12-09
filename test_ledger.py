@@ -148,7 +148,12 @@ class TestUsageLedger(unittest.TestCase):
             self.assertEqual(s7["totals"]["requests"], 2)
             self.assertEqual(s7["by_task"][0]["task_id"], "MUL-101")
             self.assertEqual(s7["by_worktree"][0]["worktree"], "repo@feat-auth")
+            self.assertEqual({r["model"] for r in s7["by_model"]}, {"deepseek-chat", "gemini-4-hydrogen-medium"})
+            self.assertEqual(s7["by_ingress"][0]["ingress"], "anthropic_messages")
             self.assertGreater(s7["totals"]["cost_usd"], 0.0)
+            rendered_sum = ledger.format_summary(s7, since_label="7d")
+            self.assertIn("By Model:", rendered_sum)
+            self.assertIn("By Ingress Protocol:", rendered_sum)
 
             # CLI smoke test across subcommands
             with mock.patch.dict(os.environ, {"CLHUB_LEDGER_DB": db_path}):
@@ -156,6 +161,9 @@ class TestUsageLedger(unittest.TestCase):
                     ["summary", "--since", "7d", "--json"],
                     ["tasks", "--since", "7d", "--json"],
                     ["worktrees", "--since", "7d", "--json"],
+                    ["models", "--since", "7d", "--json"],
+                    ["protocols", "--since", "7d", "--json"],
+                    ["ingress", "--since", "7d", "--json"],
                     ["tail", "--limit", "5", "--json"],
                     ["export", "--since", "all"],
                 ):
@@ -164,6 +172,22 @@ class TestUsageLedger(unittest.TestCase):
                         rc = ledger.main(argv)
                     self.assertEqual(rc, 0)
                     self.assertTrue(buf.getvalue().strip())
+
+                # Verify models & protocols structured JSON keys
+                m_buf = io.StringIO()
+                with mock.patch("sys.stdout", m_buf):
+                    self.assertEqual(ledger.main(["models", "--since", "7d", "--json"]), 0)
+                m_data = json.loads(m_buf.getvalue())
+                self.assertEqual(len(m_data["models"]), 2)
+
+                p_buf = io.StringIO()
+                with mock.patch("sys.stdout", p_buf):
+                    self.assertEqual(ledger.main(["protocols", "--since", "all", "--json"]), 0)
+                p_data = json.loads(p_buf.getvalue())
+                self.assertEqual(
+                    {r["ingress"] for r in p_data["protocols"]},
+                    {"anthropic_messages", "openai_responses"},
+                )
 
             deleted = lg.prune(keep_days=30)
             self.assertEqual(deleted, 1)

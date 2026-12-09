@@ -262,7 +262,7 @@ print("  <alias> [claude args...]                      # Run directly via alias 
 print("  clhub list [--json]                           # List providers and key status")
 print("  clhub doctor [--json] [--offline] [--refresh] # Unified health & config diagnostics")
 print("  clhub bridge <status|breaker|start|stop|restart> # Inspect bridge, telemetry & circuit breakers")
-print("  clhub ledger [summary|tasks|worktrees|tail|export|prune] # Task & worktree usage/cost ledger")
+print("  clhub ledger [summary|tasks|worktrees|models|protocols|tail|export|prune] # Usage & cost ledger")
 print("  clhub budget [status|set|clear|check]         # USD budget caps & automatic free-tier downgrade")
 print("  clhub export <provider> [--target multica|orca|codex|opencode|env|json] # Zero-mod config")
 print("  clhub key set <provider>                      # Configure API key for provider")

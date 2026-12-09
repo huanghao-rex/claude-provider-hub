@@ -368,6 +368,11 @@ class UsageLedger:
                     f"GROUP BY group_key ORDER BY cost_usd DESC, requests DESC LIMIT ?",
                     params + [top_n],
                 ).fetchall()
+                model_rows = conn.execute(
+                    f"SELECT model AS group_key, {agg_cols} FROM events{where_sql} "
+                    f"GROUP BY model ORDER BY cost_usd DESC, requests DESC LIMIT ?",
+                    params + [top_n],
+                ).fetchall()
                 ingress_rows = conn.execute(
                     f"SELECT ingress AS group_key, {agg_cols} FROM events{where_sql} "
                     f"GROUP BY ingress ORDER BY requests DESC LIMIT ?",
@@ -384,6 +389,7 @@ class UsageLedger:
             },
             "totals": self._row_to_agg(tot_row),
             "by_provider": [self._row_to_agg(r, "provider") for r in prov_rows],
+            "by_model": [self._row_to_agg(r, "model") for r in model_rows],
             "by_task": [self._row_to_agg(r, "task_id") for r in task_rows],
             "by_worktree": [self._row_to_agg(r, "worktree") for r in wt_rows],
             "by_ingress": [self._row_to_agg(r, "ingress") for r in ingress_rows],
@@ -532,6 +538,8 @@ def format_summary(data: Dict[str, Any], since_label: str = "7d") -> str:
             )
 
     _append_table("By Provider:", data.get("by_provider") or [], "provider")
+    _append_table("By Model:", data.get("by_model") or [], "model")
+    _append_table("By Ingress Protocol:", data.get("by_ingress") or [], "ingress")
     _append_table("By Task (CLHUB_TASK_ID):", data.get("by_task") or [], "task_id")
     _append_table("By Worktree:", data.get("by_worktree") or [], "worktree")
     return "\n".join(lines)
@@ -605,6 +613,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_wt.add_argument("--limit", type=int, default=25)
     p_wt.add_argument("--json", action="store_true")
 
+    p_models = sub.add_parser("models", help="Rank models by cost and token usage")
+    p_models.add_argument("--since", default="7d")
+    p_models.add_argument("--limit", type=int, default=25)
+    p_models.add_argument("--json", action="store_true")
+
+    p_proto = sub.add_parser("protocols", aliases=["ingress"], help="Rank ingress protocols by request volume and cost")
+    p_proto.add_argument("--since", default="7d")
+    p_proto.add_argument("--limit", type=int, default=25)
+    p_proto.add_argument("--json", action="store_true")
+
     p_tail = sub.add_parser("tail", help="Show most recent recorded requests")
     p_tail.add_argument("--limit", type=int, default=20)
     p_tail.add_argument("--task", dest="task_id")
@@ -627,7 +645,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[List[str]] = None) -> int:
     args_list = list(argv) if argv is not None else sys.argv[1:]
-    known_cmds = {"summary", "tasks", "worktrees", "tail", "export", "prune", "-h", "--help"}
+    known_cmds = {"summary", "tasks", "worktrees", "models", "protocols", "ingress", "tail", "export", "prune", "-h", "--help"}
     if not args_list or (args_list[0] not in known_cmds):
         args_list = ["summary"] + args_list
 
@@ -666,6 +684,24 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(json.dumps({"window": args.since, "worktrees": rows}, indent=2, ensure_ascii=False))
         else:
             print(format_group_table(f"CLHUB LEDGER BY WORKTREE (window={args.since})", rows, "worktree"))
+        return 0
+
+    if cmd == "models":
+        since_sec = parse_since_duration(args.since)
+        rows = ledger.group_breakdown("model", since_seconds=since_sec, limit=args.limit)
+        if args.json:
+            print(json.dumps({"window": args.since, "models": rows}, indent=2, ensure_ascii=False))
+        else:
+            print(format_group_table(f"CLHUB LEDGER BY MODEL (window={args.since})", rows, "model"))
+        return 0
+
+    if cmd in ("protocols", "ingress"):
+        since_sec = parse_since_duration(args.since)
+        rows = ledger.group_breakdown("ingress", since_seconds=since_sec, limit=args.limit)
+        if args.json:
+            print(json.dumps({"window": args.since, "protocols": rows}, indent=2, ensure_ascii=False))
+        else:
+            print(format_group_table(f"CLHUB LEDGER BY INGRESS PROTOCOL (window={args.since})", rows, "ingress"))
         return 0
 
     if cmd == "tail":
