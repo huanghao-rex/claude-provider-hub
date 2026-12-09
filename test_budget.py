@@ -203,6 +203,83 @@ class TestBudgetGuardrails(unittest.TestCase):
             self.assertEqual(dg_rows[0]["scenario"], "budget_downgrade")
             self.assertEqual(dg_rows[0]["cost_usd"], 0.0)
 
+    def test_soft_threshold_warning_cli_and_response_header(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = os.path.join(td, "budgets.json")
+            db_path = os.path.join(td, "ledger.sqlite3")
+            breaker_file = os.path.join(td, "breaker.json")
+            tok = "local_tok_unit_softwarn_123456"
+
+            lg = ledger.UsageLedger(db_path=db_path)
+            lg.record(provider="deepseek", model="deepseek-chat", task_id="T-WARN", cost_usd=0.82)
+
+            with mock.patch.dict(os.environ, {"CLHUB_BUDGET_FILE": cfg_path, "CLHUB_LEDGER_DB": db_path}):
+                buf = io.StringIO()
+                with mock.patch("sys.stdout", buf):
+                    rc = budget.main(["set", "--task", "T-WARN", "--limit", "1.0", "--warn-pct", "80", "--json"])
+                self.assertEqual(rc, 0)
+                st = json.loads(buf.getvalue())
+                self.assertEqual(st["warn_pct"], 80.0)
+                self.assertTrue(st["tasks"][0]["warning"])
+                self.assertFalse(st["tasks"][0]["exceeded"])
+                self.assertIn("WARN", budget.format_budget_status(st))
+
+                dec = budget.evaluate_budget("deepseek", "T-WARN", ledger=lg, config_path=cfg_path)
+                self.assertTrue(dec.allowed)
+                self.assertFalse(dec.exceeded)
+                self.assertTrue(dec.warning)
+                self.assertAlmostEqual(dec.pct_used or 0.0, 82.0, places=1)
+
+                ds_provider = {
+                    "id": "deepseek",
+                    "name": "DeepSeek",
+                    "protocol": "anthropic",
+                    "auth": "api",
+                    "base_url": "https://upstream.example.test/anthropic",
+                    "default_model": "deepseek-chat",
+                    "models": ["deepseek-chat"],
+                }
+                ok_body = json.dumps({
+                    "id": "msg_sw_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "deepseek-chat",
+                    "content": [{"type": "text", "text": "SOFT_WARN_OK"}],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 10, "output_tokens": 5},
+                }).encode("utf-8")
+
+                class _FakeOpener:
+                    def open(self, req, timeout=120):
+                        return _DummyResp(ok_body)
+
+                with (
+                    mock.patch.object(bridge, "is_client_disconnected", return_value=False),
+                    mock.patch.object(bridge, "get_or_create_bridge_token", return_value=tok),
+                    mock.patch.object(bridge, "get_provider", return_value=ds_provider),
+                    mock.patch.object(bridge, "get_provider_key", return_value="stub_val"),
+                    mock.patch.dict(os.environ, {"CLHUB_BREAKER_STATE_FILE": breaker_file}),
+                    mock.patch("urllib.request.build_opener", return_value=_FakeOpener()),
+                ):
+                    h = _MemHandler(
+                        "/providers/deepseek/tasks/T-WARN/v1/messages",
+                        {"Host": "127.0.0.1:58488", "x-api-key": tok},
+                        {"model": "deepseek-chat", "messages": [{"role": "user", "content": "hi"}]},
+                    )
+                    h.do_POST()
+                    self.assertEqual(h.status_code, 200)
+                    warn_hdr = h.response_headers.get("x-clhub-budget-warning", "")
+                    self.assertIn("soft_warn", warn_hdr)
+                    self.assertIn("82.0%", warn_hdr)
+
+                # Setting --warn-pct 0 disables soft warnings
+                buf_off = io.StringIO()
+                with mock.patch("sys.stdout", buf_off):
+                    self.assertEqual(budget.main(["set", "--warn-pct", "0", "--json"]), 0)
+                dec_off = budget.evaluate_budget("deepseek", "T-WARN", ledger=lg, config_path=cfg_path)
+                self.assertTrue(dec_off.allowed)
+                self.assertFalse(dec_off.warning)
+
 
 if __name__ == "__main__":
     unittest.main()

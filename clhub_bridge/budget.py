@@ -29,6 +29,7 @@ from .ledger import ZERO_COST_PROVIDERS, UsageLedger, get_ledger
 DEFAULT_BUDGET_FILE = os.path.expanduser("~/.config/clhub/budgets.json")
 VALID_ACTIONS = ("downgrade", "block", "warn")
 DEFAULT_DOWNGRADE_PROVIDERS: Tuple[str, ...] = ("agy", "ollama")
+DEFAULT_WARN_PCT = 80.0
 
 
 def budget_config_path(config_path: Optional[str] = None) -> str:
@@ -42,6 +43,7 @@ def default_budget_config() -> Dict[str, Any]:
         "schema_version": 1,
         "daily_usd": None,
         "default_task_usd": None,
+        "warn_pct": DEFAULT_WARN_PCT,
         "action": "downgrade",
         "downgrade_providers": list(DEFAULT_DOWNGRADE_PROVIDERS),
         "tasks": {},
@@ -65,6 +67,13 @@ def load_budget_config(config_path: Optional[str] = None) -> Dict[str, Any]:
         cfg["daily_usd"] = max(0.0, float(raw["daily_usd"]))
     if raw.get("default_task_usd") is not None:
         cfg["default_task_usd"] = max(0.0, float(raw["default_task_usd"]))
+    if raw.get("warn_pct") is not None:
+        try:
+            wp = float(raw["warn_pct"])
+            if 0.0 <= wp <= 100.0:
+                cfg["warn_pct"] = round(wp, 2)
+        except (TypeError, ValueError):
+            pass
     act = str(raw.get("action") or "downgrade").strip().lower()
     if act in VALID_ACTIONS:
         cfg["action"] = act
@@ -130,6 +139,8 @@ class BudgetDecision:
     limit_usd: Optional[float]
     downgrade_providers: Tuple[str, ...]
     reason: str
+    warning: bool = False
+    pct_used: Optional[float] = None
 
 
 def evaluate_budget(
@@ -172,7 +183,10 @@ def evaluate_budget(
     lg = ledger or get_ledger()
     eff_task = (task_id or "").strip() or "unscoped"
     global_action = cfg.get("action") or "downgrade"
+    warn_pct = float(cfg.get("warn_pct", DEFAULT_WARN_PCT) or 0.0)
     dp = tuple(cfg.get("downgrade_providers") or DEFAULT_DOWNGRADE_PROVIDERS)
+
+    soft_warn_hit: Optional[BudgetDecision] = None
 
     # 1. Check per-task budget first (explicit task rule or default_task_usd for scoped tasks)
     task_rule = (cfg.get("tasks") or {}).get(eff_task)
@@ -187,6 +201,7 @@ def evaluate_budget(
 
     if task_limit is not None:
         task_spent = float(lg.summary(since_seconds=None, task_id=eff_task)["totals"]["cost_usd"])
+        task_pct = round((task_spent / task_limit) * 100.0, 1) if task_limit > 0 else 100.0
         if task_spent >= task_limit:
             reason = (
                 f"Task '{eff_task}' spend ${task_spent:.4f} reached limit ${task_limit:.4f} USD "
@@ -201,12 +216,31 @@ def evaluate_budget(
                 limit_usd=task_limit,
                 downgrade_providers=dp,
                 reason=reason,
+                warning=True,
+                pct_used=task_pct,
+            )
+        if warn_pct > 0 and task_pct >= warn_pct:
+            soft_warn_hit = BudgetDecision(
+                allowed=True,
+                exceeded=False,
+                action="allow",
+                scope="task",
+                spent_usd=task_spent,
+                limit_usd=task_limit,
+                downgrade_providers=dp,
+                reason=(
+                    f"Task '{eff_task}' spend ${task_spent:.4f} reached {task_pct:.1f}% of "
+                    f"${task_limit:.4f} USD limit (soft warn at {warn_pct:.0f}%)"
+                ),
+                warning=True,
+                pct_used=task_pct,
             )
 
     # 2. Check rolling 24h global daily budget
     if cfg.get("daily_usd") is not None:
         daily_limit = float(cfg["daily_usd"])
         daily_spent = float(lg.summary(since_seconds=86400.0)["totals"]["cost_usd"])
+        daily_pct = round((daily_spent / daily_limit) * 100.0, 1) if daily_limit > 0 else 100.0
         if daily_spent >= daily_limit:
             reason = (
                 f"Rolling 24h spend ${daily_spent:.4f} reached daily limit ${daily_limit:.4f} USD "
@@ -221,7 +255,28 @@ def evaluate_budget(
                 limit_usd=daily_limit,
                 downgrade_providers=dp,
                 reason=reason,
+                warning=True,
+                pct_used=daily_pct,
             )
+        if soft_warn_hit is None and warn_pct > 0 and daily_pct >= warn_pct:
+            soft_warn_hit = BudgetDecision(
+                allowed=True,
+                exceeded=False,
+                action="allow",
+                scope="daily",
+                spent_usd=daily_spent,
+                limit_usd=daily_limit,
+                downgrade_providers=dp,
+                reason=(
+                    f"Rolling 24h spend ${daily_spent:.4f} reached {daily_pct:.1f}% of "
+                    f"${daily_limit:.4f} USD daily limit (soft warn at {warn_pct:.0f}%)"
+                ),
+                warning=True,
+                pct_used=daily_pct,
+            )
+
+    if soft_warn_hit is not None:
+        return soft_warn_hit
 
     return BudgetDecision(
         allowed=True,
@@ -242,20 +297,27 @@ def collect_budget_status(
 ) -> Dict[str, Any]:
     cfg = load_budget_config(config_path)
     lg = ledger or get_ledger()
+    warn_pct = float(cfg.get("warn_pct", DEFAULT_WARN_PCT) or 0.0)
     daily_spent = float(lg.summary(since_seconds=86400.0)["totals"]["cost_usd"])
     daily_limit = cfg.get("daily_usd")
     daily_pct = round((daily_spent / daily_limit) * 100.0, 1) if (daily_limit and daily_limit > 0) else None
+    daily_exceeded = daily_limit is not None and daily_spent >= float(daily_limit)
+    daily_warning = (not daily_exceeded) and warn_pct > 0 and (daily_pct is not None and daily_pct >= warn_pct)
 
     task_statuses: List[Dict[str, Any]] = []
     for tid, rule in sorted((cfg.get("tasks") or {}).items()):
         t_spent = float(lg.summary(since_seconds=None, task_id=tid)["totals"]["cost_usd"])
         t_lim = float(rule["limit_usd"])
+        t_pct = round((t_spent / t_lim) * 100.0, 1) if t_lim > 0 else 100.0
+        t_exceeded = t_spent >= t_lim
+        t_warning = (not t_exceeded) and warn_pct > 0 and t_pct >= warn_pct
         task_statuses.append({
             "task_id": tid,
             "spent_usd": round(t_spent, 6),
             "limit_usd": round(t_lim, 6),
-            "pct_used": round((t_spent / t_lim) * 100.0, 1) if t_lim > 0 else 100.0,
-            "exceeded": t_spent >= t_lim,
+            "pct_used": t_pct,
+            "exceeded": t_exceeded,
+            "warning": t_warning,
             "action": rule.get("action") or cfg.get("action") or "downgrade",
         })
 
@@ -263,11 +325,13 @@ def collect_budget_status(
         "config_path": budget_config_path(config_path),
         "active": has_active_limits(cfg),
         "action": cfg.get("action") or "downgrade",
+        "warn_pct": warn_pct,
         "downgrade_providers": cfg.get("downgrade_providers") or list(DEFAULT_DOWNGRADE_PROVIDERS),
         "daily_usd": daily_limit,
         "daily_spent_24h_usd": round(daily_spent, 6),
         "daily_pct_used": daily_pct,
-        "daily_exceeded": (daily_limit is not None and daily_spent >= float(daily_limit)),
+        "daily_exceeded": daily_exceeded,
+        "daily_warning": daily_warning,
         "default_task_usd": cfg.get("default_task_usd"),
         "tasks": task_statuses,
     }
@@ -277,10 +341,12 @@ def format_budget_status(st: Dict[str, Any]) -> str:
     lines = ["=== CLHUB BUDGET GUARDRAILS ==="]
     lines.append(f"Config File     : {st['config_path']}")
     lines.append(f"Enforcement     : {'ACTIVE' if st['active'] else 'DISABLED (no limits configured)'}")
-    lines.append(f"Default Action  : {st['action']} (downgrade_to={','.join(st['downgrade_providers'])})")
+    warn_pct = float(st.get("warn_pct", DEFAULT_WARN_PCT) or 0.0)
+    warn_txt = f"soft_warn={warn_pct:.0f}%" if warn_pct > 0 else "soft_warn=off"
+    lines.append(f"Default Action  : {st['action']} (downgrade_to={','.join(st['downgrade_providers'])}, {warn_txt})")
     if st["daily_usd"] is not None:
         pct = f"{st['daily_pct_used']:.1f}%" if st["daily_pct_used"] is not None else "-"
-        flag = " [EXCEEDED]" if st["daily_exceeded"] else ""
+        flag = " [EXCEEDED]" if st["daily_exceeded"] else (" [WARN]" if st.get("daily_warning") else "")
         lines.append(
             f"Daily Cap (24h) : ${st['daily_spent_24h_usd']:.4f} / ${float(st['daily_usd']):.4f} USD ({pct}){flag}"
         )
@@ -298,7 +364,7 @@ def format_budget_status(st: Dict[str, Any]) -> str:
         lines.append(f"{'TASK':<22} {'SPENT':>10} {'LIMIT':>10} {'USED':>8} {'ACTION':<10} {'STATE'}")
         lines.append("-" * 74)
         for t in st["tasks"]:
-            state = "EXCEEDED" if t["exceeded"] else "OK"
+            state = "EXCEEDED" if t["exceeded"] else ("WARN" if t.get("warning") else "OK")
             lines.append(
                 f"{t['task_id'][:21]:<22} ${t['spent_usd']:>9.4f} ${t['limit_usd']:>9.4f} "
                 f"{t['pct_used']:>7.1f}% {t['action']:<10} {state}"
@@ -322,6 +388,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_set.add_argument("--task", dest="task_id", help="Specific task ID to set a cap for")
     p_set.add_argument("--limit", type=float, dest="task_limit", help="USD limit for --task")
     p_set.add_argument("--action", choices=VALID_ACTIONS, help="Action when exceeded: downgrade, block, or warn")
+    p_set.add_argument("--warn-pct", type=float, dest="warn_pct", help="Soft warning threshold percent (0-100, default 80; 0 disables)")
     p_set.add_argument("--downgrade", help="Comma-separated zero-cost fallback providers (e.g. agy,ollama)")
     p_set.add_argument("--json", action="store_true")
 
@@ -373,6 +440,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                 return 2
             cfg["default_task_usd"] = round(float(args.default_task), 6)
             changed = True
+        if args.warn_pct is not None:
+            if args.warn_pct < 0 or args.warn_pct > 100:
+                print("clhub budget error: --warn-pct must be between 0 and 100", file=sys.stderr)
+                return 2
+            cfg["warn_pct"] = round(float(args.warn_pct), 2)
+            changed = True
         if args.task_id:
             if args.task_limit is None or args.task_limit < 0:
                 print("clhub budget error: --task requires --limit <usd> (>= 0)", file=sys.stderr)
@@ -391,7 +464,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 cfg["downgrade_providers"] = provs
                 changed = True
         if not changed:
-            print("clhub budget set: specify at least one of --daily, --default-task, --task/--limit, --action, or --downgrade", file=sys.stderr)
+            print("clhub budget set: specify at least one of --daily, --default-task, --task/--limit, --action, --warn-pct, or --downgrade", file=sys.stderr)
             return 2
         save_budget_config(cfg)
         st = collect_budget_status()
@@ -427,6 +500,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             "task_id": args.task_id or "unscoped",
             "allowed": dec.allowed,
             "exceeded": dec.exceeded,
+            "warning": dec.warning,
+            "pct_used": dec.pct_used,
             "action": dec.action,
             "scope": dec.scope,
             "spent_usd": round(dec.spent_usd, 6),
@@ -437,7 +512,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.json:
             print(json.dumps(payload, indent=2, ensure_ascii=False))
         else:
-            verdict = "ALLOW" if dec.allowed else dec.action.upper()
+            verdict = "WARN" if (dec.allowed and dec.warning) else ("ALLOW" if dec.allowed else dec.action.upper())
             print(f"[{verdict}] provider={args.provider} task={payload['task_id']} -> {dec.reason}")
         return 0 if dec.allowed else 1
 

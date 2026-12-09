@@ -1904,6 +1904,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
         self._ingress_sse_event = ""
         self._ingress_model = None
         self._req_start_mono = time.monotonic()
+        self._budget_warning_header = None
         self._task_id, self._worktree = extract_request_context(self.path, self.headers)
 
         route_provider, endpoint_kind = parse_ingress_route(self.path)
@@ -1993,6 +1994,10 @@ class ClagyHandler(BaseHTTPRequestHandler):
             budget_dec = evaluate_budget(provider_id, self._task_id, ledger=get_ledger())
             if budget_dec.exceeded:
                 if budget_dec.action == "warn":
+                    self._budget_warning_header = (
+                        f"{budget_dec.scope}; state=exceeded; spent={budget_dec.spent_usd:.4f}; "
+                        f"limit={float(budget_dec.limit_usd or 0.0):.4f}"
+                    )
                     self.log_message(
                         "WARN [BUDGET] provider=%s task=%s %s",
                         provider_id, self._task_id, budget_dec.reason,
@@ -2059,6 +2064,17 @@ class ClagyHandler(BaseHTTPRequestHandler):
                     )
                     return
 
+            elif budget_dec.warning:
+                pct_val = budget_dec.pct_used if budget_dec.pct_used is not None else 0.0
+                self._budget_warning_header = (
+                    f"{budget_dec.scope}; state=soft_warn; used={pct_val:.1f}%; "
+                    f"spent={budget_dec.spent_usd:.4f}; limit={float(budget_dec.limit_usd or 0.0):.4f}"
+                )
+                self.log_message(
+                    "WARN [BUDGET_SOFT] provider=%s task=%s %s",
+                    provider_id, self._task_id, budget_dec.reason,
+                )
+
             if protocol == "openai-chat":
                 self.handle_openai_chat(provider, req_data)
             elif protocol == "anthropic":
@@ -2068,6 +2084,11 @@ class ClagyHandler(BaseHTTPRequestHandler):
         finally:
             if has_counter:
                 server.end_request()
+
+    def _emit_budget_warning_header(self):
+        hdr = getattr(self, "_budget_warning_header", None)
+        if hdr:
+            self.send_header("x-clhub-budget-warning", hdr)
 
     def _log_usage_summary(self, scenario, provider_id, model, in_tok, cache_read, cache_create, out_tok):
         denom = max(0, int(in_tok or 0)) + max(0, int(cache_read or 0)) + max(0, int(cache_create or 0))
@@ -2191,6 +2212,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
             self.send_header('Connection', 'close')
             if cross_provider:
                 self.send_header('x-clhub-routed-provider', pid)
+            self._emit_budget_warning_header()
             self.end_headers()
 
             translator = OpenAIToAnthropicSSETranslator(msg_id, target_model, est_input_tokens=est_in)
@@ -2270,6 +2292,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
             self.send_header('Connection', 'close')
             if cross_provider:
                 self.send_header('x-clhub-routed-provider', pid)
+            self._emit_budget_warning_header()
             self.end_headers()
             self.wfile.write(self._format_ingress_json_body(resp_body, model=target_model))
 
@@ -2437,6 +2460,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
                     self.send_header("x-clhub-context", context_adjustment)
                 if fallback:
                     self.send_header("x-clhub-routed-provider", pid)
+                self._emit_budget_warning_header()
                 self.send_header("Transfer-Encoding", "chunked")
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Connection", "close")
@@ -2513,6 +2537,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
                     self.send_header("x-clhub-context", context_adjustment)
                 if fallback:
                     self.send_header("x-clhub-routed-provider", pid)
+                self._emit_budget_warning_header()
                 self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(self._format_ingress_json_body(raw_body, model=target_model))
