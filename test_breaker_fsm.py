@@ -114,9 +114,21 @@ class TestCircuitBreakerTLAInvariants(unittest.TestCase):
         from clhub_bridge import ops
 
         t0 = 6_000_000.0
-        self.breaker.record_failure("gemini", ErrorKind.QUOTA_EXHAUSTED, retry_after=600, reason="429", now=t0)
+        self.breaker.record_failure(
+            "gemini",
+            ErrorKind.QUOTA_EXHAUSTED,
+            retry_after=600,
+            reason='Upstream error (503): [{\n  "error": {\n    "code": 503\n  }\n}]',
+            now=t0,
+        )
 
         with mock.patch.dict(os.environ, {"CLHUB_BREAKER_STATE_FILE": self.state_path}):
+            table = ops.format_breaker_snapshot(self.breaker.snapshot(now=t0 + 1))
+            gemini_lines = [ln for ln in table.splitlines() if ln.startswith("gemini")]
+            self.assertEqual(len(gemini_lines), 1)
+            self.assertNotIn("\n", gemini_lines[0])
+            self.assertIn("Upstream error (503):", gemini_lines[0])
+
             buf = io.StringIO()
             with mock.patch("sys.stdout", buf):
                 rc = ops.main(["breaker", "--json"])

@@ -115,7 +115,7 @@ def format_breaker_snapshot(snap: Dict[str, Any]) -> str:
             cd_str = "-"
         fails = int(info.get("consecutive") or 0)
         kind = str(info.get("kind") or "-")
-        reason = str(info.get("reason") or "-")
+        reason = " ".join(str(info.get("reason") or "-").split())
         if len(reason) > 48:
             reason = reason[:45] + "..."
         lines.append(f"{pid:<12} {state:<18} {cd_str:<10} {fails:<6} {kind:<16} {reason}")
