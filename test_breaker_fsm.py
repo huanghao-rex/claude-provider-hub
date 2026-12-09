@@ -80,6 +80,58 @@ class TestCircuitBreakerTLAInvariants(unittest.TestCase):
             self.assertEqual(cooldown, 0)
         self.assertTrue(self.breaker.evaluate("gemini", now=t0 + 10)[0])
 
+    def test_snapshot_reports_all_fsm_states_and_reset_clears(self) -> None:
+        t0 = 5_000_000.0
+        self.breaker.record_failure("qwen", ErrorKind.RETRYABLE, reason="502", now=t0)
+        self.breaker.record_failure("gemini", ErrorKind.QUOTA_EXHAUSTED, reason="429", now=t0)
+        self.breaker.record_failure("deepseek", ErrorKind.QUOTA_EXHAUSTED, retry_after=10, reason="429", now=t0)
+
+        snap_open = self.breaker.snapshot(now=t0 + 15)
+        self.assertEqual(snap_open["providers"]["qwen"]["state"], "CLOSED")
+        self.assertEqual(snap_open["providers"]["gemini"]["state"], "OPEN")
+        self.assertEqual(snap_open["providers"]["deepseek"]["state"], "HALF_OPEN_READY")
+        self.assertEqual(snap_open["open_providers"], ["gemini"])
+        self.assertEqual(snap_open["half_open_providers"], ["deepseek"])
+
+        ok, _, _ = self.breaker.try_acquire_probe("deepseek", now=t0 + 15)
+        self.assertTrue(ok)
+        snap_probing = self.breaker.snapshot(now=t0 + 16)
+        self.assertEqual(snap_probing["providers"]["deepseek"]["state"], "HALF_OPEN_PROBING")
+        self.assertGreater(snap_probing["providers"]["deepseek"]["probe_remaining_seconds"], 0)
+
+        cleared_one = self.breaker.reset("gemini")
+        self.assertEqual(cleared_one, ["gemini"])
+        self.assertNotIn("gemini", self.breaker.snapshot(now=t0 + 16)["providers"])
+
+        cleared_all = self.breaker.reset(None)
+        self.assertEqual(cleared_all, ["deepseek", "qwen"])
+        self.assertEqual(self.breaker.snapshot(now=t0 + 16)["providers"], {})
+
+    def test_bridge_ops_cli_breaker_status_and_reset(self) -> None:
+        import io
+        import json
+        from unittest import mock
+        from clhub_bridge import ops
+
+        t0 = 6_000_000.0
+        self.breaker.record_failure("gemini", ErrorKind.QUOTA_EXHAUSTED, retry_after=600, reason="429", now=t0)
+
+        with mock.patch.dict(os.environ, {"CLHUB_BREAKER_STATE_FILE": self.state_path}):
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                rc = ops.main(["breaker", "--json"])
+            self.assertEqual(rc, 0)
+            data = json.loads(buf.getvalue())
+            self.assertIn("gemini", data["providers"])
+
+            buf_reset = io.StringIO()
+            with mock.patch("sys.stdout", buf_reset):
+                rc_reset = ops.main(["breaker", "reset", "gemini", "--json"])
+            self.assertEqual(rc_reset, 0)
+            reset_data = json.loads(buf_reset.getvalue())
+            self.assertEqual(reset_data["cleared"], ["gemini"])
+            self.assertEqual(reset_data["breakers"]["providers"], {})
+
 
 if __name__ == "__main__":
     unittest.main()

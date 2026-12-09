@@ -14,6 +14,7 @@ import stat
 import sys
 import urllib.request
 
+from clhub_bridge.breaker import CircuitBreaker
 import config_snapshot
 import upgrade
 
@@ -114,6 +115,7 @@ def inspect_bridge(
     home_dir: Path | None = None,
     port: int = DEFAULT_BRIDGE_PORT,
     check_live: bool = True,
+    breaker_state_file: Path | None = None,
 ) -> dict:
     home = (home_dir or Path.home()).resolve()
     token_file = home / ".claude-agy" / "bridge_token"
@@ -140,11 +142,35 @@ def inspect_bridge(
             if not fingerprint_match:
                 issues.append(
                     f"Running bridge on 127.0.0.1:{port} is stale (fingerprint mismatch); "
-                    f"run python3 {repo_dir / 'bridge.py'} --stop"
+                    f"run clhub bridge restart"
                 )
         raw_active = health.get("active_requests")
         if isinstance(raw_active, int) and not isinstance(raw_active, bool):
             active_requests = raw_active
+
+    breaker_path = (
+        str(breaker_state_file)
+        if breaker_state_file is not None
+        else (
+            str(home / ".claude-agy" / "breaker.json")
+            if home_dir is not None
+            else None
+        )
+    )
+    open_breakers: list[str] = []
+    try:
+        breaker_snap = CircuitBreaker(state_path=breaker_path).snapshot()
+        open_breakers = list(breaker_snap.get("open_providers") or [])
+        for pid in open_breakers:
+            entry = (breaker_snap.get("providers") or {}).get(pid) or {}
+            rem = entry.get("remaining_seconds", 0)
+            kind = entry.get("kind", "cooldown")
+            issues.append(
+                f"Provider '{pid}' circuit breaker is OPEN ({rem}s remaining, {kind}); "
+                f"run 'clhub bridge breaker reset {pid}' once recovered"
+            )
+    except Exception:
+        pass
 
     status = "warn" if issues else "ok"
     return {
@@ -156,6 +182,7 @@ def inspect_bridge(
         "active_requests": active_requests,
         "token_file_present": token_present,
         "token_file_mode_ok": token_mode_ok,
+        "open_breakers": open_breakers,
         "issues": issues,
     }
 
@@ -405,7 +432,9 @@ def collect_doctor_report(
             f"If bridge issues appear on newer Claude CLI, run 'clhub rollback {rec_ver}'."
         )
     if bridge["running"] and bridge["fingerprint_match"] is False:
-        recommendations.append(f"Restart stale bridge daemon: python3 {repo_dir / 'bridge.py'} --stop")
+        recommendations.append("Restart stale bridge daemon: clhub bridge restart")
+    for pid in bridge.get("open_breakers") or []:
+        recommendations.append(f"Reset circuit breaker after provider recovers: clhub bridge breaker reset {pid}")
     for warn in providers["permission_warnings"]:
         recommendations.append(warn)
     if maintenance["snapshot_count"] == 0:

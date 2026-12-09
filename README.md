@@ -268,15 +268,28 @@ clhub snapshot restore <snapshot_id>
 clhub snapshot delete <snapshot_id>
 ```
 
-### 5. Managing Background Bridge Daemon
+### 5. Managing Background Bridge Daemon & Circuit Breakers
 
 ```bash
-# Check status
-python3 /path/to/claude-provider-hub/bridge.py --status
+# Inspect live bridge health, warm pool hit rate, telemetry, upstream retries & circuit breakers
+clhub bridge status
+clhub bridge status --json
 
-# Stop bridge
-python3 /path/to/claude-provider-hub/bridge.py --stop
+# Inspect or manually reset provider circuit breakers (after top-up / key fix / recovery)
+clhub bridge breaker
+clhub bridge breaker reset gemini
+clhub bridge breaker reset --all
+
+# Start, stop, or restart the local bridge daemon
+clhub bridge start
+clhub bridge stop
+clhub bridge restart
 ```
+
+Optional upstream retry environment variables (pre-stream only, never retries after SSE bytes start):
+- `CLHUB_UPSTREAM_MAX_RETRIES`: Bounded retries for transient `429`/`408`/`500`/`502`/`503`/`504`/`529` or network errors on direct requests (default: `2`).
+- `CLHUB_UPSTREAM_FALLBACK_RETRIES`: Retries inside cross-provider fallback hops (default: `0` for fast failover).
+- `CLHUB_UPSTREAM_RETRY_BASE_SEC` / `CLHUB_UPSTREAM_RETRY_MAX_WAIT_SEC`: Exponential backoff base and cap in seconds (defaults: `0.5` / `5.0`; `Retry-After` headers longer than the cap fail fast and propagate to the circuit breaker).
 
 ---
 

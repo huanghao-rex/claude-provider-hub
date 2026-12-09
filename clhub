@@ -261,6 +261,7 @@ print("  clhub <provider> [claude args...]             # Run with specific provi
 print("  <alias> [claude args...]                      # Run directly via alias (e.g. clds, clcd, clqw, clge, clagy)")
 print("  clhub list [--json]                           # List providers and key status")
 print("  clhub doctor [--json] [--offline] [--refresh] # Unified health & config diagnostics")
+print("  clhub bridge <status|breaker|start|stop|restart> # Inspect bridge, telemetry & circuit breakers")
 print("  clhub key set <provider>                      # Configure API key for provider")
 print("  clhub check <provider> [--dry-run] [--json]   # Probe or inspect provider configuration")
 print("  clhub sync-models [provider|all]              # Sync live model lists into local cache")
@@ -739,6 +740,10 @@ validate_account_id(sys.argv[1])
           else
             exec env CLHUB_AGY_REAL_HOME="$REAL_HOME_VAL" CLHUB_AGY_ACTIVE_ACCOUNT="$PICK_ID" "$AGY_BIN_CMD" "${CMD_ARGS[@]+"${CMD_ARGS[@]}"}"
           fi ;;
+        bridge)
+          shift
+          PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m clhub_bridge.ops "$@"
+          exit $? ;;
         doctor) shift; python3 "$DIR/doctor.py" "$@"; exit $? ;;
         run) shift; TARGET_PROVIDER="${1:-agy}"; shift ;;
         agy|codex|deepseek|grok|zai|qwen|kimi|mimo|minimax|ollama|gemini)

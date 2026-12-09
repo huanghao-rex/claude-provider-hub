@@ -242,6 +242,78 @@ class CircuitBreaker:
 
         return self._with_lock(_op)
 
+    def snapshot(self, now: Optional[float] = None) -> Dict[str, Any]:
+        """Return a read-only snapshot of all tracked provider circuit breakers under lock."""
+        ts = time.time() if now is None else now
+
+        def _op(doc: Dict[str, Any]) -> Dict[str, Any]:
+            providers = doc.get("providers") or {}
+            entries: Dict[str, Dict[str, Any]] = {}
+            open_providers: List[str] = []
+            half_open_providers: List[str] = []
+            for pid in sorted(providers.keys()):
+                raw = providers.get(pid)
+                if not isinstance(raw, dict):
+                    continue
+                cooldown_until = float(raw.get("cooldown_until") or 0)
+                probe_until = float(raw.get("half_open_probe_until") or 0)
+                remaining = max(0, int(cooldown_until - ts + 0.999)) if cooldown_until > ts else 0
+                probe_remaining = max(0, int(probe_until - ts + 0.999)) if probe_until > ts else 0
+
+                if cooldown_until > 0 and ts < cooldown_until:
+                    state = "OPEN"
+                    open_providers.append(pid)
+                elif cooldown_until > 0 and ts >= cooldown_until:
+                    if probe_until > ts:
+                        state = "HALF_OPEN_PROBING"
+                    else:
+                        state = "HALF_OPEN_READY"
+                    half_open_providers.append(pid)
+                else:
+                    state = "CLOSED"
+
+                entries[pid] = {
+                    "state": state,
+                    "remaining_seconds": remaining,
+                    "probe_remaining_seconds": probe_remaining,
+                    "consecutive": int(raw.get("consecutive") or 0),
+                    "backoff_step": int(raw.get("backoff_step") or 0),
+                    "kind": str(raw.get("kind") or ""),
+                    "reason": str(raw.get("reason") or ""),
+                    "last_failure": raw.get("last_failure"),
+                    "cooldown_until": cooldown_until,
+                }
+            return {
+                "state_path": self.state_path,
+                "open_count": len(open_providers),
+                "open_providers": open_providers,
+                "half_open_providers": half_open_providers,
+                "providers": entries,
+            }
+
+        return self._with_lock(_op)
+
+    def reset(self, provider_id: Optional[str] = None) -> List[str]:
+        """Clear breaker state for one provider (or all when provider_id is None).
+
+        Returns sorted list of cleared provider IDs.
+        """
+        def _op(doc: Dict[str, Any]) -> List[str]:
+            providers = doc.setdefault("providers", {})
+            if provider_id is None:
+                cleared = sorted(providers.keys())
+                if cleared:
+                    providers.clear()
+                    self._write_doc(doc)
+                return cleared
+            if provider_id in providers:
+                del providers[provider_id]
+                self._write_doc(doc)
+                return [provider_id]
+            return []
+
+        return self._with_lock(_op)
+
 
 def probe_ollama_models(base_url: str, timeout: float = 0.5) -> List[str]:
     """Fast local Ollama reachability & loaded-model check (<500ms)."""

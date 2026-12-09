@@ -63,9 +63,16 @@ from clhub_bridge.agy_usage import (
     model_usage_group,
 )
 from clhub_bridge.telemetry import AnthropicSSEUsageTap, UsageTelemetry
+from clhub_bridge.upstream import (
+    UpstreamOpenError,
+    UpstreamRetryPolicy,
+    UpstreamRetryStats,
+    open_upstream_with_retry,
+)
 
 SESSION_USAGE_LRU = SessionUsageLRU(max_size=100)
 TELEMETRY = UsageTelemetry()
+UPSTREAM_RETRY_STATS = UpstreamRetryStats()
 
 
 def get_circuit_breaker():
@@ -1776,6 +1783,8 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 "warm_agy_sessions": WARM_POOL.size(),
                 "warm_pool": WARM_POOL.stats(),
                 "telemetry": TELEMETRY.snapshot(),
+                "upstream_retry": UPSTREAM_RETRY_STATS.snapshot(),
+                "breakers": get_circuit_breaker().snapshot(),
                 "supported_providers": providers
             }).encode())
             return
@@ -1933,23 +1942,31 @@ class ClagyHandler(BaseHTTPRequestHandler):
         msg_id = f"msg_{uuid.uuid4().hex[:24]}"
         breaker = get_circuit_breaker()
         connect_timeout = 15 if cross_provider else 120
+        retry_policy = UpstreamRetryPolicy.from_env(is_fallback_chain=is_fallback_chain)
 
         try:
-            upstream_resp = urllib.request.urlopen(http_req, timeout=connect_timeout)
-        except urllib.error.HTTPError as e:
-            err_body = e.read().decode('utf-8', errors='ignore')
-            message = f"Upstream error ({e.code}): {err_body}"
-            if raise_prestream:
-                raise PrestreamFailure(e.code, "api_error", message, should_retry=None)
-            breaker.record_failure(pid, classify_upstream_error(e.code, err_body), reason=message[:160])
-            self.send_error_json(e.code, "api_error", message)
+            upstream_resp = open_upstream_with_retry(
+                lambda: urllib.request.urlopen(http_req, timeout=connect_timeout),
+                provider_id=pid,
+                policy=retry_policy,
+                stats=UPSTREAM_RETRY_STATS,
+                is_cancelled=lambda: is_client_disconnected(self.connection),
+                log_fn=self.log_message,
+            )
+        except BrokenPipeError:
             return
-        except Exception as e:
-            message = f"Upstream connection failed: {e}"
+        except UpstreamOpenError as err:
+            err_type = "rate_limit_error" if err.status_code == 429 else "api_error"
             if raise_prestream:
-                raise PrestreamFailure(502, "api_error", message, should_retry=None)
-            breaker.record_failure(pid, ErrorKind.RETRYABLE, reason=message[:160])
-            self.send_error_json(502, "api_error", message)
+                raise PrestreamFailure(
+                    err.status_code,
+                    err_type,
+                    err.message,
+                    retry_after=err.retry_after,
+                    should_retry=err.should_retry,
+                )
+            breaker.record_failure(pid, err.kind, retry_after=err.retry_after, reason=err.message[:160])
+            self.send_error_json(err.status_code, err_type, err.message, err.retry_after, err.should_retry)
             return
 
         est_in = estimate_request_tokens(req_data)
@@ -2141,22 +2158,30 @@ class ClagyHandler(BaseHTTPRequestHandler):
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         http_req = urllib.request.Request(endpoint, data=req_bytes, headers=headers, method="POST")
         breaker = get_circuit_breaker()
+        retry_policy = UpstreamRetryPolicy.from_env(is_fallback_chain=is_fallback_chain)
         try:
-            upstream_resp = opener.open(http_req, timeout=120)
-        except urllib.error.HTTPError as e:
-            err_body = e.read().decode("utf-8", errors="ignore")
-            message = f"Upstream error ({e.code}): {err_body}"
-            if raise_prestream:
-                raise PrestreamFailure(e.code, "api_error", message, should_retry=False)
-            breaker.record_failure(pid, classify_upstream_error(e.code, err_body), reason=message[:160])
-            self.send_error_json(e.code, "api_error", message, should_retry=False)
+            upstream_resp = open_upstream_with_retry(
+                lambda: opener.open(http_req, timeout=120),
+                provider_id=pid,
+                policy=retry_policy,
+                stats=UPSTREAM_RETRY_STATS,
+                is_cancelled=lambda: is_client_disconnected(self.connection),
+                log_fn=self.log_message,
+            )
+        except BrokenPipeError:
             return
-        except Exception as e:
-            message = f"Upstream connection failed: {e}"
+        except UpstreamOpenError as err:
+            err_type = "rate_limit_error" if err.status_code == 429 else "api_error"
             if raise_prestream:
-                raise PrestreamFailure(502, "api_error", message, should_retry=False)
-            breaker.record_failure(pid, ErrorKind.RETRYABLE, reason=message[:160])
-            self.send_error_json(502, "api_error", message, should_retry=False)
+                raise PrestreamFailure(
+                    err.status_code,
+                    err_type,
+                    err.message,
+                    retry_after=err.retry_after,
+                    should_retry=err.should_retry,
+                )
+            breaker.record_failure(pid, err.kind, retry_after=err.retry_after, reason=err.message[:160])
+            self.send_error_json(err.status_code, err_type, err.message, err.retry_after, err.should_retry)
             return
 
         with upstream_resp:
@@ -2258,6 +2283,10 @@ class ClagyHandler(BaseHTTPRequestHandler):
         breaker = get_circuit_breaker()
         for cand in candidates:
             pid = cand.provider.get("id", "unknown")
+            allowed, rem, b_reason = breaker.try_acquire_probe(pid)
+            if not allowed:
+                notes.append(f"{pid}:{b_reason or 'cooldown'}({rem}s)")
+                continue
             cand_req = dict(req_data, model=cand.model)
             self.log_message("Cross-provider fallback attempt: scenario=%s -> provider=%s model=%s",
                              scenario, pid, cand.model)
@@ -2301,7 +2330,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
         if decision.overridden and decision.provider_id != "agy":
             routed_prov = pmap.get(decision.provider_id)
             breaker = get_circuit_breaker()
-            allowed, rem, _ = breaker.evaluate(decision.provider_id)
+            allowed, rem, _ = breaker.try_acquire_probe(decision.provider_id)
             if routed_prov and allowed:
                 self.log_message(
                     "Scenario route: scenario=%s model=%s -> provider=%s model=%s (est_tokens=%d)",

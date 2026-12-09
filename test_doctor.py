@@ -118,7 +118,7 @@ class TestDoctorDiagnostics(unittest.TestCase):
             self.assertEqual(report["sections"]["bridge"]["active_requests"], 2)
             self.assertEqual(report["sections"]["providers"]["status"], "warn")
             self.assertTrue(any("chmod 600" in w for w in report["sections"]["providers"]["permission_warnings"]))
-            self.assertTrue(any("bridge.py --stop" in r for r in report["recommendations"]))
+            self.assertTrue(any("clhub bridge restart" in r for r in report["recommendations"]))
             self.assertTrue(any("snapshot create" in r for r in report["recommendations"]))
 
     def test_doctor_fails_when_claude_cli_missing_or_blocked(self) -> None:
@@ -180,6 +180,33 @@ class TestDoctorDiagnostics(unittest.TestCase):
             self.assertIn("providers", payload["sections"])
             self.assertIn("maintenance", payload["sections"])
             self.assertFalse(payload["sections"]["bridge"]["checked"])
+
+    def test_doctor_warns_on_open_circuit_breakers(self) -> None:
+        from clhub_bridge.breaker import CircuitBreaker, ErrorKind
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            home = tmp_path / "home"
+            self._setup_fake_home(home, link_ok=True)
+            breaker_file = home / ".claude-agy" / "breaker.json"
+            cb = CircuitBreaker(state_path=str(breaker_file))
+            cb.record_failure("gemini", ErrorKind.QUOTA_EXHAUSTED, retry_after=600, reason="429")
+
+            with mock.patch.object(upgrade, "detect_claude_cli", return_value=self._ok_claude()), mock.patch.object(
+                doctor, "_fetch_bridge_health", return_value=None
+            ):
+                report = doctor.collect_doctor_report(
+                    offline=True,
+                    repo_dir=ROOT,
+                    home_dir=home,
+                    snapshot_dir=tmp_path / "snaps",
+                    auto_update_state_file=tmp_path / "au.json",
+                    launch_agent_plist=tmp_path / "missing.plist",
+                )
+            self.assertEqual(report["overall_status"], "warn")
+            self.assertEqual(report["sections"]["bridge"]["status"], "warn")
+            self.assertEqual(report["sections"]["bridge"]["open_breakers"], ["gemini"])
+            self.assertTrue(any("clhub bridge breaker reset gemini" in r for r in report["recommendations"]))
 
 
 if __name__ == "__main__":
