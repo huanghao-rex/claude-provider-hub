@@ -44,6 +44,7 @@ RELEASE_FILES: tuple[str, ...] = (
     "clhub_bridge/ledger.py",
     "clhub_bridge/ops.py",
     "clhub_bridge/orchestrator.py",
+    "clhub_bridge/ping.py",
     "clhub_bridge/pricing.py",
     "clhub_bridge/router.py",
     "clhub_bridge/telemetry.py",

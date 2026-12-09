@@ -2,6 +2,21 @@
 
 All notable changes to `claude-provider-hub` (`clhub`) are documented in this file.
 
+## [0.12.0] - 2026-12-09
+
+### Added
+- **Ledger Governance & Prompt Cache Savings (`clhub ledger stats|prune`, `clhub_bridge/ledger.py`)**:
+  - Added `estimate_cache_savings_usd()` and additive `totals.cache_savings_usd` in `UsageLedger.summary()`, `format_summary()`, and `format_markdown_report()` to quantify USD saved via prompt caching vs. full input pricing.
+  - Added `clhub ledger stats [--json]` showing SQLite DB + WAL disk usage, event count, distinct scope counts, and UTC retention span.
+  - Enhanced `clhub ledger prune` with `--older-than <dur>`, `--dry-run`, `--vacuum` (WAL checkpoint + `VACUUM`), and `--json`.
+- **Zero-Token Provider Connectivity & Latency Probe (`clhub ping`, `clhub_bridge/ping.py`)**:
+  - Added concurrent (`ThreadPoolExecutor`) zero-token prober `clhub ping [provider|--all] [--configured-only] [--timeout 5.0] [--port 58488] [--json]` across local (`agy`, `ollama`, `codex`) and cloud (`openai-chat` / `anthropic`) providers without spending tokens or printing API keys.
+- **Dashboard Read-Only Routing, Custom Pricing, Alerts & Cache Savings (`clhub_bridge/dashboard.py`)**:
+  - Added additive `routing`, `pricing`, and `alerts` (masked `webhook_preview`, zero secrets) snapshots to `collect_dashboard_payload()`.
+  - Added pure-DOM **Smart Routing & Custom Pricing** and **Proactive Alerts** read-only cards to `/dashboard`, plus `cache saved $...` in the Spend KPI card.
+- **Governance & Regression Coverage (`package_release.py`, `test_governance_boundaries.py`, `AGENTS.md`, `test_p4_ledger_ping_dashboard.py`)**:
+  - Added `clhub_bridge/ping.py` to release whitelists, static `~/.claude.json` isolation checks, and `AGENTS.md`, with offline unit test coverage in `test_p4_ledger_ping_dashboard.py`.
+
 ## [0.11.0] - 2026-12-09
 
 ### Added

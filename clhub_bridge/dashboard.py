@@ -18,9 +18,12 @@ import time
 from typing import Any, Dict, List, Optional
 import webbrowser
 
+from .alerts import collect_alert_status
 from .budget import collect_budget_status
 from .ledger import UsageLedger, get_ledger, parse_since_duration
 from .ops import DEFAULT_BRIDGE_PORT, _start_bridge_daemon, fetch_bridge_health
+from .pricing import collect_pricing_table
+from .router import collect_router_status
 
 ALLOWED_WINDOWS = ("24h", "7d", "30d", "all")
 ICON_PATH = Path(__file__).resolve().parent / "clhub-icon.png"
@@ -58,6 +61,65 @@ def normalize_window(raw: Optional[str]) -> str:
     return "7d"
 
 
+def _safe_routing_snapshot(routing: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    if isinstance(routing, dict):
+        raw = routing
+    else:
+        try:
+            raw = collect_router_status()
+        except Exception:
+            raw = {}
+    scenarios = raw.get("scenarios") if isinstance(raw.get("scenarios"), dict) else {}
+    return {
+        "enabled": bool(raw.get("enabled")),
+        "config_exists": bool(raw.get("config_exists")),
+        "longContextThreshold": int(raw.get("longContextThreshold") or 60000),
+        "longContextHysteresisFloor": int(raw.get("longContextHysteresisFloor") or 48000),
+        "scenarios": scenarios,
+    }
+
+
+def _safe_pricing_snapshot(pricing: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    if isinstance(pricing, dict):
+        raw = pricing
+    else:
+        try:
+            raw = collect_pricing_table(custom_only=True)
+        except Exception:
+            raw = {}
+    models = raw.get("models") if isinstance(raw.get("models"), list) else []
+    return {
+        "pricing_file_exists": bool(raw.get("pricing_file_exists")),
+        "custom_count": int(raw.get("custom_count") or 0),
+        "builtin_count": int(raw.get("builtin_count") or 0),
+        "zero_cost_providers": list(raw.get("zero_cost_providers") or []),
+        "models": models[:20],
+    }
+
+
+def _safe_alerts_snapshot(alerts: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    if isinstance(alerts, dict):
+        raw = alerts
+    else:
+        try:
+            raw = collect_alert_status()
+        except Exception:
+            raw = {}
+    recent = raw.get("recent") if isinstance(raw.get("recent"), list) else []
+    events_raw = raw.get("events")
+    events_safe: Any = dict(events_raw) if isinstance(events_raw, dict) else list(events_raw or [])
+    return {
+        "enabled": bool(raw.get("enabled")),
+        "cooldown_seconds": int(raw.get("cooldown_seconds") or 0),
+        "macos_notify": bool(raw.get("macos_notify")),
+        "webhook_configured": bool(raw.get("webhook_configured")),
+        "webhook_preview": str(raw.get("webhook_preview") or ""),
+        "events": events_safe,
+        "recent_count": int(raw.get("recent_count") or len(recent)),
+        "recent": recent[:10],
+    }
+
+
 def collect_dashboard_payload(
     *,
     window: str = "7d",
@@ -65,6 +127,9 @@ def collect_dashboard_payload(
     bridge_info: Optional[Dict[str, Any]] = None,
     breakers: Optional[Dict[str, Any]] = None,
     providers: Optional[List[Dict[str, Any]]] = None,
+    routing: Optional[Dict[str, Any]] = None,
+    pricing: Optional[Dict[str, Any]] = None,
+    alerts: Optional[Dict[str, Any]] = None,
     recent_limit: int = 25,
 ) -> Dict[str, Any]:
     """Assemble a read-only, secret-free JSON snapshot for the local dashboard."""
@@ -76,6 +141,9 @@ def collect_dashboard_payload(
     trend = lg.trend_series(since_seconds=since_sec, window=win)
     recent = lg.recent(limit=max(1, min(100, int(recent_limit))))
     budget = collect_budget_status(ledger=lg)
+    routing_snap = _safe_routing_snapshot(routing)
+    pricing_snap = _safe_pricing_snapshot(pricing)
+    alerts_snap = _safe_alerts_snapshot(alerts)
 
     safe_providers: List[Dict[str, Any]] = []
     for p in providers or []:
@@ -109,6 +177,9 @@ def collect_dashboard_payload(
         },
         "breakers": breakers or {"open_count": 0, "open_providers": [], "half_open_providers": [], "providers": {}},
         "budget": budget,
+        "routing": routing_snap,
+        "pricing": pricing_snap,
+        "alerts": alerts_snap,
         "trend": trend,
         "ledger_24h": summary_24h.get("totals") or {},
         "ledger": {
@@ -917,6 +988,33 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     </article>
   </section>
 
+  <section class="grid-2">
+    <article class="card">
+      <div class="section-head">
+        <div class="section-title-group">
+          <h2 class="section-title">Smart Routing &amp; Custom Pricing</h2>
+          <span class="section-caption" id="routing-caption">Scenario model routing &amp; pricing overrides (read-only)</span>
+        </div>
+        <span class="pill muted" id="routing-pill">DEFAULT</span>
+      </div>
+      <div id="routing-chips" class="chips"></div>
+      <div id="routing-body" class="table-wrap"></div>
+      <div id="pricing-body" style="margin-top:12px;"></div>
+    </article>
+
+    <article class="card">
+      <div class="section-head">
+        <div class="section-title-group">
+          <h2 class="section-title">Proactive Alerts</h2>
+          <span class="section-caption" id="alerts-caption">Local notifications &amp; masked webhook dispatch log</span>
+        </div>
+        <span class="pill muted" id="alerts-pill">DISABLED</span>
+      </div>
+      <div id="alerts-chips" class="chips"></div>
+      <div id="alerts-body" class="table-wrap"></div>
+    </article>
+  </section>
+
   <section class="card" style="margin-top:16px;">
     <div class="section-head">
       <div class="section-title-group">
@@ -1260,6 +1358,136 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     container.appendChild(tbl);
   }
 
+  function renderRoutingPricing(rt, pr) {
+    const pill = $("routing-pill");
+    const chips = $("routing-chips");
+    const rBody = $("routing-body");
+    const pBody = $("pricing-body");
+    clearNode(chips);
+    clearNode(rBody);
+    clearNode(pBody);
+
+    const scenarios = (rt && rt.scenarios) || {};
+    const customModels = (pr && pr.models) || [];
+    const customCount = Number((pr && pr.custom_count) || customModels.length || 0);
+    const activeRoutes = Object.entries(scenarios).filter(([, info]) => info && info.effective);
+
+    if ((rt && rt.enabled) || customCount > 0) {
+      pill.className = "pill";
+      pill.textContent = `${activeRoutes.length} ROUTES · ${customCount} CUSTOM`;
+    } else {
+      pill.className = "pill muted";
+      pill.textContent = "DEFAULT";
+    }
+
+    const addChip = (txt) => {
+      const c = el("span", { class: "chip" });
+      c.appendChild(el("span", { class: "chip-dot" }));
+      c.appendChild(document.createTextNode(txt));
+      chips.appendChild(c);
+    };
+    addChip(`longContext >= ${fmtTokens((rt && rt.longContextThreshold) || 60000)}`);
+    addChip(`pricing: ${customCount} custom / ${(pr && pr.builtin_count) || 0} built-in`);
+
+    if (!activeRoutes.length) {
+      const empty = el("div", { class: "empty" });
+      empty.appendChild(document.createTextNode("No scenario routes active. Configure with "));
+      empty.appendChild(el("code", null, "clhub route set background deepseek,deepseek-chat"));
+      rBody.appendChild(empty);
+    } else {
+      const tbl = el("table");
+      const thead = el("thead");
+      const hr = el("tr");
+      for (const h of ["Scenario", "Target", "Source"]) hr.appendChild(el("th", null, h));
+      thead.appendChild(hr);
+      tbl.appendChild(thead);
+      const tbody = el("tbody");
+      for (const [name, info] of activeRoutes) {
+        const tr = el("tr");
+        tr.appendChild(el("td", { class: "mono" }, name));
+        tr.appendChild(el("td", { class: "mono cell-trunc", title: info.effective }, info.effective));
+        tr.appendChild(el("td", { class: "mono" }, info.source || "config"));
+        tbody.appendChild(tr);
+      }
+      tbl.appendChild(tbody);
+      rBody.appendChild(tbl);
+    }
+
+    if (customModels.length) {
+      const tbl = el("table");
+      const thead = el("thead");
+      const hr = el("tr");
+      for (const [h, cls] of [["Custom Model", ""], ["In/1M", "num"], ["CacheR", "num"], ["Out/1M", "num"]]) {
+        hr.appendChild(el("th", cls ? { class: cls } : null, h));
+      }
+      thead.appendChild(hr);
+      tbl.appendChild(thead);
+      const tbody = el("tbody");
+      for (const m of customModels) {
+        const tr = el("tr");
+        tr.appendChild(el("td", { class: "mono cell-trunc", title: m.model }, m.model));
+        tr.appendChild(el("td", { class: "num" }, `$${Number(m.input || 0).toFixed(2)}`));
+        tr.appendChild(el("td", { class: "num" }, `$${Number(m.cache_read || 0).toFixed(2)}`));
+        tr.appendChild(el("td", { class: "num" }, `$${Number(m.output || 0).toFixed(2)}`));
+        tbody.appendChild(tr);
+      }
+      tbl.appendChild(tbody);
+      pBody.appendChild(tbl);
+    }
+  }
+
+  function renderAlerts(al) {
+    const pill = $("alerts-pill");
+    const chips = $("alerts-chips");
+    const body = $("alerts-body");
+    clearNode(chips);
+    clearNode(body);
+
+    const enabled = !!(al && al.enabled);
+    pill.className = enabled ? "pill" : "pill muted";
+    pill.textContent = enabled ? "ACTIVE" : "DISABLED";
+
+    const addChip = (txt) => {
+      const c = el("span", { class: "chip" });
+      c.appendChild(el("span", { class: "chip-dot" }));
+      c.appendChild(document.createTextNode(txt));
+      chips.appendChild(c);
+    };
+    addChip(`macOS: ${(al && al.macos_notify) ? "on" : "off"}`);
+    addChip((al && al.webhook_configured) ? `webhook: ${al.webhook_preview || "configured"}` : "webhook: none");
+    if (al && al.cooldown_seconds) addChip(`cooldown: ${al.cooldown_seconds}s`);
+
+    const recent = (al && al.recent) || [];
+    if (!recent.length) {
+      const empty = el("div", { class: "empty" });
+      empty.appendChild(document.createTextNode("No alerts dispatched yet. Inspect or test with "));
+      empty.appendChild(el("code", null, "clhub alert status"));
+      body.appendChild(empty);
+      return;
+    }
+    const tbl = el("table");
+    const thead = el("thead");
+    const hr = el("tr");
+    for (const h of ["Time", "Severity", "Event", "Detail"]) hr.appendChild(el("th", null, h));
+    thead.appendChild(hr);
+    tbl.appendChild(thead);
+    const tbody = el("tbody");
+    for (const item of recent) {
+      const tr = el("tr");
+      tr.appendChild(el("td", { class: "mono" }, fmtTime(item.ts)));
+      const sev = String(item.severity || "info").toLowerCase();
+      const sevCls = sev === "critical" || sev === "error" ? "pill danger" : (sev === "warn" || sev === "warning" ? "pill warn" : "pill");
+      const sevTd = el("td");
+      sevTd.appendChild(el("span", { class: sevCls }, sev.toUpperCase()));
+      tr.appendChild(sevTd);
+      tr.appendChild(el("td", { class: "mono" }, item.event || "-"));
+      tr.appendChild(el("td", { class: "cell-trunc", title: item.message || item.title || "-" }, item.title || item.message || "-"));
+      tbody.appendChild(tr);
+    }
+    tbl.appendChild(tbody);
+    body.appendChild(tbl);
+  }
+
   function renderAll(data) {
     lastData = data;
     const b = data.bridge || {};
@@ -1275,7 +1503,9 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     $("live-txt").textContent = `LIVE · PID ${b.pid || "-"}`;
 
     $("kpi-spend").textContent = fmtUsd(tot.cost_usd);
-    $("kpi-spend-sub").textContent = `24h: ${fmtUsd(l24.cost_usd)} USD · ${l24.requests || 0} reqs`;
+    const savedUsd = Number(tot.cache_savings_usd || 0);
+    const savedTxt = savedUsd > 0 ? ` · cache saved ${fmtUsd(savedUsd)}` : "";
+    $("kpi-spend-sub").textContent = `24h: ${fmtUsd(l24.cost_usd)} USD · ${l24.requests || 0} reqs${savedTxt}`;
 
     $("kpi-reqs").textContent = String(tot.requests || 0);
     $("kpi-reqs-sub").textContent = `ok ${tot.ok_requests || 0} · err ${tot.error_requests || 0} · avg ${tot.avg_latency_ms || 0}ms`;
@@ -1298,6 +1528,8 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     renderTrend(data.trend);
     renderBudget(bud);
     renderBreakers(data.breakers, b.ingress_endpoints);
+    renderRoutingPricing(data.routing, data.pricing);
+    renderAlerts(data.alerts);
     renderBreakdown(data);
     renderRecent((data.ledger && data.ledger.recent) || []);
 

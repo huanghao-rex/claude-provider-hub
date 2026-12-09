@@ -108,6 +108,32 @@ def _load_custom_pricing(pricing_path: Optional[str] = None) -> Dict[str, Tuple[
         return {}
 
 
+def _resolve_model_rates(
+    provider: str,
+    model: str,
+    *,
+    custom_pricing: Optional[Dict[str, Tuple[float, float, float, float]]] = None,
+    pricing_path: Optional[str] = None,
+) -> Optional[Tuple[float, float, float, float]]:
+    """Resolve (input, cache_read, cache_creation, output) USD/1M rates."""
+    pid = (provider or "").strip().lower()
+    if pid in ZERO_COST_PROVIDERS:
+        return None
+
+    mkey = (model or "").strip().lower()
+    custom = custom_pricing if custom_pricing is not None else _load_custom_pricing(pricing_path)
+    rates = custom.get(mkey) or DEFAULT_PRICING_PER_1M.get(mkey)
+    if rates is None:
+        for catalog in (custom, DEFAULT_PRICING_PER_1M):
+            for k, v in catalog.items():
+                if mkey.startswith(k):
+                    rates = v
+                    break
+            if rates is not None:
+                break
+    return rates
+
+
 def estimate_cost_usd(
     provider: str,
     model: str,
@@ -119,22 +145,7 @@ def estimate_cost_usd(
     pricing_path: Optional[str] = None,
 ) -> float:
     """Estimate USD spend for a single request using built-in + optional user rates."""
-    pid = (provider or "").strip().lower()
-    if pid in ZERO_COST_PROVIDERS:
-        return 0.0
-
-    mkey = (model or "").strip().lower()
-    custom = _load_custom_pricing(pricing_path)
-    rates = custom.get(mkey) or DEFAULT_PRICING_PER_1M.get(mkey)
-    if rates is None:
-        # Prefix match fallback (e.g. deepseek-chat-v3 -> deepseek-chat)
-        for catalog in (custom, DEFAULT_PRICING_PER_1M):
-            for k, v in catalog.items():
-                if mkey.startswith(k):
-                    rates = v
-                    break
-            if rates is not None:
-                break
+    rates = _resolve_model_rates(provider, model, pricing_path=pricing_path)
     if rates is None:
         return 0.0
 
@@ -146,6 +157,26 @@ def estimate_cost_usd(
         + max(0, int(output_tokens)) * out_rate
     ) / 1_000_000.0
     return round(cost, 8)
+
+
+def estimate_cache_savings_usd(
+    provider: str,
+    model: str,
+    *,
+    cache_read_tokens: int = 0,
+    custom_pricing: Optional[Dict[str, Tuple[float, float, float, float]]] = None,
+    pricing_path: Optional[str] = None,
+) -> float:
+    """Estimate USD saved by prompt cache hits vs full input token pricing."""
+    cr_tokens = max(0, int(cache_read_tokens or 0))
+    if cr_tokens <= 0:
+        return 0.0
+    rates = _resolve_model_rates(provider, model, custom_pricing=custom_pricing, pricing_path=pricing_path)
+    if rates is None:
+        return 0.0
+    in_rate, cr_rate, _, _ = rates
+    delta = max(0.0, float(in_rate) - float(cr_rate))
+    return round((cr_tokens * delta) / 1_000_000.0, 8)
 
 
 def parse_since_duration(spec: Optional[str]) -> Optional[float]:
@@ -388,6 +419,25 @@ class UsageLedger:
                     f"GROUP BY ingress ORDER BY requests DESC LIMIT ?",
                     params + [top_n],
                 ).fetchall()
+                cache_rows = conn.execute(
+                    f"SELECT provider, model, COALESCE(SUM(cache_read_tokens), 0) AS cr "
+                    f"FROM events{where_sql} GROUP BY provider, model",
+                    params,
+                ).fetchall()
+
+        custom_pricing = _load_custom_pricing()
+        cache_savings = 0.0
+        for cr_row in cache_rows:
+            cr_val = int(cr_row["cr"] or 0)
+            if cr_val > 0:
+                cache_savings += estimate_cache_savings_usd(
+                    str(cr_row["provider"] or ""),
+                    str(cr_row["model"] or ""),
+                    cache_read_tokens=cr_val,
+                    custom_pricing=custom_pricing,
+                )
+        totals = self._row_to_agg(tot_row)
+        totals["cache_savings_usd"] = round(cache_savings, 6)
 
         return {
             "db_path": self.db_path,
@@ -397,7 +447,7 @@ class UsageLedger:
                 "worktree": worktree,
                 "provider": provider,
             },
-            "totals": self._row_to_agg(tot_row),
+            "totals": totals,
             "by_provider": [self._row_to_agg(r, "provider") for r in prov_rows],
             "by_model": [self._row_to_agg(r, "model") for r in model_rows],
             "by_task": [self._row_to_agg(r, "task_id") for r in task_rows],
@@ -489,12 +539,136 @@ class UsageLedger:
                 ).fetchall()
         return [dict(r) for r in rows]
 
-    def prune(self, keep_days: int = 30) -> int:
-        cutoff = time.time() - max(1, int(keep_days)) * 86400.0
+    def _file_sizes(self) -> Tuple[int, int]:
+        db_size = os.path.getsize(self.db_path) if os.path.isfile(self.db_path) else 0
+        wal_path = self.db_path + "-wal"
+        wal_size = os.path.getsize(wal_path) if os.path.isfile(wal_path) else 0
+        return db_size, wal_size
+
+    def stats(self) -> Dict[str, Any]:
+        """Return database size, row counts, and time span health metrics."""
+        exists = os.path.isfile(self.db_path)
+        if not exists:
+            return {
+                "db_path": self.db_path,
+                "exists": False,
+                "db_size_bytes": 0,
+                "wal_size_bytes": 0,
+                "total_size_bytes": 0,
+                "total_events": 0,
+                "distinct_providers": 0,
+                "distinct_models": 0,
+                "distinct_tasks": 0,
+                "oldest_ts": None,
+                "newest_ts": None,
+                "oldest_iso": None,
+                "newest_iso": None,
+            }
         with self._lock:
             with self._connect() as conn:
-                cur = conn.execute("DELETE FROM events WHERE ts < ?", (cutoff,))
-                return int(cur.rowcount or 0)
+                row = conn.execute(
+                    """
+                    SELECT
+                        COUNT(*) AS total_events,
+                        COUNT(DISTINCT provider) AS distinct_providers,
+                        COUNT(DISTINCT model) AS distinct_models,
+                        COUNT(DISTINCT task_id) AS distinct_tasks,
+                        MIN(ts) AS oldest_ts,
+                        MAX(ts) AS newest_ts
+                    FROM events
+                    """
+                ).fetchone()
+        db_size, wal_size = self._file_sizes()
+        oldest_ts = float(row["oldest_ts"]) if row["oldest_ts"] is not None else None
+        newest_ts = float(row["newest_ts"]) if row["newest_ts"] is not None else None
+        return {
+            "db_path": self.db_path,
+            "exists": True,
+            "db_size_bytes": db_size,
+            "wal_size_bytes": wal_size,
+            "total_size_bytes": db_size + wal_size,
+            "total_events": int(row["total_events"] or 0),
+            "distinct_providers": int(row["distinct_providers"] or 0),
+            "distinct_models": int(row["distinct_models"] or 0),
+            "distinct_tasks": int(row["distinct_tasks"] or 0),
+            "oldest_ts": oldest_ts,
+            "newest_ts": newest_ts,
+            "oldest_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(oldest_ts)) if oldest_ts else None,
+            "newest_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(newest_ts)) if newest_ts else None,
+        }
+
+    def prune(self, keep_days: int = 30) -> int:
+        res = self.prune_events(keep_days=keep_days, dry_run=False, vacuum=False)
+        return int(res.get("deleted") or 0)
+
+    def prune_events(
+        self,
+        *,
+        older_than_seconds: Optional[float] = None,
+        keep_days: int = 30,
+        dry_run: bool = False,
+        vacuum: bool = False,
+        now: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Prune events older than a threshold with optional dry-run and VACUUM."""
+        now_ts = float(now) if now is not None else time.time()
+        if older_than_seconds is not None:
+            if float(older_than_seconds) <= 0:
+                raise ValueError("older_than_seconds must be positive.")
+            cutoff = now_ts - float(older_than_seconds)
+        else:
+            cutoff = now_ts - max(1, int(keep_days)) * 86400.0
+        cutoff_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(cutoff))
+        db_before, wal_before = self._file_sizes()
+        size_before = db_before + wal_before
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                total_before = int(conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] or 0)
+                match_count = int(conn.execute("SELECT COUNT(*) FROM events WHERE ts < ?", (cutoff,)).fetchone()[0] or 0)
+                if dry_run:
+                    return {
+                        "db_path": self.db_path,
+                        "dry_run": True,
+                        "cutoff_ts": cutoff,
+                        "cutoff_iso": cutoff_iso,
+                        "would_delete": match_count,
+                        "deleted": 0,
+                        "remaining": max(0, total_before - match_count),
+                        "size_before_bytes": size_before,
+                        "size_after_bytes": size_before,
+                        "reclaimed_bytes": 0,
+                        "vacuumed": False,
+                    }
+                with conn:
+                    cur = conn.execute("DELETE FROM events WHERE ts < ?", (cutoff,))
+                    deleted = int(cur.rowcount or 0)
+                remaining = int(conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] or 0)
+                vacuumed = False
+                if vacuum:
+                    conn.isolation_level = None
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                    conn.execute("VACUUM;")
+                    vacuumed = True
+            finally:
+                conn.close()
+
+        db_after, wal_after = self._file_sizes()
+        size_after = db_after + wal_after
+        return {
+            "db_path": self.db_path,
+            "dry_run": False,
+            "cutoff_ts": cutoff,
+            "cutoff_iso": cutoff_iso,
+            "would_delete": match_count,
+            "deleted": deleted,
+            "remaining": remaining,
+            "size_before_bytes": size_before,
+            "size_after_bytes": size_after,
+            "reclaimed_bytes": max(0, size_before - size_after),
+            "vacuumed": vacuumed,
+        }
 
     def trend_series(
         self,
@@ -635,16 +809,42 @@ def _fmt_tokens(n: int) -> str:
     return str(n)
 
 
+def _fmt_bytes(n: int) -> str:
+    val = float(max(0, int(n or 0)))
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if val < 1024.0 or unit == "GiB":
+            return f"{int(val)} B" if unit == "B" else f"{val:.1f} {unit}"
+        val /= 1024.0
+    return f"{int(n)} B"
+
+
+def format_stats(st: Dict[str, Any]) -> str:
+    lines = [
+        "=== CLHUB LEDGER DATABASE STATS ===",
+        f"Database        : {st['db_path']}" + ("" if st.get("exists") else " (not created)"),
+        f"Total Events    : {st['total_events']}",
+        f"Disk Usage      : {_fmt_bytes(st['total_size_bytes'])} (db={_fmt_bytes(st['db_size_bytes'])}, wal={_fmt_bytes(st['wal_size_bytes'])})",
+        f"Distinct Scope  : providers={st['distinct_providers']}, models={st['distinct_models']}, tasks={st['distinct_tasks']}",
+    ]
+    if st.get("oldest_iso") and st.get("newest_iso"):
+        lines.append(f"Time Span (UTC) : {st['oldest_iso']} -> {st['newest_iso']}")
+    return "\n".join(lines)
+
+
 def format_summary(data: Dict[str, Any], since_label: str = "7d") -> str:
     tot = data["totals"]
     hit_pct = float(tot.get("cache_hit_rate") or 0.0) * 100.0
+    saved = float(tot.get("cache_savings_usd") or 0.0)
+    spend_line = f"Estimated Spend : ${tot['cost_usd']:.4f} USD (avg_latency={tot['avg_latency_ms']}ms)"
+    if saved > 0:
+        spend_line += f" | cache_saved=${saved:.4f} USD"
     lines = [
         f"=== CLHUB USAGE & COST LEDGER (window={since_label}) ===",
         f"Database        : {data['db_path']}",
         f"Requests        : {tot['requests']} (ok={tot['ok_requests']}, err={tot['error_requests']}, paid_fallbacks={tot['paid_fallbacks']})",
         f"Tokens          : in={_fmt_tokens(tot['input_tokens'])} cache_read={_fmt_tokens(tot['cache_read_tokens'])} "
         f"out={_fmt_tokens(tot['output_tokens'])} (total={_fmt_tokens(tot['total_tokens'])}, cache_hit={hit_pct:.1f}%)",
-        f"Estimated Spend : ${tot['cost_usd']:.4f} USD (avg_latency={tot['avg_latency_ms']}ms)",
+        spend_line,
     ]
     if tot["requests"] == 0:
         lines.append("Status          : no recorded requests in this window.")
@@ -786,6 +986,7 @@ def format_markdown_report(
     """Render a compact Markdown cost & telemetry briefing for daily/weekly reviews."""
     tot = data["totals"]
     hit_pct = float(tot.get("cache_hit_rate") or 0.0) * 100.0
+    saved = float(tot.get("cache_savings_usd") or 0.0)
     gen_iso = time.strftime("%Y-%m-%d %H:%M %Z", time.localtime())
     lines = [
         f"# clhub Cost & Telemetry Report ({since_label})",
@@ -794,6 +995,7 @@ def format_markdown_report(
         f"- **Requests**: {tot['requests']} (ok={tot['ok_requests']}, err={tot['error_requests']}, paid_fallbacks={tot['paid_fallbacks']})",
         f"- **Tokens**: {_fmt_tokens(tot['total_tokens'])} total (in={_fmt_tokens(tot['input_tokens'])}, cache_read={_fmt_tokens(tot['cache_read_tokens'])}, out={_fmt_tokens(tot['output_tokens'])}, cache_hit={hit_pct:.1f}%)",
         f"- **Estimated Spend**: `${tot['cost_usd']:.4f} USD` (avg latency: `{tot['avg_latency_ms']}ms`)",
+        f"- **Prompt Cache Savings**: `${saved:.4f} USD`",
     ]
 
     def _md_table(heading: str, rows: List[Dict[str, Any]], key_field: str) -> None:
@@ -907,8 +1109,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("-o", "--output", help="Write Markdown report to a file path (0o600 permissions)")
     p_rep.add_argument("--json", action="store_true")
 
-    p_prune = sub.add_parser("prune", help="Delete ledger events older than N days")
-    p_prune.add_argument("--keep-days", type=int, default=30)
+    p_stats = sub.add_parser("stats", help="Show ledger SQLite database size, row counts, and retention span")
+    p_stats.add_argument("--json", action="store_true")
+
+    p_prune = sub.add_parser("prune", help="Delete old ledger events with optional dry-run and VACUUM")
+    p_prune.add_argument("--keep-days", type=int, default=30, help="Keep events from the last N days (default: 30)")
+    p_prune.add_argument("--older-than", dest="older_than", help="Duration threshold, e.g. 24h, 7d, 30d (overrides --keep-days)")
+    p_prune.add_argument("--dry-run", action="store_true", help="Preview how many events would be deleted without modifying DB")
+    p_prune.add_argument("--vacuum", action="store_true", help="Run WAL checkpoint + SQLite VACUUM to reclaim disk space")
     p_prune.add_argument("--json", action="store_true")
 
     return parser
@@ -916,7 +1124,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[List[str]] = None) -> int:
     args_list = list(argv) if argv is not None else sys.argv[1:]
-    known_cmds = {"summary", "tasks", "worktrees", "models", "protocols", "ingress", "tail", "export", "report", "prune", "-h", "--help"}
+    known_cmds = {"summary", "tasks", "worktrees", "models", "protocols", "ingress", "tail", "export", "report", "stats", "prune", "-h", "--help"}
     if not args_list or (args_list[0] not in known_cmds):
         args_list = ["summary"] + args_list
 
@@ -1052,12 +1260,40 @@ def main(argv: Optional[List[str]] = None) -> int:
             sys.stdout.write(md)
         return 0
 
-    if cmd == "prune":
-        deleted = ledger.prune(keep_days=args.keep_days)
+    if cmd == "stats":
+        st = ledger.stats()
         if args.json:
-            print(json.dumps({"deleted": deleted, "keep_days": args.keep_days}, indent=2))
+            print(json.dumps(st, indent=2, ensure_ascii=False))
         else:
-            print(f"Pruned {deleted} ledger event(s) older than {args.keep_days} day(s).")
+            print(format_stats(st))
+        return 0
+
+    if cmd == "prune":
+        older_sec: Optional[float] = None
+        if args.older_than:
+            older_sec = parse_since_duration(args.older_than)
+            if older_sec is None:
+                print("clhub ledger prune error: --older-than must be a finite duration (e.g. 30d, 24h).", file=sys.stderr)
+                return 2
+        res = ledger.prune_events(
+            older_than_seconds=older_sec,
+            keep_days=args.keep_days,
+            dry_run=args.dry_run,
+            vacuum=args.vacuum,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        elif res.get("dry_run"):
+            print(
+                f"[DRY-RUN] Would prune {res['would_delete']} ledger event(s) older than {res['cutoff_iso']} "
+                f"({res['remaining']} would remain, db={_fmt_bytes(res['size_before_bytes'])})."
+            )
+        else:
+            vac_note = f", vacuumed (reclaimed {_fmt_bytes(res['reclaimed_bytes'])})" if res.get("vacuumed") else ""
+            print(
+                f"Pruned {res['deleted']} ledger event(s) older than {res['cutoff_iso']} "
+                f"({res['remaining']} remaining, db={_fmt_bytes(res['size_after_bytes'])}{vac_note})."
+            )
         return 0
 
     parser.print_help()
