@@ -80,6 +80,16 @@ def _collect_agy_provider(state_dir: Path) -> Dict[str, Any]:
         }
 
     preferred = str(snap.get("preferred") or "default")
+    pref_file = Path(
+        os.environ.get("CLHUB_AGY_PREFERRED_FILE") or str(state_dir / "preferred_account")
+    )
+    try:
+        if pref_file.is_file():
+            file_pref = pref_file.read_text(encoding="utf-8").strip()
+            if file_pref and file_pref in snap["accounts"]:
+                preferred = file_pref
+    except OSError:
+        pass
     accounts_out: List[Dict[str, Any]] = []
     active_windows: List[Dict[str, Any]] = []
     active_observed: Optional[float] = None
@@ -115,7 +125,7 @@ def _collect_agy_provider(state_dir: Path) -> Dict[str, Any]:
                 )
         raw_status = str(raw.get("status") or "unavailable").lower()
         norm_status = "LIVE" if raw_status == "ok" and windows else ("ERROR" if raw_status == "error" else "NOT_CONNECTED")
-        is_active = bool(raw.get("preferred")) or (aid == preferred)
+        is_active = aid == preferred
         acct_entry = {
             "id": str(aid),
             "status": norm_status,

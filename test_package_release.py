@@ -377,7 +377,45 @@ class TestPackageRelease(unittest.TestCase):
                 st_badtok, _ = _invoke_post("/v1/control/refresh", {"force": False}, token="wrong_tok")
                 self.assertEqual(st_badtok, 401)
 
-                # 2. AGY prefer validation & atomic persistence.
+                # 2. AGY prefer validation & atomic persistence (also reflected immediately in returned snapshot).
+                snap_file.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": 1,
+                            "source": "bridge-test",
+                            "preferred": "default",
+                            "accounts": {
+                                "default": {
+                                    "preferred": True,
+                                    "status": "ok",
+                                    "fetched_at": 1765280123,
+                                    "buckets": {
+                                        "gemini-5h": {
+                                            "group": "Gemini Models",
+                                            "window": "5h",
+                                            "remaining_fraction": 0.40,
+                                            "disabled": False,
+                                        }
+                                    },
+                                },
+                                "account2": {
+                                    "preferred": False,
+                                    "status": "ok",
+                                    "fetched_at": 1765280123,
+                                    "buckets": {
+                                        "gemini-5h": {
+                                            "group": "Gemini Models",
+                                            "window": "5h",
+                                            "remaining_fraction": 0.90,
+                                            "disabled": False,
+                                        }
+                                    },
+                                },
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
                 st_bad_id, _ = _invoke_post("/v1/control/agy/prefer", {"account_id": "../escape"})
                 self.assertEqual(st_bad_id, 400)
                 st_missing, _ = _invoke_post("/v1/control/agy/prefer", {"account_id": "ghost"})
@@ -391,6 +429,11 @@ class TestPackageRelease(unittest.TestCase):
                 self.assertEqual(res_pref["account_id"], "account2")
                 self.assertEqual(pref_file.read_text(encoding="utf-8").strip(), "account2")
                 self.assertEqual(res_pref["snapshot"]["schema_version"], 2)
+                agy_snap = res_pref["snapshot"]["providers"][0]
+                self.assertEqual(agy_snap["agy"]["active_account"], "account2")
+                self.assertEqual(agy_snap["windows"][0]["remaining_percent"], 90.0)
+                active_ids = [a["id"] for a in agy_snap["agy"]["accounts"] if a["is_active"]]
+                self.assertEqual(active_ids, ["account2"])
 
                 # 3. Breaker reset (single provider then all).
                 st_b1, res_b1 = _invoke_post("/v1/control/breaker/reset", {"provider": "deepseek"})
@@ -404,12 +447,29 @@ class TestPackageRelease(unittest.TestCase):
                 self.assertEqual(res_b2["cleared_providers"], ["gemini"])
                 self.assertEqual(res_b2["snapshot"]["breakers"]["open_count"], 0)
 
-                # 4. Refresh endpoint returns fresh Schema v2 snapshot.
+                # 4. Refresh endpoint returns fresh Schema v2 snapshot and counts bucket-bearing probes.
                 st_ref, res_ref = _invoke_post("/v1/control/refresh", {"force": False})
                 self.assertEqual(st_ref, 200)
                 self.assertTrue(res_ref["ok"])
                 self.assertEqual(res_ref["action"], "refresh")
                 self.assertEqual(res_ref["snapshot"]["kernel"]["mode"], "full_bridge")
+
+                old_probe = bridge.get_cached_or_probe_usage
+                old_agy_bin = bridge.AGY_BIN
+                fake_bin = state_dir / "fake-agy"
+                fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                bridge.AGY_BIN = str(fake_bin)
+                bridge.get_cached_or_probe_usage = lambda aid, *_a, **_kw: {
+                    "fetched_at": 1765280999.0,
+                    "buckets": {"gemini-5h": {"remaining_fraction": 0.8}},
+                }
+                try:
+                    st_ref2, res_ref2 = _invoke_post("/v1/control/refresh", {"force": True})
+                finally:
+                    bridge.get_cached_or_probe_usage = old_probe
+                    bridge.AGY_BIN = old_agy_bin
+                self.assertEqual(st_ref2, 200)
+                self.assertEqual(sorted(res_ref2["refreshed_accounts"]), ["account2", "default"])
 
                 # 5. Unknown control route returns 404.
                 st_404, _ = _invoke_post("/v1/control/unknown", {})

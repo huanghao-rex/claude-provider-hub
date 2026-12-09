@@ -2238,9 +2238,9 @@ class ClagyHandler(BaseHTTPRequestHandler):
                     for acct in get_agy_accounts():
                         try:
                             doc = get_cached_or_probe_usage(
-                                acct["id"], agy_bin, acct.get("home"), force_refresh=True, timeout=10.0
+                                acct["id"], agy_bin, acct.get("home"), force_refresh=True, timeout=15.0
                             )
-                            if isinstance(doc, dict) and doc.get("status") == "ok":
+                            if isinstance(doc, dict) and (doc.get("status") == "ok" or bool(doc.get("buckets"))):
                                 refreshed_accounts.append(acct["id"])
                         except Exception:
                             pass
