@@ -141,6 +141,92 @@ def compute_bridge_fingerprint(bridge_path=__file__):
 
 BRIDGE_FINGERPRINT = compute_bridge_fingerprint(__file__)
 
+HUD_SCHEMA_VERSION = 2
+FULL_BRIDGE_MODE = "full_bridge"
+FULL_BRIDGE_CAPABILITIES = [
+    "quota_probes",
+    "burn_rate",
+    "ledger_readonly",
+    "control_mutations",
+]
+
+
+def read_bridge_version():
+    ver_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "VERSION")
+    try:
+        with open(ver_path, "r", encoding="utf-8") as f:
+            val = f.read().strip()
+            if val:
+                return val
+    except OSError:
+        pass
+    return "3.0"
+
+
+def build_full_hud_snapshot(active_requests=0):
+    """Assemble a Schema v2 HUD snapshot enriched with live full-bridge runtime state."""
+    ver = read_bridge_version()
+    ledger = get_ledger()
+    base_state = os.path.dirname(os.path.abspath(quota_state_path()))
+    try:
+        import sidecar_server as _sidecar
+        snap = _sidecar.collect_hud_snapshot(
+            version=ver,
+            state_dir=_sidecar.Path(base_state),
+            ledger_path=_sidecar.Path(ledger.db_path),
+        )
+    except Exception:
+        snap = {
+            "schema_version": HUD_SCHEMA_VERSION,
+            "generated_at": time.time(),
+            "kernel": {},
+            "providers": [],
+            "burn_rate": {
+                "active_rate_per_hour": 0.0,
+                "rate_15m_per_hour": 0.0,
+                "rate_60m_per_hour": 0.0,
+                "status": "idle",
+                "overall_cache_hit_percent": None,
+                "total_requests_24h": 0,
+                "top_projects_24h": [],
+                "spike": None,
+            },
+            "budget": {},
+            "breakers": {},
+        }
+
+    wp_stats = WARM_POOL.stats()
+    snap["schema_version"] = HUD_SCHEMA_VERSION
+    snap["generated_at"] = time.time()
+    snap["kernel"] = {
+        "mode": FULL_BRIDGE_MODE,
+        "pid": os.getpid(),
+        "version": ver,
+        "active_requests": int(active_requests or 0),
+        "warm_pool_hit_rate": float(wp_stats.get("hit_rate") or 0.0),
+        "capabilities": list(FULL_BRIDGE_CAPABILITIES),
+    }
+
+    budget_raw = collect_budget_status(ledger=ledger)
+    raw_warn = budget_raw.get("warn_pct")
+    snap["budget"] = {
+        "active": bool(budget_raw.get("active", False)),
+        "daily_usd": budget_raw.get("daily_usd"),
+        "daily_spent_24h_usd": float(budget_raw.get("daily_spent_24h_usd") or 0.0),
+        "daily_warning": bool(budget_raw.get("daily_warning", False)),
+        "daily_exceeded": bool(budget_raw.get("daily_exceeded", False)),
+        "action": str(budget_raw.get("action") or "downgrade"),
+        "warn_pct": int(round(float(raw_warn if raw_warn is not None else 80))),
+    }
+
+    breaker_raw = get_circuit_breaker().snapshot()
+    snap["breakers"] = {
+        "open_count": int(breaker_raw.get("open_count") or 0),
+        "open_providers": list(breaker_raw.get("open_providers") or []),
+        "providers": dict(breaker_raw.get("providers") or {}),
+    }
+    return snap
+
 # Map standard Claude models to AGY models
 AGY_MODEL_MAP = {
     # Direct Gemini models
@@ -1940,15 +2026,14 @@ class ClagyHandler(BaseHTTPRequestHandler):
             self.wfile.write(rendered)
             return
         if clean_path in ('/health', '/v1/health') or clean_path.endswith('/health'):
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.send_header('Connection', 'close')
-            self.end_headers()
             providers = [p.get("id") for p in load_providers()]
             active_requests = getattr(getattr(self, "server", None), "active_requests", 0)
-            self.wfile.write(json.dumps({
+            health_bytes = json.dumps({
                 "status": "clhub",
-                "version": "3.0",
+                "mode": FULL_BRIDGE_MODE,
+                "version": read_bridge_version(),
+                "schema_version": HUD_SCHEMA_VERSION,
+                "capabilities": list(FULL_BRIDGE_CAPABILITIES),
                 "fingerprint": BRIDGE_FINGERPRINT,
                 "pid": os.getpid(),
                 "active_requests": active_requests,
@@ -1961,7 +2046,31 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 "budget": collect_budget_status(ledger=get_ledger()),
                 "ingress_endpoints": ["/v1/messages", "/v1/chat/completions", "/v1/responses"],
                 "supported_providers": providers
-            }).encode())
+            }, ensure_ascii=False).encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Content-Length', str(len(health_bytes)))
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.wfile.write(health_bytes)
+            return
+
+        if clean_path == '/v1/hud/snapshot':
+            active_requests = getattr(getattr(self, "server", None), "active_requests", 0)
+            snap_bytes = json.dumps(
+                build_full_hud_snapshot(active_requests=active_requests),
+                ensure_ascii=False,
+            ).encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Content-Length', str(len(snap_bytes)))
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.wfile.write(snap_bytes)
             return
             
         if clean_path.endswith('/models'):

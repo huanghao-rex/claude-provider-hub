@@ -44,16 +44,261 @@ class TestPackageRelease(unittest.TestCase):
             self.assertEqual(version, (ROOT / "VERSION").read_text(encoding="utf-8").strip())
             self.assertTrue((out_dir / f"clhub-v{version}.tar.gz").is_file())
             self.assertTrue((out_dir / f"clhub-v{version}.zip").is_file())
+            self.assertTrue((out_dir / f"clhub-sidecar-v{version}.tar.gz").is_file())
             self.assertTrue((out_dir / "compatibility.json").is_file())
             self.assertTrue((out_dir / "SHA256SUMS").is_file())
             self.assertTrue((out_dir / "release-manifest.json").is_file())
 
             meta = json.loads((out_dir / "release-manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(meta["file_count"], len(package_release.RELEASE_FILES))
+            self.assertEqual(meta["sidecar_file_count"], len(package_release.SIDECAR_FILES))
+            self.assertNotIn("bridge.py", meta["sidecar_files"])
+            self.assertIn("sidecar_server.py", meta["sidecar_files"])
 
             checks = package_release.verify_release(output_dir=out_dir, version=version)
             self.assertTrue(any("SHA256SUMS verified" in c for c in checks))
             self.assertTrue(any("test_governance_boundaries.py" in c for c in checks))
+            self.assertTrue(any("sidecar_server.py --self-check" in c for c in checks))
+
+    def test_sidecar_server_readonly_http_contract(self) -> None:
+        import threading
+        import types
+        import urllib.error
+        import urllib.request
+        import sidecar_server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            snap_file = state_dir / "usage-snapshot.json"
+            snap_file.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "source": "test",
+                        "preferred": "account2",
+                        "accounts": {
+                            "account2": {
+                                "preferred": True,
+                                "status": "ok",
+                                "fetched_at": 1765280000,
+                                "buckets": {
+                                    "gemini-weekly": {
+                                        "group": "Gemini Models",
+                                        "window": "weekly",
+                                        "remaining_fraction": 0.64,
+                                        "disabled": False,
+                                    }
+                                },
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ledger_missing = state_dir / "missing-ledger.sqlite3"
+
+            # 1. Always verify snapshot assembly contract in-process
+            direct_snap = sidecar_server.collect_hud_snapshot(
+                version="0.8.0",
+                state_dir=state_dir,
+                ledger_path=ledger_missing,
+            )
+            self.assertEqual(direct_snap["schema_version"], 2)
+            self.assertEqual(direct_snap["kernel"]["mode"], "readonly_sidecar")
+            self.assertEqual(direct_snap["providers"][0]["id"], "agy")
+            self.assertEqual(direct_snap["providers"][0]["status"], "LIVE")
+            self.assertEqual(direct_snap["providers"][0]["windows"][0]["remaining_percent"], 64.0)
+
+            # 2. Verify HTTP handler contract over loopback (or in-process fallback if sandbox blocks bind)
+            try:
+                server = sidecar_server.SidecarHTTPServer(
+                    ("127.0.0.1", 0),
+                    sidecar_server.SidecarRequestHandler,
+                    version="0.8.0",
+                    token="testtok",
+                    state_dir=state_dir,
+                    ledger_path=ledger_missing,
+                )
+            except PermissionError:
+                def _invoke_handler(method: str, path: str) -> tuple[int, dict]:
+                    handler = sidecar_server.SidecarRequestHandler.__new__(sidecar_server.SidecarRequestHandler)
+                    handler.path = path
+                    handler.headers = {"Host": "127.0.0.1:18442"}
+                    handler.server = types.SimpleNamespace(
+                        sidecar_version="0.8.0",
+                        sidecar_token="testtok",
+                        state_dir=state_dir,
+                        ledger_path=ledger_missing,
+                        stop_event=threading.Event(),
+                    )
+                    captured: dict[str, object] = {}
+
+                    def _capture_json(status: int, payload: dict) -> None:
+                        captured["status"] = status
+                        captured["payload"] = payload
+
+                    handler._send_json = _capture_json  # type: ignore[method-assign]
+                    getattr(handler, f"do_{method}")()
+                    return int(captured["status"]), dict(captured["payload"])  # type: ignore[arg-type]
+
+                st_h, health = _invoke_handler("GET", "/health")
+                self.assertEqual(st_h, 200)
+                self.assertEqual(health["status"], "clhub_sidecar")
+                self.assertEqual(health["mode"], "readonly_sidecar")
+                self.assertEqual(health["schema_version"], 2)
+
+                st_s, snap = _invoke_handler("GET", "/v1/hud/snapshot")
+                self.assertEqual(st_s, 200)
+                self.assertEqual(snap["providers"][0]["windows"][0]["remaining_percent"], 64.0)
+
+                st_p, err = _invoke_handler("POST", "/v1/control/refresh")
+                self.assertEqual(st_p, 405)
+                self.assertEqual(err["error"], "readonly_sidecar")
+                return
+
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            t.start()
+            try:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(f"http://127.0.0.1:{port}/health", timeout=3) as resp:
+                    health = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(health["status"], "clhub_sidecar")
+                self.assertEqual(health["mode"], "readonly_sidecar")
+                self.assertEqual(health["schema_version"], 2)
+
+                with opener.open(f"http://127.0.0.1:{port}/v1/hud/snapshot", timeout=3) as resp:
+                    snap = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(snap["schema_version"], 2)
+                self.assertEqual(snap["kernel"]["mode"], "readonly_sidecar")
+                self.assertEqual(snap["providers"][0]["id"], "agy")
+                self.assertEqual(snap["providers"][0]["status"], "LIVE")
+                self.assertEqual(snap["providers"][0]["windows"][0]["remaining_percent"], 64.0)
+
+                post_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/control/refresh",
+                    data=b"{}",
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    opener.open(post_req, timeout=3)
+                self.assertEqual(ctx.exception.code, 405)
+            finally:
+                server.stop_event.set()
+                server.shutdown()
+                server.server_close()
+                t.join(timeout=2)
+
+    def test_full_bridge_health_and_hud_snapshot_schema_v2(self) -> None:
+        import io
+        import os
+        import types
+        import bridge
+        from clhub_bridge.breaker import CircuitBreaker, ErrorKind
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            quota_file = state_dir / "quota.json"
+            snap_file = state_dir / "usage-snapshot.json"
+            breaker_file = state_dir / "breaker.json"
+            budget_file = state_dir / "budgets.json"
+            ledger_file = state_dir / "ledger.sqlite3"
+
+            snap_file.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "source": "bridge-test",
+                        "preferred": "default",
+                        "accounts": {
+                            "default": {
+                                "preferred": True,
+                                "status": "ok",
+                                "fetched_at": 1765280123,
+                                "buckets": {
+                                    "gemini-5h": {
+                                        "group": "Gemini Models",
+                                        "window": "5h",
+                                        "remaining_fraction": 0.75,
+                                        "disabled": False,
+                                    }
+                                },
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            budget_file.write_text(
+                json.dumps({"daily_usd": 12.5, "warn_pct": 85.4, "action": "downgrade"}),
+                encoding="utf-8",
+            )
+            cb = CircuitBreaker(state_path=str(breaker_file))
+            cb.record_failure("deepseek", ErrorKind.QUOTA_EXHAUSTED, retry_after=300, reason="quota")
+
+            env_keys = (
+                "CLHUB_AGY_STATE_FILE",
+                "CLHUB_AGY_SNAPSHOT_FILE",
+                "CLHUB_BREAKER_STATE_FILE",
+                "CLHUB_BUDGET_FILE",
+                "CLHUB_LEDGER_DB",
+            )
+            old_env = {k: os.environ.get(k) for k in env_keys}
+            os.environ["CLHUB_AGY_STATE_FILE"] = str(quota_file)
+            os.environ["CLHUB_AGY_SNAPSHOT_FILE"] = str(snap_file)
+            os.environ["CLHUB_BREAKER_STATE_FILE"] = str(breaker_file)
+            os.environ["CLHUB_BUDGET_FILE"] = str(budget_file)
+            os.environ["CLHUB_LEDGER_DB"] = str(ledger_file)
+            try:
+                def _invoke_bridge_get(path: str) -> tuple[int, dict]:
+                    handler = bridge.ClagyHandler.__new__(bridge.ClagyHandler)
+                    handler.path = path
+                    handler.headers = {"Host": f"127.0.0.1:{bridge.DEFAULT_PORT}"}
+                    handler.server = types.SimpleNamespace(active_requests=3)
+                    handler.wfile = io.BytesIO()
+                    captured: dict[str, object] = {"status": 0, "headers": {}}
+
+                    def _send_response(code: int, _msg=None) -> None:
+                        captured["status"] = code
+
+                    def _send_header(k: str, v: str) -> None:
+                        captured["headers"][k.lower()] = v  # type: ignore[index]
+
+                    handler.send_response = _send_response  # type: ignore[method-assign]
+                    handler.send_header = _send_header  # type: ignore[method-assign]
+                    handler.end_headers = lambda: None  # type: ignore[method-assign]
+                    handler.do_GET()
+                    return int(captured["status"]), json.loads(handler.wfile.getvalue().decode("utf-8"))
+
+                st_h, health = _invoke_bridge_get("/health")
+                self.assertEqual(st_h, 200)
+                self.assertEqual(health["status"], "clhub")
+                self.assertEqual(health["mode"], "full_bridge")
+                self.assertEqual(health["schema_version"], 2)
+                self.assertIn("control_mutations", health["capabilities"])
+                self.assertEqual(health["version"], (ROOT / "VERSION").read_text(encoding="utf-8").strip())
+                self.assertEqual(health["active_requests"], 3)
+
+                st_s, snap = _invoke_bridge_get("/v1/hud/snapshot")
+                self.assertEqual(st_s, 200)
+                self.assertEqual(snap["schema_version"], 2)
+                self.assertEqual(snap["kernel"]["mode"], "full_bridge")
+                self.assertEqual(snap["kernel"]["active_requests"], 3)
+                self.assertIn("control_mutations", snap["kernel"]["capabilities"])
+                self.assertEqual(snap["providers"][0]["id"], "agy")
+                self.assertEqual(snap["providers"][0]["windows"][0]["remaining_percent"], 75.0)
+                self.assertTrue(snap["budget"]["active"])
+                self.assertEqual(snap["budget"]["daily_usd"], 12.5)
+                self.assertIsInstance(snap["budget"]["warn_pct"], int)
+                self.assertEqual(snap["budget"]["warn_pct"], 85)
+                self.assertEqual(snap["breakers"]["open_count"], 1)
+                self.assertEqual(snap["breakers"]["open_providers"], ["deepseek"])
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
 
 
 if __name__ == "__main__":

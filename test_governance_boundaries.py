@@ -43,6 +43,7 @@ class TestGovernanceBoundaries(unittest.TestCase):
             "model_sync.py",
             "upgrade.py",
             "package_release.py",
+            "sidecar_server.py",
             "config_snapshot.py",
             "doctor.py",
         ):

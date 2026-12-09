@@ -56,9 +56,24 @@ RELEASE_FILES: tuple[str, ...] = (
     "model_sync.py",
     "profile_sync.py",
     "providers.json",
+    "sidecar_server.py",
     "test_governance_boundaries.py",
     "uninstall.sh",
     "upgrade.py",
+)
+
+# Minimal read-only sidecar bundle for desktop HUD consumers (e.g. rex-quota).
+# Strictly excludes bridge.py, install.sh, upgrade.py, CLI wrappers, and any
+# mutation/credential modules.
+SIDECAR_FILES: tuple[str, ...] = (
+    "LICENSE",
+    "VERSION",
+    "clhub_bridge/__init__.py",
+    "clhub_bridge/agy_accounts.py",
+    "clhub_bridge/agy_rotation.py",
+    "clhub_bridge/agy_usage.py",
+    "clhub_bridge/ledger.py",
+    "sidecar_server.py",
 )
 
 EXECUTABLE_FILES: frozenset[str] = frozenset(
@@ -72,6 +87,7 @@ EXECUTABLE_FILES: frozenset[str] = frozenset(
         "install.sh",
         "model_sync.py",
         "profile_sync.py",
+        "sidecar_server.py",
         "uninstall.sh",
         "upgrade.py",
     }
@@ -142,6 +158,10 @@ def validate_release_inputs(repo_dir: Path = REPO_DIR) -> tuple[str, dict, list[
     if missing:
         raise ValueError(f"Missing whitelisted release files: {', '.join(missing)}")
 
+    missing_sidecar = [rel for rel in SIDECAR_FILES if not (repo_dir / rel).is_file()]
+    if missing_sidecar:
+        raise ValueError(f"Missing whitelisted sidecar files: {', '.join(missing_sidecar)}")
+
     return version, manifest, sorted(RELEASE_FILES)
 
 
@@ -205,23 +225,27 @@ def build_release(
     repo_dir: Path = REPO_DIR,
     output_dir: Path | None = None,
 ) -> dict:
-    """Build whitelisted .tar.gz, .zip, compatibility.json, SHA256SUMS, and release-manifest.json."""
+    """Build whitelisted full archives, read-only sidecar tarball, compatibility.json, SHA256SUMS, and release-manifest.json."""
     version, manifest, files = validate_release_inputs(repo_dir)
     top_dir = f"clhub-v{version}"
+    sidecar_top_dir = f"clhub-sidecar-v{version}"
+    sidecar_files = sorted(SIDECAR_FILES)
     out_dir = output_dir or (DEFAULT_OUTPUT_ROOT / f"v{version}")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     tar_path = out_dir / f"{top_dir}.tar.gz"
     zip_path = out_dir / f"{top_dir}.zip"
+    sidecar_tar_path = out_dir / f"{sidecar_top_dir}.tar.gz"
     compat_out = out_dir / "compatibility.json"
     sums_path = out_dir / "SHA256SUMS"
     meta_path = out_dir / "release-manifest.json"
 
     _build_tar_gz(repo_dir, tar_path, top_dir, files)
     _build_zip(repo_dir, zip_path, top_dir, files)
+    _build_tar_gz(repo_dir, sidecar_tar_path, sidecar_top_dir, sidecar_files)
     shutil.copyfile(repo_dir / "compatibility.json", compat_out)
 
-    artifacts = [tar_path, zip_path, compat_out]
+    artifacts = [tar_path, zip_path, sidecar_tar_path, compat_out]
     hashes: dict[str, str] = {}
     sum_lines: list[str] = []
     for art in artifacts:
@@ -233,11 +257,14 @@ def build_release(
     summary = {
         "version": version,
         "top_dir": top_dir,
+        "sidecar_top_dir": sidecar_top_dir,
         "built_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "claude_cli_recommended": manifest["claude_cli"]["recommended"],
         "output_dir": str(out_dir),
         "file_count": len(files),
         "files": files,
+        "sidecar_file_count": len(sidecar_files),
+        "sidecar_files": sidecar_files,
         "artifacts": {
             art.name: {
                 "size_bytes": art.stat().st_size,
@@ -258,12 +285,15 @@ def verify_release(
     """Extract built archives in isolated temp dirs and run offline install + governance smoke checks."""
     checks: list[str] = []
     top_dir = f"clhub-v{version}"
+    sidecar_top_dir = f"clhub-sidecar-v{version}"
     tar_path = output_dir / f"{top_dir}.tar.gz"
     zip_path = output_dir / f"{top_dir}.zip"
+    sidecar_tar_path = output_dir / f"{sidecar_top_dir}.tar.gz"
     compat_path = output_dir / "compatibility.json"
     sums_path = output_dir / "SHA256SUMS"
 
     expected_files = sorted(RELEASE_FILES)
+    expected_sidecar_files = sorted(SIDECAR_FILES)
 
     # 1. Verify SHA256SUMS integrity
     sum_lines = [ln.strip() for ln in sums_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
@@ -271,18 +301,22 @@ def verify_release(
     for line in sum_lines:
         digest, name = line.split(None, 1)
         parsed_sums[name.strip()] = digest.strip()
-    for art in (tar_path, zip_path, compat_path):
+    for art in (tar_path, zip_path, sidecar_tar_path, compat_path):
         actual = sha256_file(art)
         if parsed_sums.get(art.name) != actual:
             raise RuntimeError(f"SHA256 mismatch for {art.name}: expected {parsed_sums.get(art.name)}, got {actual}")
     checks.append(f"[OK] SHA256SUMS verified ({len(parsed_sums)} artifacts)")
 
-    # 2. Verify archive member lists strictly match whitelist
+    # 2. Verify archive member lists strictly match whitelists
     with tarfile.open(tar_path, "r:gz") as tf:
         _check_archive_members(tf.getnames(), top_dir, expected_files)
     with zipfile.ZipFile(zip_path, "r") as zf:
         _check_archive_members(zf.namelist(), top_dir, expected_files)
-    checks.append(f"[OK] archive whitelist verified ({len(expected_files)} files in tar.gz & zip)")
+    with tarfile.open(sidecar_tar_path, "r:gz") as tf:
+        _check_archive_members(tf.getnames(), sidecar_top_dir, expected_sidecar_files)
+    checks.append(
+        f"[OK] archive whitelists verified ({len(expected_files)} full, {len(expected_sidecar_files)} sidecar)"
+    )
 
     # 3. Isolated extract + install.sh + offline CLI + governance test
     with tempfile.TemporaryDirectory(prefix="clhub-release-smoke-") as tmp:
@@ -366,6 +400,37 @@ def verify_release(
                 f"test_governance_boundaries.py failed in extracted package:\n{res_gov.stderr or res_gov.stdout}"
             )
         checks.append("[OK] extracted package passed test_governance_boundaries.py")
+
+        # 4. Isolated extract + self-check of read-only sidecar bundle
+        sidecar_extract = tmp_path / "sidecar_extract"
+        sidecar_extract.mkdir()
+        with tarfile.open(sidecar_tar_path, "r:gz") as tf:
+            tf.extractall(sidecar_extract)
+        sidecar_root = sidecar_extract / sidecar_top_dir
+        res_sidecar = subprocess.run(
+            [sys.executable, str(sidecar_root / "sidecar_server.py"), "--self-check"],
+            cwd=str(sidecar_root),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if res_sidecar.returncode != 0:
+            raise RuntimeError(
+                f"sidecar_server.py --self-check failed in isolated bundle:\n{res_sidecar.stderr or res_sidecar.stdout}"
+            )
+        sidecar_check = json.loads(res_sidecar.stdout)
+        if (
+            sidecar_check.get("status") != "ok"
+            or sidecar_check.get("mode") != "readonly_sidecar"
+            or sidecar_check.get("version") != version
+            or int(sidecar_check.get("schema_version", 0)) < 2
+        ):
+            raise RuntimeError(f"Unexpected sidecar --self-check payload: {sidecar_check!r}")
+        checks.append(
+            f"[OK] isolated sidecar bundle passed sidecar_server.py --self-check (schema v{sidecar_check['schema_version']})"
+        )
 
     return checks
 
