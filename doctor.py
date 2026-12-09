@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -13,16 +14,22 @@ import platform
 import sqlite3
 import stat
 import sys
+import tarfile
+import tempfile
 import time
 import urllib.request
 
+from clhub_bridge import alerts as clhub_alerts
 from clhub_bridge.breaker import CircuitBreaker
 from clhub_bridge import budget as clhub_budget
+from clhub_bridge import ledger as clhub_ledger
+from clhub_bridge import ops as clhub_ops
 import config_snapshot
 import upgrade
 
 REPO_DIR = Path(__file__).resolve().parent
 DEFAULT_BRIDGE_PORT = 58488
+BRIDGE_LOG_WARN_BYTES = 20 * 1024 * 1024
 EXPECTED_INGRESS_ENDPOINTS = ("/v1/messages", "/v1/chat/completions", "/v1/responses")
 
 
@@ -246,6 +253,57 @@ def _inspect_budget_readonly(
     return info
 
 
+def _inspect_json_config_readonly(path: Path, label: str, issues: list[str]) -> dict:
+    present = path.is_file()
+    info: dict = {
+        "present": present,
+        "path": str(path),
+        "mode_ok": None,
+        "valid": None,
+    }
+    if not present:
+        return info
+    mode = stat.S_IMODE(path.stat().st_mode)
+    mode_ok = (mode & 0o077) == 0
+    info["mode_ok"] = mode_ok
+    if not mode_ok:
+        issues.append(f"{label} permissions too broad ({oct(mode)}): run chmod 600 {path}")
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("top-level JSON must be an object")
+        info["valid"] = True
+    except Exception as err:
+        info["valid"] = False
+        issues.append(f"{label} invalid JSON ({path}): {err}")
+    return info
+
+
+def _inspect_bridge_log_readonly(
+    log_path: Path,
+    issues: list[str],
+    *,
+    warn_bytes: int = BRIDGE_LOG_WARN_BYTES,
+) -> dict:
+    present = log_path.is_file()
+    size = log_path.stat().st_size if present else 0
+    oversized = present and size >= int(warn_bytes)
+    if oversized:
+        size_mib = size / (1024.0 * 1024.0)
+        thresh_mib = int(warn_bytes) / (1024.0 * 1024.0)
+        issues.append(
+            f"Bridge log is large ({size_mib:.1f} MiB >= {thresh_mib:.1f} MiB, {log_path}): "
+            f"run 'clhub bridge logs --rotate'"
+        )
+    return {
+        "present": present,
+        "path": str(log_path),
+        "size_bytes": size,
+        "warn_threshold_bytes": int(warn_bytes),
+        "oversized": oversized,
+    }
+
+
 def inspect_bridge(
     *,
     repo_dir: Path = REPO_DIR,
@@ -253,6 +311,7 @@ def inspect_bridge(
     port: int = DEFAULT_BRIDGE_PORT,
     check_live: bool = True,
     breaker_state_file: Path | None = None,
+    bridge_log_warn_bytes: int = BRIDGE_LOG_WARN_BYTES,
 ) -> dict:
     home = (home_dir or Path.home()).resolve()
     token_file = home / ".claude-agy" / "bridge_token"
@@ -336,6 +395,23 @@ def inspect_bridge(
             except Exception:
                 pass
 
+    configs_info = {
+        "pricing": _inspect_json_config_readonly(
+            home / ".config" / "clhub" / "pricing.json", "Pricing config", issues
+        ),
+        "router": _inspect_json_config_readonly(
+            home / ".claude-agy" / "router.json", "Router config", issues
+        ),
+        "alerts": _inspect_json_config_readonly(
+            home / ".config" / "clhub" / "alerts.json", "Alerts config", issues
+        ),
+    }
+    bridge_log_info = _inspect_bridge_log_readonly(
+        home / ".claude-agy" / "bridge.log",
+        issues,
+        warn_bytes=bridge_log_warn_bytes,
+    )
+
     status = "warn" if issues else "ok"
     return {
         "status": status,
@@ -350,6 +426,8 @@ def inspect_bridge(
         "open_breakers": open_breakers,
         "ledger": ledger_info,
         "budget": budget_info,
+        "configs": configs_info,
+        "bridge_log": bridge_log_info,
         "issues": issues,
     }
 
@@ -520,6 +598,7 @@ def collect_doctor_report(
     snapshot_dir: Path | None = None,
     auto_update_state_file: Path | None = None,
     launch_agent_plist: Path | None = None,
+    bridge_log_warn_bytes: int = BRIDGE_LOG_WARN_BYTES,
 ) -> dict:
     installation = inspect_installation(repo_dir=repo_dir, home_dir=home_dir)
 
@@ -556,6 +635,7 @@ def collect_doctor_report(
         home_dir=home_dir,
         port=port,
         check_live=check_bridge,
+        bridge_log_warn_bytes=bridge_log_warn_bytes,
     )
     providers = inspect_providers(repo_dir=repo_dir, home_dir=home_dir)
     maintenance = inspect_maintenance(
@@ -610,6 +690,14 @@ def collect_doctor_report(
         recommendations.append(f"Tighten budget config permissions: chmod 600 {budget_sec['path']}")
     if budget_sec.get("daily_exceeded") or budget_sec.get("exceeded_tasks"):
         recommendations.append("Inspect or adjust exceeded USD budget caps: clhub budget status")
+    for cfg_name, cfg_info in (bridge.get("configs") or {}).items():
+        if cfg_info.get("present") and cfg_info.get("mode_ok") is False:
+            recommendations.append(f"Tighten {cfg_name} config permissions: chmod 600 {cfg_info['path']}")
+        if cfg_info.get("valid") is False:
+            recommendations.append(f"Fix invalid JSON in {cfg_name} config: {cfg_info['path']}")
+    blog_sec = bridge.get("bridge_log") or {}
+    if blog_sec.get("oversized"):
+        recommendations.append("Rotate oversized bridge log: clhub bridge logs --rotate")
     for warn in providers["permission_warnings"]:
         recommendations.append(warn)
     if maintenance["snapshot_count"] == 0:
@@ -707,6 +795,20 @@ def format_doctor_report(report: dict) -> str:
         )
     else:
         lines.append("  budget        : disabled (no caps configured)")
+    configs_sec = bridge.get("configs") or {}
+    present_cfgs = []
+    for cname in ("pricing", "router", "alerts"):
+        cinfo = configs_sec.get(cname) or {}
+        if cinfo.get("present"):
+            st_lbl = "ok" if (cinfo.get("valid") is not False and cinfo.get("mode_ok") is not False) else "warn"
+            present_cfgs.append(f"{cname}={st_lbl}")
+    lines.append(f"  configs       : {', '.join(present_cfgs) if present_cfgs else 'defaults (no optional overrides)'}")
+    blog_sec = bridge.get("bridge_log") or {}
+    if blog_sec.get("present"):
+        sz = int(blog_sec.get("size_bytes") or 0)
+        sz_txt = f"{sz / (1024.0 * 1024.0):.2f} MiB" if sz >= 1024 * 1024 else f"{sz / 1024.0:.1f} KiB"
+        flag = " (LARGE)" if blog_sec.get("oversized") else ""
+        lines.append(f"  bridge.log    : {sz_txt}{flag}")
     for issue in bridge["issues"]:
         lines.append(f"  [WARN] {issue}")
 
@@ -740,6 +842,102 @@ def format_doctor_report(report: dict) -> str:
     return "\n".join(lines)
 
 
+def create_diagnostic_bundle(
+    output_path: str | Path | None = None,
+    *,
+    offline: bool = False,
+    refresh: bool = False,
+    port: int = DEFAULT_BRIDGE_PORT,
+    check_bridge: bool = True,
+    log_lines: int = 200,
+    repo_dir: Path = REPO_DIR,
+    home_dir: Path | None = None,
+    snapshot_dir: Path | None = None,
+    auto_update_state_file: Path | None = None,
+    launch_agent_plist: Path | None = None,
+) -> dict:
+    """Generate a 0o600 redacted diagnostic .tar.gz bundle (never includes keys, tokens, prompts, or ~/.claude.json)."""
+    home = (home_dir or Path.home()).resolve()
+    if output_path:
+        out_path = Path(os.path.abspath(os.path.expanduser(str(output_path))))
+    else:
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+        out_path = (Path.cwd() / f"clhub-diag-{stamp}.tar.gz").resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    report = collect_doctor_report(
+        offline=offline,
+        refresh=refresh,
+        port=port,
+        check_bridge=check_bridge,
+        repo_dir=repo_dir,
+        home_dir=home,
+        snapshot_dir=snapshot_dir,
+        auto_update_state_file=auto_update_state_file,
+        launch_agent_plist=launch_agent_plist,
+    )
+
+    log_path = home / ".claude-agy" / "bridge.log"
+    log_snap = clhub_ops.read_bridge_logs(log_path, lines=log_lines, level="all", redact=True)
+    log_text = "\n".join(log_snap.get("lines") or []) + ("\n" if log_snap.get("lines") else "")
+
+    ledger_path = home / ".claude-agy" / "ledger.sqlite3"
+    lg = clhub_ledger.UsageLedger(db_path=str(ledger_path))
+    lg_stats = lg.stats()
+    lg_rel = lg.provider_reliability(since_seconds=7 * 86400.0, limit=25) if lg_stats.get("exists") else []
+    ledger_payload = {
+        "stats": lg_stats,
+        "reliability_7d": lg_rel,
+    }
+
+    alerts_cfg = home / ".config" / "clhub" / "alerts.json"
+    alerts_state = home / ".claude-agy" / "alert_state.json"
+    try:
+        alerts_status = clhub_alerts.collect_alert_status(
+            config_path=str(alerts_cfg),
+            state_path=str(alerts_state),
+        )
+    except Exception:
+        alerts_status = {"enabled": False, "recent": []}
+    if isinstance(alerts_status, dict):
+        alerts_status.pop("webhook_url", None)
+
+    members: list[tuple[str, bytes]] = [
+        ("doctor.json", (json.dumps(report, indent=2, ensure_ascii=False) + "\n").encode("utf-8")),
+        ("bridge-logs-tail.txt", log_text.encode("utf-8")),
+        ("ledger-stats.json", (json.dumps(ledger_payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")),
+        ("alerts-status.json", (json.dumps(alerts_status, indent=2, ensure_ascii=False) + "\n").encode("utf-8")),
+    ]
+
+    fd, tmp_name = tempfile.mkstemp(prefix=".clhub-diag-", suffix=".tar.gz", dir=str(out_path.parent))
+    os.close(fd)
+    try:
+        with tarfile.open(tmp_name, "w:gz") as tf:
+            now_ts = int(time.time())
+            for arcname, data in members:
+                ti = tarfile.TarInfo(name=arcname)
+                ti.size = len(data)
+                ti.mode = 0o600
+                ti.mtime = now_ts
+                tf.addfile(ti, io.BytesIO(data))
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, str(out_path))
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+    return {
+        "bundle_path": str(out_path),
+        "size_bytes": out_path.stat().st_size,
+        "mode": oct(stat.S_IMODE(out_path.stat().st_mode)),
+        "files": [name for name, _ in members],
+        "overall_status": report["overall_status"],
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="clhub doctor",
@@ -750,12 +948,36 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--refresh", action="store_true", help="Force remote compatibility manifest refresh")
     parser.add_argument("--no-bridge", action="store_true", help="Skip live localhost bridge /health check")
     parser.add_argument("--port", type=int, default=DEFAULT_BRIDGE_PORT, help="Bridge localhost port (default: 58488)")
+    parser.add_argument(
+        "--bundle",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="PATH",
+        help="Create a 0600 redacted diagnostic .tar.gz bundle (default: ./clhub-diag-YYYYMMDD-HHMMSS.tar.gz)",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.bundle is not None:
+        res = create_diagnostic_bundle(
+            output_path=args.bundle or None,
+            offline=args.offline,
+            refresh=args.refresh,
+            port=args.port,
+            check_bridge=not args.no_bridge,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            print(f"Created redacted diagnostic bundle: {res['bundle_path']} ({res['size_bytes']} bytes, mode {res['mode']})")
+            print(f"Included files: {', '.join(res['files'])}")
+            print(f"Overall status: {res['overall_status'].upper()}")
+        return 1 if res["overall_status"] == "fail" else 0
+
     report = collect_doctor_report(
         offline=args.offline,
         refresh=args.refresh,

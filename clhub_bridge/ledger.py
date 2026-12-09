@@ -14,6 +14,7 @@ import argparse
 import csv
 import io
 import json
+import math
 import os
 from pathlib import Path
 import sqlite3
@@ -491,6 +492,83 @@ class UsageLedger:
                 ).fetchall()
         return [self._row_to_agg(r, dimension) for r in rows]
 
+    @staticmethod
+    def _percentile_int(sorted_vals: List[int], p: float) -> int:
+        if not sorted_vals:
+            return 0
+        n = len(sorted_vals)
+        idx = max(0, min(n - 1, int(math.ceil(p * n)) - 1))
+        return int(sorted_vals[idx])
+
+    def provider_reliability(
+        self,
+        *,
+        since_seconds: Optional[float] = 7 * 86400.0,
+        limit: int = 25,
+    ) -> List[Dict[str, Any]]:
+        """Compute per-provider success rate, P50/P95 latency, retries, and HTTP error distribution."""
+        where_sql, params = self._build_where(since_seconds=since_seconds)
+        with self._lock:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    f"""
+                    SELECT provider, status, latency_ms, retries, paid_fallback, http_status
+                    FROM events{where_sql}
+                    """,
+                    params,
+                ).fetchall()
+        buckets: Dict[str, Dict[str, Any]] = {}
+        for r in rows:
+            pid = str(r["provider"] or "unknown")
+            b = buckets.get(pid)
+            if b is None:
+                b = {
+                    "requests": 0,
+                    "ok_requests": 0,
+                    "error_requests": 0,
+                    "latencies": [],
+                    "total_retries": 0,
+                    "paid_fallbacks": 0,
+                    "error_statuses": {},
+                }
+                buckets[pid] = b
+            b["requests"] += 1
+            st = str(r["status"] or "ok")
+            http_st = int(r["http_status"] or 200)
+            if st == "ok":
+                b["ok_requests"] += 1
+            else:
+                b["error_requests"] += 1
+                code_key = str(http_st) if http_st > 0 else st
+                b["error_statuses"][code_key] = b["error_statuses"].get(code_key, 0) + 1
+            b["latencies"].append(max(0, int(r["latency_ms"] or 0)))
+            b["total_retries"] += max(0, int(r["retries"] or 0))
+            b["paid_fallbacks"] += 1 if int(r["paid_fallback"] or 0) else 0
+
+        out: List[Dict[str, Any]] = []
+        for pid, b in buckets.items():
+            reqs = b["requests"]
+            lats = sorted(b["latencies"])
+            avg_lat = int(round(sum(lats) / len(lats))) if lats else 0
+            out.append(
+                {
+                    "provider": pid,
+                    "requests": reqs,
+                    "ok_requests": b["ok_requests"],
+                    "error_requests": b["error_requests"],
+                    "success_rate": round(b["ok_requests"] / reqs, 4) if reqs > 0 else 0.0,
+                    "avg_latency_ms": avg_lat,
+                    "p50_latency_ms": self._percentile_int(lats, 0.50),
+                    "p95_latency_ms": self._percentile_int(lats, 0.95),
+                    "total_retries": b["total_retries"],
+                    "avg_retries": round(b["total_retries"] / reqs, 3) if reqs > 0 else 0.0,
+                    "paid_fallbacks": b["paid_fallbacks"],
+                    "error_statuses": dict(sorted(b["error_statuses"].items())),
+                }
+            )
+        out.sort(key=lambda item: (-int(item["requests"]), str(item["provider"])))
+        return out[: max(1, int(limit))]
+
     def recent(
         self,
         *,
@@ -893,6 +971,29 @@ def format_group_table(title: str, rows: List[Dict[str, Any]], key_field: str) -
     return "\n".join(lines)
 
 
+def format_reliability(rows: List[Dict[str, Any]], since_label: str = "7d") -> str:
+    lines = [f"=== CLHUB PROVIDER RELIABILITY & LATENCY (window={since_label}) ==="]
+    if not rows:
+        lines.append("No recorded requests in this window.")
+        return "\n".join(lines)
+    lines.append(
+        f"{'PROVIDER':<14} {'REQS':>6} {'SUCCESS':>8} {'ERR':>5} "
+        f"{'P50(ms)':>8} {'P95(ms)':>8} {'AVG(ms)':>8} {'RETRIES':>8} {'ERROR_CODES'}"
+    )
+    lines.append("-" * 88)
+    for r in rows:
+        pid = str(r.get("provider") or "")[:13]
+        sr = f"{float(r.get('success_rate') or 0.0) * 100.0:.1f}%"
+        err_map = r.get("error_statuses") or {}
+        err_str = ",".join(f"{k}:{v}" for k, v in err_map.items()) if err_map else "-"
+        lines.append(
+            f"{pid:<14} {int(r.get('requests') or 0):>6} {sr:>8} {int(r.get('error_requests') or 0):>5} "
+            f"{int(r.get('p50_latency_ms') or 0):>8} {int(r.get('p95_latency_ms') or 0):>8} "
+            f"{int(r.get('avg_latency_ms') or 0):>8} {int(r.get('total_retries') or 0):>8} {err_str}"
+        )
+    return "\n".join(lines)
+
+
 def format_tail(rows: List[Dict[str, Any]]) -> str:
     lines = ["=== CLHUB LEDGER RECENT REQUESTS ==="]
     if not rows:
@@ -1084,6 +1185,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_proto.add_argument("--limit", type=int, default=25)
     p_proto.add_argument("--json", action="store_true")
 
+    p_rel = sub.add_parser("reliability", help="Show per-provider success rate, P50/P95 latency, retries, and error statuses")
+    p_rel.add_argument("--since", default="7d")
+    p_rel.add_argument("--limit", type=int, default=25)
+    p_rel.add_argument("--json", action="store_true")
+
     p_tail = sub.add_parser("tail", help="Show most recent recorded requests")
     p_tail.add_argument("--limit", type=int, default=20)
     p_tail.add_argument("--task", dest="task_id")
@@ -1124,7 +1230,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[List[str]] = None) -> int:
     args_list = list(argv) if argv is not None else sys.argv[1:]
-    known_cmds = {"summary", "tasks", "worktrees", "models", "protocols", "ingress", "tail", "export", "report", "stats", "prune", "-h", "--help"}
+    known_cmds = {"summary", "tasks", "worktrees", "models", "protocols", "ingress", "reliability", "tail", "export", "report", "stats", "prune", "-h", "--help"}
     if not args_list or (args_list[0] not in known_cmds):
         args_list = ["summary"] + args_list
 
@@ -1181,6 +1287,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(json.dumps({"window": args.since, "protocols": rows}, indent=2, ensure_ascii=False))
         else:
             print(format_group_table(f"CLHUB LEDGER BY INGRESS PROTOCOL (window={args.since})", rows, "ingress"))
+        return 0
+
+    if cmd == "reliability":
+        since_sec = parse_since_duration(args.since)
+        rows = ledger.provider_reliability(since_seconds=since_sec, limit=args.limit)
+        if args.json:
+            print(json.dumps({"window": args.since, "providers": rows}, indent=2, ensure_ascii=False))
+        else:
+            print(format_reliability(rows, since_label=args.since))
         return 0
 
     if cmd == "tail":

@@ -139,6 +139,7 @@ def collect_dashboard_payload(
     summary = lg.summary(since_seconds=since_sec, top_n=15)
     summary_24h = lg.summary(since_seconds=86400.0, top_n=5)
     trend = lg.trend_series(since_seconds=since_sec, window=win)
+    reliability = lg.provider_reliability(since_seconds=since_sec, limit=20)
     recent = lg.recent(limit=max(1, min(100, int(recent_limit))))
     budget = collect_budget_status(ledger=lg)
     routing_snap = _safe_routing_snapshot(routing)
@@ -181,6 +182,7 @@ def collect_dashboard_payload(
         "pricing": pricing_snap,
         "alerts": alerts_snap,
         "trend": trend,
+        "reliability": reliability,
         "ledger_24h": summary_24h.get("totals") or {},
         "ledger": {
             "totals": summary.get("totals") or {},
@@ -1033,6 +1035,17 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
   <section class="card" style="margin-top:16px;">
     <div class="section-head">
       <div class="section-title-group">
+        <h2 class="section-title" data-i18n="sec_reliability">Provider Reliability &amp; Latency (P50 / P95)</h2>
+        <span class="section-caption" id="rel-caption" data-i18n="cap_reliability">Success rate, P50/P95 latency, retries, and HTTP error distribution</span>
+      </div>
+      <span class="pill muted" id="rel-pill" data-i18n="rel_pill_empty">NO DATA</span>
+    </div>
+    <div class="table-wrap" id="rel-body"></div>
+  </section>
+
+  <section class="card" style="margin-top:16px;">
+    <div class="section-head">
+      <div class="section-title-group">
         <h2 class="section-title" data-i18n="sec_breakdown">Usage &amp; Cost Breakdown</h2>
         <span class="section-caption" id="breakdown-caption">Aggregated by provider</span>
       </div>
@@ -1210,6 +1223,17 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       th_alias: "Alias",
       th_protocol: "Protocol",
       th_latency: "Latency",
+      sec_reliability: "Provider Reliability & Latency (P50 / P95)",
+      cap_reliability: "Success rate, P50/P95 latency, retries, and HTTP error distribution",
+      rel_empty: "No provider latency/reliability data in the {win} window.",
+      rel_pill_empty: "NO DATA",
+      rel_pill_ok: "{n} PROVIDERS · {pct}% OK",
+      rel_pill_warn: "{n} PROVIDERS · {err} ERR",
+      th_success: "Success",
+      th_p50: "P50",
+      th_p95: "P95",
+      th_retries: "Retries",
+      th_errors: "Errors",
     },
     zh: {
       page_title: "clhub · 本地 AI 内核观测台",
@@ -1351,6 +1375,17 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       th_alias: "别名",
       th_protocol: "协议",
       th_latency: "延迟",
+      sec_reliability: "厂商可靠性与延迟分布 (P50 / P95)",
+      cap_reliability: "各厂商成功率、P50/P95 延迟、重试次数与错误状态码分布",
+      rel_empty: "当前 {win} 窗口内暂无厂商延迟与可靠性记录。",
+      rel_pill_empty: "暂无数据",
+      rel_pill_ok: "{n} 家厂商 · 成功率 {pct}%",
+      rel_pill_warn: "{n} 家厂商 · {err} 次错误",
+      th_success: "成功率",
+      th_p50: "P50",
+      th_p95: "P95",
+      th_retries: "重试",
+      th_errors: "错误码",
     },
   };
 
@@ -1872,6 +1907,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     renderBreakers(data.breakers, b.ingress_endpoints);
     renderRoutingPricing(data.routing, data.pricing);
     renderAlerts(data.alerts);
+    renderReliability(data.reliability);
     renderBreakdown(data);
     renderRecent((data.ledger && data.ledger.recent) || []);
 
@@ -2025,6 +2061,63 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     }
     if (lastData) renderTrend(lastData.trend);
   });
+  function renderReliability(rows) {
+    const body = $("rel-body");
+    const pill = $("rel-pill");
+    clearNode(body);
+    const list = Array.isArray(rows) ? rows : [];
+    if (!list.length) {
+      pill.className = "pill muted";
+      pill.textContent = t("rel_pill_empty");
+      body.appendChild(el("div", { class: "empty" }, t("rel_empty", { win: currentWindow })));
+      return;
+    }
+    const totReq = list.reduce((acc, r) => acc + Number(r.requests || 0), 0);
+    const totOk = list.reduce((acc, r) => acc + Number(r.ok_requests || 0), 0);
+    const totErr = list.reduce((acc, r) => acc + Number(r.error_requests || 0), 0);
+    const pct = totReq > 0 ? ((totOk / totReq) * 100).toFixed(1) : "100.0";
+    if (totErr > 0) {
+      pill.className = "pill warn";
+      pill.textContent = t("rel_pill_warn", { n: list.length, err: totErr });
+    } else {
+      pill.className = "pill";
+      pill.textContent = t("rel_pill_ok", { n: list.length, pct });
+    }
+    const tbl = el("table");
+    const thead = el("thead");
+    const hr = el("tr");
+    for (const [k, cls] of [
+      ["th_provider", ""], ["th_reqs", "num"], ["th_success", "num"],
+      ["th_p50", "num"], ["th_p95", "num"], ["th_avg_lat", "num"],
+      ["th_retries", "num"], ["th_errors", ""]
+    ]) {
+      hr.appendChild(el("th", cls ? { class: cls } : null, t(k)));
+    }
+    thead.appendChild(hr);
+    tbl.appendChild(thead);
+    const tbody = el("tbody");
+    for (const r of list) {
+      const tr = el("tr");
+      tr.appendChild(el("td", { class: "mono" }, r.provider || "-"));
+      tr.appendChild(el("td", { class: "num" }, r.requests || 0));
+      const sr = Number(r.success_rate || 0) * 100;
+      const srTd = el("td", { class: "num" });
+      const srCls = sr >= 99 ? "pill" : (sr >= 90 ? "pill warn" : "pill danger");
+      srTd.appendChild(el("span", { class: srCls }, sr.toFixed(1) + "%"));
+      tr.appendChild(srTd);
+      tr.appendChild(el("td", { class: "num" }, `${r.p50_latency_ms || 0}ms`));
+      tr.appendChild(el("td", { class: "num" }, `${r.p95_latency_ms || 0}ms`));
+      tr.appendChild(el("td", { class: "num" }, `${r.avg_latency_ms || 0}ms`));
+      tr.appendChild(el("td", { class: "num" }, r.total_retries || 0));
+      const errs = r.error_statuses || {};
+      const errEntries = Object.entries(errs).map(([k, v]) => `${k}:${v}`);
+      tr.appendChild(el("td", { class: "mono" }, errEntries.length ? errEntries.join(", ") : "-"));
+      tbody.appendChild(tr);
+    }
+    tbl.appendChild(tbody);
+    body.appendChild(tbl);
+  }
+
   function renderPing(data) {
     lastPing = data;
     const pill = $("ping-pill");

@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Dict, List, Optional
 import urllib.request
@@ -244,6 +245,8 @@ _SECRET_PATTERNS = (
     (re.compile(r"(x-api-key\s*[:=]\s*)[A-Za-z0-9._\-]{8,}", re.IGNORECASE), r"\1<REDACTED>"),
     (re.compile(r"\bclhub_tok_[A-Za-z0-9]{8,}\b"), "clhub_tok_<REDACTED>"),
     (re.compile(r"\bsk-[A-Za-z0-9_\-]{12,}\b"), "sk-<REDACTED>"),
+    (re.compile(r"\bAIza[A-Za-z0-9_\-]{20,}\b"), "AIza<REDACTED>"),
+    (re.compile(r"https?://[^\s\"']*(?:hooks\.slack\.com|discord\.com/api/webhooks|open\.feishu\.cn/open-apis/bot/v2/hook|oapi\.dingtalk\.com/robot/send)[^\s\"']*"), "<REDACTED_WEBHOOK>"),
 )
 
 _ERROR_RE = re.compile(
@@ -319,6 +322,82 @@ def read_bridge_logs(
     }
 
 
+def rotate_bridge_logs(
+    log_path: Optional[Path] = None,
+    *,
+    keep_lines: int = 2000,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """Atomically truncate bridge.log to the last `keep_lines` lines with 0o600 mode."""
+    path = Path(log_path) if log_path is not None else default_bridge_log_path()
+    keep = max(0, int(keep_lines))
+    if not path.is_file():
+        return {
+            "log_path": str(path),
+            "exists": False,
+            "dry_run": bool(dry_run),
+            "keep_lines": keep,
+            "lines_before": 0,
+            "lines_after": 0,
+            "dropped_lines": 0,
+            "bytes_before": 0,
+            "bytes_after": 0,
+            "reclaimed_bytes": 0,
+            "rotated": False,
+        }
+    raw_bytes = path.read_bytes()
+    bytes_before = len(raw_bytes)
+    all_lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
+    lines_before = len(all_lines)
+    kept_lines = all_lines[-keep:] if keep > 0 else []
+    new_text = ("\n".join(kept_lines) + "\n") if kept_lines else ""
+    new_bytes = new_text.encode("utf-8")
+    bytes_after = len(new_bytes)
+    dropped_lines = max(0, lines_before - len(kept_lines))
+    reclaimed = max(0, bytes_before - bytes_after)
+    if dry_run:
+        return {
+            "log_path": str(path),
+            "exists": True,
+            "dry_run": True,
+            "keep_lines": keep,
+            "lines_before": lines_before,
+            "lines_after": len(kept_lines),
+            "dropped_lines": dropped_lines,
+            "bytes_before": bytes_before,
+            "bytes_after": bytes_after,
+            "reclaimed_bytes": reclaimed,
+            "rotated": False,
+        }
+    fd, tmp_name = tempfile.mkstemp(prefix=".bridge-log-rot-", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(new_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, str(path))
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+    return {
+        "log_path": str(path),
+        "exists": True,
+        "dry_run": False,
+        "keep_lines": keep,
+        "lines_before": lines_before,
+        "lines_after": len(kept_lines),
+        "dropped_lines": dropped_lines,
+        "bytes_before": bytes_before,
+        "bytes_after": bytes_after,
+        "reclaimed_bytes": reclaimed,
+        "rotated": True,
+    }
+
+
 def _follow_bridge_logs(
     log_path: Path,
     *,
@@ -370,12 +449,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_breaker.add_argument("--all", action="store_true", dest="reset_all", help="Reset all provider breakers")
     p_breaker.add_argument("--json", action="store_true")
 
-    p_logs = sub.add_parser("logs", help="Inspect or tail secret-redacted local bridge logs")
+    p_logs = sub.add_parser("logs", help="Inspect, tail, or rotate secret-redacted local bridge logs")
     p_logs.add_argument("--lines", "-n", type=int, default=50, help="Number of matching lines to show (default: 50)")
     p_logs.add_argument("--level", choices=("all", "warn", "error"), default="all", help="Filter log severity")
     p_logs.add_argument("--grep", default="", help="Case-insensitive substring filter")
     p_logs.add_argument("--follow", "-f", action="store_true", help="Follow new log lines until Ctrl+C")
-    p_logs.add_argument("--json", action="store_true", help="Output log snapshot as JSON")
+    p_logs.add_argument("--rotate", action="store_true", help="Atomically truncate bridge.log to the last --keep-lines lines")
+    p_logs.add_argument("--keep-lines", type=int, default=2000, help="Lines to keep when rotating bridge.log (default: 2000)")
+    p_logs.add_argument("--dry-run", action="store_true", help="Preview --rotate impact without modifying bridge.log")
+    p_logs.add_argument("--json", action="store_true", help="Output log snapshot or rotation summary as JSON")
 
     p_start = sub.add_parser("start", help="Start the local bridge daemon in background")
     p_start.add_argument("--port", type=int, default=DEFAULT_BRIDGE_PORT)
@@ -440,6 +522,29 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if cmd == "logs":
         log_path = default_bridge_log_path()
+        if getattr(args, "rotate", False):
+            res = rotate_bridge_logs(
+                log_path,
+                keep_lines=getattr(args, "keep_lines", 2000),
+                dry_run=getattr(args, "dry_run", False),
+            )
+            if args.json:
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+                return 0
+            if not res["exists"]:
+                print(f"Bridge log not found at {res['log_path']}. Nothing to rotate.")
+                return 0
+            if res["dry_run"]:
+                print(
+                    f"[DRY-RUN] Would rotate {res['log_path']}: keep {res['lines_after']}/{res['lines_before']} line(s), "
+                    f"drop {res['dropped_lines']}, reclaim {res['reclaimed_bytes']} bytes."
+                )
+            else:
+                print(
+                    f"Rotated {res['log_path']}: kept {res['lines_after']}/{res['lines_before']} line(s), "
+                    f"dropped {res['dropped_lines']}, reclaimed {res['reclaimed_bytes']} bytes (mode 0600)."
+                )
+            return 0
         if args.follow and not args.json:
             return _follow_bridge_logs(
                 log_path,
