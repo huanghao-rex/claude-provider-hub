@@ -11,6 +11,8 @@ Zero external dependencies (Python 3.8+ standard library only).
 from __future__ import annotations
 
 import argparse
+import csv
+import io
 import json
 import os
 from pathlib import Path
@@ -278,6 +280,8 @@ class UsageLedger:
         task_id: Optional[str] = None,
         worktree: Optional[str] = None,
         provider: Optional[str] = None,
+        model: Optional[str] = None,
+        ingress: Optional[str] = None,
     ) -> Tuple[str, List[Any]]:
         clauses: List[str] = []
         params: List[Any] = []
@@ -293,6 +297,12 @@ class UsageLedger:
         if provider:
             clauses.append("provider = ?")
             params.append(provider.strip())
+        if model:
+            clauses.append("model = ?")
+            params.append(model.strip())
+        if ingress:
+            clauses.append("ingress = ?")
+            params.append(ingress.strip())
         where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         return where_sql, params
 
@@ -460,12 +470,16 @@ class UsageLedger:
         task_id: Optional[str] = None,
         worktree: Optional[str] = None,
         provider: Optional[str] = None,
+        model: Optional[str] = None,
+        ingress: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         where_sql, params = self._build_where(
             since_seconds=since_seconds,
             task_id=task_id,
             worktree=worktree,
             provider=provider,
+            model=model,
+            ingress=ingress,
         )
         with self._lock:
             with self._connect() as conn:
@@ -589,6 +603,65 @@ def format_tail(rows: List[Dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+EXPORT_CSV_COLUMNS: Tuple[str, ...] = (
+    "id",
+    "ts",
+    "ts_iso",
+    "task_id",
+    "worktree",
+    "provider",
+    "model",
+    "ingress",
+    "scenario",
+    "input_tokens",
+    "cache_read_tokens",
+    "cache_creation_tokens",
+    "output_tokens",
+    "cost_usd",
+    "latency_ms",
+    "status",
+    "paid_fallback",
+    "retries",
+    "http_status",
+)
+
+
+def format_export_rows(
+    rows: List[Dict[str, Any]],
+    *,
+    fmt: str = "jsonl",
+    window: str = "all",
+) -> str:
+    fmt_norm = (fmt or "jsonl").strip().lower()
+    if fmt_norm == "jsonl":
+        if not rows:
+            return ""
+        return "\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n"
+    if fmt_norm == "json":
+        payload = {
+            "window": window,
+            "count": len(rows),
+            "events": rows,
+        }
+        return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    if fmt_norm == "csv":
+        buf = io.StringIO()
+        writer = csv.DictWriter(
+            buf,
+            fieldnames=list(EXPORT_CSV_COLUMNS),
+            extrasaction="ignore",
+            lineterminator="\n",
+        )
+        writer.writeheader()
+        for row in rows:
+            item = dict(row)
+            ts_val = float(item.get("ts") or 0.0)
+            item["ts_iso"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts_val))
+            writer.writerow(item)
+        return buf.getvalue()
+    raise ValueError(f"Unsupported export format: '{fmt}' (expected jsonl, json, or csv)")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="clhub ledger",
@@ -630,11 +703,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_tail.add_argument("--provider")
     p_tail.add_argument("--json", action="store_true")
 
-    p_exp = sub.add_parser("export", help="Export ledger events as JSONL")
+    p_exp = sub.add_parser("export", help="Export ledger events as JSONL, JSON, or CSV")
     p_exp.add_argument("--since", default="all")
     p_exp.add_argument("--task", dest="task_id")
     p_exp.add_argument("--worktree")
     p_exp.add_argument("--provider")
+    p_exp.add_argument("--model", help="Filter by model name")
+    p_exp.add_argument("--ingress", help="Filter by ingress protocol")
+    p_exp.add_argument("--format", dest="fmt", choices=["jsonl", "json", "csv"], default="jsonl", help="Export format (default: jsonl)")
+    p_exp.add_argument("-o", "--output", help="Write exported output to a file path (0o600 permissions)")
 
     p_prune = sub.add_parser("prune", help="Delete ledger events older than N days")
     p_prune.add_argument("--keep-days", type=int, default=30)
@@ -724,9 +801,24 @@ def main(argv: Optional[List[str]] = None) -> int:
             task_id=args.task_id,
             worktree=args.worktree,
             provider=args.provider,
+            model=args.model,
+            ingress=args.ingress,
         )
-        for row in rows:
-            print(json.dumps(row, ensure_ascii=False))
+        rendered = format_export_rows(rows, fmt=args.fmt, window=args.since)
+        if args.output:
+            out_path = os.path.abspath(os.path.expanduser(args.output))
+            parent = os.path.dirname(out_path)
+            if parent:
+                os.makedirs(parent, mode=0o700, exist_ok=True)
+            with open(out_path, "w", encoding="utf-8", newline="") as f:
+                f.write(rendered)
+            try:
+                os.chmod(out_path, 0o600)
+            except OSError:
+                pass
+            print(f"Exported {len(rows)} ledger event(s) ({args.fmt}) to {out_path}")
+        else:
+            sys.stdout.write(rendered)
         return 0
 
     if cmd == "prune":

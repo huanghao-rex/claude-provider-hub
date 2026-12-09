@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import io
 import json
 import os
@@ -265,6 +266,80 @@ class TestUsageLedger(unittest.TestCase):
             self.assertEqual(spec["env"]["CLHUB_WORKTREE"], "repo@feat-ledger")
             self.assertIn("X-Clhub-Task-Id: MUL-88", spec["env"]["ANTHROPIC_CUSTOM_HEADERS"])
             self.assertIn("X-Clhub-Worktree: repo@feat-ledger", spec["env"]["ANTHROPIC_CUSTOM_HEADERS"])
+
+    def test_ledger_export_csv_json_and_file_output(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db_path = os.path.join(td, "ledger.sqlite3")
+            lg = ledger.UsageLedger(db_path=db_path)
+            now = time.time()
+            lg.record(
+                provider="deepseek",
+                model="deepseek-chat",
+                task_id="EXP-1",
+                worktree="repo@main",
+                ingress="openai_responses",
+                input_tokens=2000,
+                output_tokens=500,
+                latency_ms=310,
+                ts=now - 120,
+            )
+            lg.record(
+                provider="agy",
+                model="gemini-4-hydrogen-medium",
+                task_id="EXP-2",
+                worktree="repo@feat",
+                ingress="anthropic_messages",
+                input_tokens=4000,
+                output_tokens=800,
+                latency_ms=650,
+                ts=now - 60,
+            )
+
+            with mock.patch.dict(os.environ, {"CLHUB_LEDGER_DB": db_path}):
+                # JSON export with model filter
+                j_buf = io.StringIO()
+                with mock.patch("sys.stdout", j_buf):
+                    rc = ledger.main(["export", "--format", "json", "--since", "7d", "--model", "deepseek-chat"])
+                self.assertEqual(rc, 0)
+                j_data = json.loads(j_buf.getvalue())
+                self.assertEqual(j_data["window"], "7d")
+                self.assertEqual(j_data["count"], 1)
+                self.assertEqual(j_data["events"][0]["task_id"], "EXP-1")
+                self.assertEqual(j_data["events"][0]["ingress"], "openai_responses")
+
+                # CSV export to stdout (all rows)
+                c_buf = io.StringIO()
+                with mock.patch("sys.stdout", c_buf):
+                    rc = ledger.main(["export", "--format", "csv", "--since", "all"])
+                self.assertEqual(rc, 0)
+                reader = csv.DictReader(io.StringIO(c_buf.getvalue()))
+                self.assertEqual(tuple(reader.fieldnames or ()), ledger.EXPORT_CSV_COLUMNS)
+                csv_rows = list(reader)
+                self.assertEqual(len(csv_rows), 2)
+                self.assertEqual(csv_rows[0]["task_id"], "EXP-1")
+                self.assertTrue(csv_rows[0]["ts_iso"].endswith("Z"))
+                self.assertEqual(csv_rows[1]["task_id"], "EXP-2")
+
+                # CSV export with empty result still writes header row
+                e_buf = io.StringIO()
+                with mock.patch("sys.stdout", e_buf):
+                    rc = ledger.main(["export", "--format", "csv", "--ingress", "openai_chat"])
+                self.assertEqual(rc, 0)
+                e_reader = csv.DictReader(io.StringIO(e_buf.getvalue()))
+                self.assertEqual(tuple(e_reader.fieldnames or ()), ledger.EXPORT_CSV_COLUMNS)
+                self.assertEqual(list(e_reader), [])
+
+                # Export directly to file with 0o600 permissions
+                out_csv = os.path.join(td, "exports", "ledger.csv")
+                f_buf = io.StringIO()
+                with mock.patch("sys.stdout", f_buf):
+                    rc = ledger.main(["export", "--format", "csv", "--output", out_csv])
+                self.assertEqual(rc, 0)
+                self.assertIn("Exported 2 ledger event(s) (csv)", f_buf.getvalue())
+                self.assertEqual(stat.S_IMODE(os.stat(out_csv).st_mode), 0o600)
+                with open(out_csv, "r", encoding="utf-8") as f:
+                    file_rows = list(csv.DictReader(f))
+                self.assertEqual(len(file_rows), 2)
 
 
 if __name__ == "__main__":
