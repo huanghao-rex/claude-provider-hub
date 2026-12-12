@@ -39,6 +39,29 @@ class TestDoctorDiagnostics(unittest.TestCase):
         tok.write_text("bridge-secret-token-xyz\n", encoding="utf-8")
         os.chmod(tok, 0o644 if loose_token else 0o600)
 
+    def setUp(self) -> None:
+        # Point the manifest cache at a private temp file so doctor reports under
+        # test read this repo's compatibility.json, never the host's stale cache.
+        self._cache_dir = tempfile.TemporaryDirectory()
+        self._cache_env = mock.patch.dict(
+            os.environ,
+            {"CLHUB_COMPAT_CACHE_FILE": str(Path(self._cache_dir.name) / "compatibility_cache.json")},
+        )
+        self._cache_env.start()
+        self.addCleanup(self._cache_env.stop)
+        self.addCleanup(self._cache_dir.cleanup)
+        # Block host provider API keys so provider inspection only sees the fake home.
+        host_keys = {
+            str(p["key_env"]): ""
+            for p in json.loads(
+                (Path(__file__).resolve().parent / "providers.json").read_text(encoding="utf-8")
+            )["providers"]
+            if p.get("key_env")
+        }
+        self._host_keys_patch = mock.patch.dict(os.environ, host_keys)
+        self._host_keys_patch.start()
+        self.addCleanup(self._host_keys_patch.stop)
+
     def _ok_claude(self, version: str | None = None) -> dict:
         ver = version or upgrade.load_local_manifest(ROOT)["claude_cli"]["recommended"]
         return {
