@@ -100,6 +100,7 @@ from clhub_bridge.dashboard import (
     render_dashboard_html,
 )
 from clhub_bridge.ping import ping_providers
+from clhub_bridge.endpoints import apply_endpoint_overrides
 
 SESSION_USAGE_LRU = SessionUsageLRU(max_size=100)
 TELEMETRY = UsageTelemetry()
@@ -319,7 +320,8 @@ def load_providers():
     if os.path.exists(PROVIDERS_FILE):
         try:
             with open(PROVIDERS_FILE, "r", encoding="utf-8") as f:
-                return json.load(f).get("providers", [])
+                providers = json.load(f).get("providers", [])
+                return apply_endpoint_overrides(providers)
         except Exception:
             pass
     return []

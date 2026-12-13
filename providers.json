@@ -99,13 +99,13 @@
     },
     {
       "id": "zai",
-      "name": "Zhipu AI (z.ai / GLM)",
+      "name": "Zhipu AI (智谱 GLM / z.ai)",
       "alias": "clza",
       "protocol": "anthropic",
       "auth": "api",
       "key_env": "ZAI_API_KEY",
       "alt_env": "ZHIPUAI_API_KEY",
-      "base_url": "https://api.z.ai/api/anthropic",
+      "base_url": "https://open.bigmodel.cn/api/anthropic",
       "default_model": "glm-5.3",
       "models": [
         "glm-5.3",
@@ -144,7 +144,7 @@
       "auth": "api",
       "key_env": "MOONSHOT_API_KEY",
       "alt_env": "KIMI_API_KEY",
-      "base_url": "https://api.moonshot.ai/anthropic",
+      "base_url": "https://api.moonshot.cn/anthropic",
       "default_model": "kimi-k3",
       "models": [
         "kimi-k3",
@@ -159,19 +159,22 @@
       "id": "mimo",
       "name": "Xiaomi MiMo (小米大模型)",
       "alias": "clmi",
-      "protocol": "openai-chat",
+      "protocol": "anthropic",
       "auth": "api",
       "key_env": "MIMO_API_KEY",
       "alt_env": "XIAOMI_API_KEY",
-      "base_url": "https://api.mimo.xiaomi.com/v1",
-      "default_model": "mimo-v1",
+      "base_url": "https://api.xiaomimimo.com/anthropic",
+      "default_model": "mimo-v2.6-pro",
       "models": [
+        "mimo-v2.6-pro",
+        "mimo-v2.6-flash",
+        "mimo-v2-flash",
         "mimo-v1",
         "mimo-chat"
       ],
       "profile": ".claude-mimo",
       "context": 1000000,
-      "description": "Xiaomi MiMo AI platform via OpenAI-compatible endpoint"
+      "description": "Xiaomi MiMo AI platform via native Anthropic-compatible endpoint (API & Token Plan)"
     },
     {
       "id": "minimax",
@@ -180,7 +183,7 @@
       "protocol": "anthropic",
       "auth": "api",
       "key_env": "MINIMAX_API_KEY",
-      "base_url": "https://api.minimax.io/anthropic",
+      "base_url": "https://api.minimaxi.com/anthropic",
       "default_model": "MiniMax-M3.1-Flash",
       "models": [
         "MiniMax-M3.1-Flash",

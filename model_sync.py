@@ -12,6 +12,11 @@ import time
 import urllib.error
 import urllib.request
 
+try:
+    from clhub_bridge.endpoints import apply_endpoint_overrides
+except ImportError:
+    apply_endpoint_overrides = None
+
 REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_REGISTRY_FILE = os.path.join(REPO_DIR, "providers.json")
 DEFAULT_CACHE_FILE = os.path.expanduser("~/.claude-agy/models_cache.json")
@@ -70,7 +75,10 @@ def load_registry(registry_path=None):
         return []
     with open(path, "r", encoding="utf-8") as f:
         data = json.load(f)
-    return data.get("providers", []) if isinstance(data, dict) else []
+    providers = data.get("providers", []) if isinstance(data, dict) else []
+    if apply_endpoint_overrides is not None:
+        return apply_endpoint_overrides(providers)
+    return providers
 
 
 def get_registry_provider(provider_id, registry_path=None):

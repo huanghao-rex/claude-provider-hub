@@ -47,7 +47,7 @@ All providers support direct execution via dedicated command aliases or via `clh
 | **智谱 GLM** | `zai` | `clza` | `anthropic` | API Key | `glm-5.3` | `$ZAI_API_KEY` | `clhub key set zai` |
 | **通义千问 Qwen** | `qwen` | `clqw` | `openai-chat` | API Key | `qwen3-max` | `$DASHSCOPE_API_KEY` | `clhub key set qwen` |
 | **月之暗面 Kimi** | `kimi` | `clki` | `anthropic` | API Key | `kimi-k3` | `$MOONSHOT_API_KEY` | `clhub key set kimi` |
-| **小米 MiMo** | `mimo` | `clmi` | `openai-chat` | API Key | `mimo-v1` | `$MIMO_API_KEY` | `clhub key set mimo` |
+| **小米 MiMo** | `mimo` | `clmi` | `anthropic` | API Key / Token Plan | `mimo-v2.6-pro` | `$MIMO_API_KEY` | `clhub key set mimo` |
 | **MiniMax** | `minimax` | `clmm` | `anthropic` | API Key | `MiniMax-M3.1-Flash` | `$MINIMAX_API_KEY` | `clhub key set minimax` |
 | **Local Ollama** | `ollama` | `clol` | `anthropic` | Local API | `qwen2.5-coder:32b` | Localhost (none) | Direct |
 

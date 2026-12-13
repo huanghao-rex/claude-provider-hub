@@ -17,6 +17,8 @@ import sys
 from typing import Any, Dict, List, Optional, Tuple
 import urllib.parse
 
+from clhub_bridge.endpoints import apply_endpoint_overrides
+
 REPO_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_REGISTRY = REPO_DIR / "providers.json"
 DEFAULT_BRIDGE_PORT = 58488
@@ -38,7 +40,7 @@ def _load_providers(registry_path: Path = DEFAULT_REGISTRY) -> List[Dict[str, An
     with registry_path.open("r", encoding="utf-8") as f:
         data = json.load(f)
     providers = data.get("providers", [])
-    return providers if isinstance(providers, list) else []
+    return apply_endpoint_overrides(providers) if isinstance(providers, list) else []
 
 
 def _find_provider(target: str, registry_path: Path = DEFAULT_REGISTRY) -> Optional[Dict[str, Any]]:

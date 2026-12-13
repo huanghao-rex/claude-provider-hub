@@ -20,6 +20,8 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from clhub_bridge.endpoints import apply_endpoint_overrides
+
 DEFAULT_BRIDGE_PORT = 58488
 
 
@@ -34,7 +36,7 @@ def load_providers(providers_path: Optional[str] = None) -> List[Dict[str, Any]]
     path = providers_path or default_providers_path()
     with open(path, "r", encoding="utf-8") as f:
         doc = json.load(f)
-    return list(doc.get("providers") or [])
+    return apply_endpoint_overrides(list(doc.get("providers") or []))
 
 
 def resolve_provider_key(

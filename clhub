@@ -187,12 +187,19 @@ cmd_list() {
         ;;
     esac
   done
-  python3 - "$REGISTRY" "$json_mode" << 'EOF'
+  python3 - "$REGISTRY" "$json_mode" "$DIR" << 'EOF'
 import json, os, sys
 registry_file = sys.argv[1]
 json_mode = sys.argv[2] == "1"
+repo_dir = sys.argv[3]
+if repo_dir and repo_dir not in sys.path:
+    sys.path.insert(0, repo_dir)
+try:
+    from clhub_bridge.endpoints import apply_endpoint_overrides
+except ImportError:
+    apply_endpoint_overrides = lambda xs: xs
 with open(registry_file, "r") as f:
-    providers = json.load(f).get("providers", [])
+    providers = apply_endpoint_overrides(json.load(f).get("providers", []))
 
 items = []
 for p in providers:
@@ -231,6 +238,12 @@ for p in providers:
     else:
         status = "[MISSING KEY]"
 
+    env_key_set = bool((key_env and os.environ.get(key_env)) or (alt_env and os.environ.get(alt_env)))
+    file_key_exists = bool(
+        (os.path.exists(key_file) and os.path.getsize(key_file) > 0)
+        or (os.path.exists(old_key_file) and os.path.getsize(old_key_file) > 0)
+    )
+
     items.append({
         "id": pid,
         "name": p.get("name", ""),
@@ -243,6 +256,10 @@ for p in providers:
         "alt_env": alt_env,
         "key_configured": key_configured,
         "key_source": key_source,
+        "env_key_set": env_key_set,
+        "file_key_exists": file_key_exists,
+        "endpoint_preset": p.get("endpoint_preset"),
+        "endpoint_overridden": bool(p.get("endpoint_overridden", False)),
         "status_label": status,
     })
 
@@ -271,6 +288,7 @@ print("  clhub alert [status|set|test|history|clear]   # Proactive macOS & webho
 print("  clhub ping [provider|--all] [--json]          # Zero-token provider reachability & latency probe")
 print("  clhub export <provider> [--target multica|orca|codex|opencode|aider|openai|env|json] # Zero-mod config")
 print("  clhub key set <provider>                      # Configure API key for provider")
+print("  clhub endpoint <list|show|preset|set|clear>   # Switch CN/Global or Coding/Token Plan endpoints")
 print("  clhub check <provider> [--dry-run] [--json]   # Probe or inspect provider configuration")
 print("  clhub sync-models [provider|all]              # Sync live model lists into local cache")
 print("  clhub compat [--json] [--refresh]             # Check clhub & Claude CLI compatibility")
@@ -341,7 +359,7 @@ cmd_check() {
       echo "Checking provider '$p_id'..."
     fi
   fi
-  python3 - "$REGISTRY" "$p_id" "$json_mode" "$dry_run" "$BRIDGE_PORT" << 'EOF'
+  python3 - "$REGISTRY" "$p_id" "$json_mode" "$dry_run" "$BRIDGE_PORT" "$DIR" << 'EOF'
 import json, os, sys, urllib.request
 
 registry_file = sys.argv[1]
@@ -349,9 +367,16 @@ p_id = sys.argv[2]
 json_mode = sys.argv[3] == "1"
 dry_run = sys.argv[4] == "1"
 bridge_port = sys.argv[5]
+repo_dir = sys.argv[6]
+if repo_dir and repo_dir not in sys.path:
+    sys.path.insert(0, repo_dir)
+try:
+    from clhub_bridge.endpoints import apply_endpoint_overrides
+except ImportError:
+    apply_endpoint_overrides = lambda xs: xs
 
 with open(registry_file, "r") as f:
-    providers = json.load(f).get("providers", [])
+    providers = apply_endpoint_overrides(json.load(f).get("providers", []))
 
 p = next((x for x in providers if x["id"] == p_id or x.get("alias") == p_id), None)
 if not p:
@@ -376,7 +401,13 @@ try:
         saved_model = sdoc["model"].strip()
 except Exception:
     pass
-effective_model = os.environ.get("CLHUB_MODEL") or os.environ.get("CLAGY_MODEL") or saved_model or default_model
+effective_model = (
+    os.environ.get("CLHUB_MODEL")
+    or os.environ.get("CLAGY_MODEL")
+    or p.get("endpoint_default_model")
+    or saved_model
+    or default_model
+)
 
 # Find key
 key = None
@@ -386,8 +417,15 @@ alt_env = p.get("alt_env", "")
 key_file = os.path.expanduser(f"~/.config/clhub/keys/{pid}")
 old_key_file = os.path.expanduser(f"~/.config/clagy/keys/{pid}")
 
+prefer_saved = os.environ.get("CLHUB_PREFER_SAVED_KEY") == "1"
 if auth in ("subscription", "local"):
     key_source = auth
+elif prefer_saved and os.path.exists(key_file) and os.path.getsize(key_file) > 0:
+    key = open(key_file).read().strip()
+    key_source = f"file:{key_file}"
+elif prefer_saved and os.path.exists(old_key_file) and os.path.getsize(old_key_file) > 0:
+    key = open(old_key_file).read().strip()
+    key_source = f"file:{old_key_file}"
 elif key_env and os.environ.get(key_env):
     key = os.environ.get(key_env)
     key_source = f"env:{key_env}"
@@ -440,6 +478,8 @@ if dry_run:
         "key_configured": key_configured,
         "key_source": key_source,
         "key_preview": mask_secret(key) if key else None,
+        "endpoint_preset": p.get("endpoint_preset"),
+        "endpoint_overridden": bool(p.get("endpoint_overridden", False)),
     }
     if json_mode:
         print(json.dumps(result, indent=2, ensure_ascii=False))
@@ -784,6 +824,10 @@ validate_account_id(sys.argv[1])
           shift
           PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m clhub_bridge.orchestrator "$@"
           exit $? ;;
+        endpoint)
+          shift
+          PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m clhub_bridge.endpoints "$@"
+          exit $? ;;
         doctor) shift; python3 "$DIR/doctor.py" "$@"; exit $? ;;
         run) shift; TARGET_PROVIDER="${1:-agy}"; shift ;;
         agy|codex|deepseek|grok|zai|qwen|kimi|mimo|minimax|ollama|gemini)
@@ -799,16 +843,23 @@ validate_account_id(sys.argv[1])
 esac
 
 # Load provider metadata safely via python helper with positional args (no code interpolation)
-PROVIDER_JSON=$(python3 - "$REGISTRY" "$TARGET_PROVIDER" << 'EOF'
+PROVIDER_JSON=$(python3 - "$REGISTRY" "$TARGET_PROVIDER" "$DIR" << 'EOF'
 import sys, json
 reg_file = sys.argv[1]
 target = sys.argv[2]
+repo_dir = sys.argv[3]
+if repo_dir and repo_dir not in sys.path:
+    sys.path.insert(0, repo_dir)
+try:
+    from clhub_bridge.endpoints import apply_endpoint_override
+except ImportError:
+    apply_endpoint_override = lambda x: x
 try:
     with open(reg_file, 'r') as f:
         providers = json.load(f).get('providers', [])
     p = next((x for x in providers if x.get('id') == target or x.get('alias') == target), None)
     if p:
-        print(json.dumps(p))
+        print(json.dumps(apply_endpoint_override(p)))
 except Exception:
     pass
 EOF
@@ -825,6 +876,7 @@ PROTOCOL=$(printf '%s' "$PROVIDER_JSON" | python3 -c "import sys, json; print(js
 AUTH_TYPE=$(printf '%s' "$PROVIDER_JSON" | python3 -c "import sys, json; print(json.load(sys.stdin).get('auth', ''))")
 BASE_URL=$(printf '%s' "$PROVIDER_JSON" | python3 -c "import sys, json; print(json.load(sys.stdin).get('base_url', ''))")
 DEFAULT_MODEL=$(printf '%s' "$PROVIDER_JSON" | python3 -c "import sys, json; print(json.load(sys.stdin).get('default_model', ''))")
+ENDPOINT_DEFAULT_MODEL=$(printf '%s' "$PROVIDER_JSON" | python3 -c "import sys, json; print(json.load(sys.stdin).get('endpoint_default_model', ''))")
 KEY_ENV=$(printf '%s' "$PROVIDER_JSON" | python3 -c "import sys, json; print(json.load(sys.stdin).get('key_env', ''))")
 ALT_ENV=$(printf '%s' "$PROVIDER_JSON" | python3 -c "import sys, json; print(json.load(sys.stdin).get('alt_env', ''))")
 CONTEXT=$(printf '%s' "$PROVIDER_JSON" | python3 -c "import sys, json; print(json.load(sys.stdin).get('context', 1000000))")
@@ -884,14 +936,26 @@ fi
 # Find API key if required
 API_KEY=""
 if [ "$AUTH_TYPE" = "api" ]; then
-  if [ -n "$KEY_ENV" ] && [ -n "${!KEY_ENV:-}" ]; then
-    API_KEY="${!KEY_ENV}"
-  elif [ -n "$ALT_ENV" ] && [ -n "${!ALT_ENV:-}" ]; then
-    API_KEY="${!ALT_ENV}"
-  elif [ -f "$KEYS_DIR/$ID" ]; then
-    API_KEY=$(cat "$KEYS_DIR/$ID" | tr -d '\r\n')
-  elif [ -f "$HOME/.config/clagy/keys/$ID" ]; then
-    API_KEY=$(cat "$HOME/.config/clagy/keys/$ID" | tr -d '\r\n')
+  if [ "${CLHUB_PREFER_SAVED_KEY:-0}" = "1" ]; then
+    if [ -f "$KEYS_DIR/$ID" ] && [ -s "$KEYS_DIR/$ID" ]; then
+      API_KEY=$(cat "$KEYS_DIR/$ID" | tr -d '\r\n')
+    elif [ -f "$HOME/.config/clagy/keys/$ID" ] && [ -s "$HOME/.config/clagy/keys/$ID" ]; then
+      API_KEY=$(cat "$HOME/.config/clagy/keys/$ID" | tr -d '\r\n')
+    elif [ -n "$KEY_ENV" ] && [ -n "${!KEY_ENV:-}" ]; then
+      API_KEY="${!KEY_ENV}"
+    elif [ -n "$ALT_ENV" ] && [ -n "${!ALT_ENV:-}" ]; then
+      API_KEY="${!ALT_ENV}"
+    fi
+  else
+    if [ -n "$KEY_ENV" ] && [ -n "${!KEY_ENV:-}" ]; then
+      API_KEY="${!KEY_ENV}"
+    elif [ -n "$ALT_ENV" ] && [ -n "${!ALT_ENV:-}" ]; then
+      API_KEY="${!ALT_ENV}"
+    elif [ -f "$KEYS_DIR/$ID" ]; then
+      API_KEY=$(cat "$KEYS_DIR/$ID" | tr -d '\r\n')
+    elif [ -f "$HOME/.config/clagy/keys/$ID" ]; then
+      API_KEY=$(cat "$HOME/.config/clagy/keys/$ID" | tr -d '\r\n')
+    fi
   fi
   if [ -z "$API_KEY" ]; then
     echo "clhub error: missing API key for '$NAME'." >&2
@@ -1014,7 +1078,7 @@ if [ "${CLHUB_DISABLE_UPDATE_CHECK:-0}" != "1" ] && [ -f "$DIR/upgrade.py" ]; th
   python3 "$DIR/upgrade.py" check-notice || true
 fi
 
-EXPLICIT_MODEL="${CLHUB_MODEL:-${CLAGY_MODEL:-}}"
+EXPLICIT_MODEL="${CLHUB_MODEL:-${CLAGY_MODEL:-$ENDPOINT_DEFAULT_MODEL}}"
 
 # Route by provider / protocol
 if [ "$ID" = "codex" ] && [ "$AUTH_TYPE" = "subscription" ]; then

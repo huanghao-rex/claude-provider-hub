@@ -40,6 +40,7 @@ RELEASE_FILES: tuple[str, ...] = (
     "clhub_bridge/budget.py",
     "clhub_bridge/clhub-icon.png",
     "clhub_bridge/dashboard.py",
+    "clhub_bridge/endpoints.py",
     "clhub_bridge/ingress.py",
     "clhub_bridge/ledger.py",
     "clhub_bridge/ops.py",

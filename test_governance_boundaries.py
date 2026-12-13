@@ -38,6 +38,7 @@ class TestGovernanceBoundaries(unittest.TestCase):
             "clhub_bridge/alerts.py",
             "clhub_bridge/breaker.py",
             "clhub_bridge/dashboard.py",
+            "clhub_bridge/endpoints.py",
             "clhub_bridge/ops.py",
             "clhub_bridge/ping.py",
             "clhub_bridge/pricing.py",
