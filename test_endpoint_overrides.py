@@ -74,6 +74,22 @@ class TestEndpointOverrides(unittest.TestCase):
             self.assertEqual(merged_qwen["endpoint_default_model"], "qwen3.7-plus")
             self.assertIn("qwen3.7-plus", merged_qwen["models"])
 
+            # 2b. Kimi Code subscription preset switches to api.kimi.com/coding + kimi-for-coding
+            endpoints.apply_preset("kimi", "coding", endpoints_dir=tmp)
+            base_kimi = {
+                "id": "kimi",
+                "protocol": "anthropic",
+                "base_url": "https://api.moonshot.cn/anthropic",
+                "default_model": "kimi-k3",
+                "models": ["kimi-k3"],
+            }
+            merged_kimi = endpoints.apply_endpoint_override(base_kimi, endpoints_dir=tmp)
+            self.assertEqual(merged_kimi["protocol"], "anthropic")
+            self.assertEqual(merged_kimi["base_url"], "https://api.kimi.com/coding")
+            self.assertEqual(merged_kimi["default_model"], "kimi-for-coding")
+            self.assertEqual(merged_kimi["endpoint_default_model"], "kimi-for-coding")
+            self.assertIn("kimi-for-coding", merged_kimi["models"])
+
             # 3. Clear restores defaults
             self.assertTrue(endpoints.clear_endpoint_override("zai", endpoints_dir=tmp))
             self.assertFalse(endpoints.clear_endpoint_override("zai", endpoints_dir=tmp))

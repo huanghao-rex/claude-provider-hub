@@ -46,6 +46,12 @@ PROVIDER_PRESETS: Dict[str, Dict[str, Dict[str, str]]] = {
             "base_url": "https://api.moonshot.cn/anthropic",
             "protocol": "anthropic",
         },
+        "coding": {
+            "label": "Kimi Code 会员订阅 (api.kimi.com/coding)",
+            "base_url": "https://api.kimi.com/coding",
+            "protocol": "anthropic",
+            "default_model": "kimi-for-coding",
+        },
         "global": {
             "label": "国际站 (api.moonshot.ai)",
             "base_url": "https://api.moonshot.ai/anthropic",

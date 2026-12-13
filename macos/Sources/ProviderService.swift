@@ -307,14 +307,14 @@ enum ClhubService {
         "kimi": ProviderCatalogMeta(
             displayName: "月之暗面 Kimi",
             tagline: "长文档与志愿资料",
-            accessModeLabel: "开发者 API",
-            antiMistakeHint: "需使用开放平台按量 API Key（国内站与国际站密钥不互通）；网页 Kimi 会员不能直连。",
+            accessModeLabel: "包月 / API",
+            antiMistakeHint: "支持 Kimi Code 会员订阅（sk-kimi- 开头，粘贴自动切订阅节点）与开放平台按量 API（国内/国际站不互通）。",
             needsLightBackdrop: false,
             defaultPresetId: "cn",
             presets: [
                 EndpointPreset(
                     id: "cn",
-                    shortLabel: "中国大陆站",
+                    shortLabel: "开放平台国内",
                     baseUrl: "https://api.moonshot.cn/anthropic",
                     protocolType: "anthropic",
                     defaultModel: nil,
@@ -322,6 +322,17 @@ enum ClhubService {
                     billingURL: "https://platform.moonshot.cn/console/pay",
                     networkTag: .cnDirect,
                     keyPrefixHint: "sk-..."
+                ),
+                EndpointPreset(
+                    id: "coding",
+                    shortLabel: "Kimi Code 订阅",
+                    baseUrl: "https://api.kimi.com/coding",
+                    protocolType: "anthropic",
+                    defaultModel: "kimi-for-coding",
+                    portalURL: "https://www.kimi.com/code/console",
+                    billingURL: "https://www.kimi.com/code/console",
+                    networkTag: .cnDirect,
+                    keyPrefixHint: "sk-kimi-..."
                 ),
                 EndpointPreset(
                     id: "global",
@@ -933,6 +944,16 @@ enum ClhubService {
         var autoSwitch: String? = nil
         var infoNote: String? = nil
         var warningNote: String? = nil
+
+        // Auto-route Kimi Code subscription (`sk-kimi-`) vs standard Moonshot platform (`sk-`)
+        if providerId == "kimi" {
+            if text.hasPrefix("sk-kimi-") && currentPresetId != "coding" {
+                autoSwitch = "coding"
+                infoNote = "检测到 sk-kimi- 前缀，已自动切换至「Kimi Code 订阅」节点"
+            } else if text.hasPrefix("sk-") && !text.hasPrefix("sk-kimi-") && currentPresetId == "coding" {
+                warningNote = "普通 sk- 密钥通常是开放平台按量 API，如验证 401 请切回「开放平台国内」"
+            }
+        }
 
         // Auto-route Qwen Coding Plan (`sk-sp-`) vs Pay-As-You-Go (`sk-`)
         if providerId == "qwen" {
