@@ -2655,6 +2655,11 @@ class ClagyHandler(BaseHTTPRequestHandler):
         if hdr:
             self.send_header("x-clhub-budget-warning", hdr)
 
+    def _is_client_disconnected(self):
+        # In-memory test handlers omit `connection` or set it to None; treat only a real closed socket as disconnected.
+        conn = getattr(self, "connection", None)
+        return False if conn is None else is_client_disconnected(conn)
+
     def _log_usage_summary(self, scenario, provider_id, model, in_tok, cache_read, cache_create, out_tok):
         denom = max(0, int(in_tok or 0)) + max(0, int(cache_read or 0)) + max(0, int(cache_create or 0))
         hit_pct = (cache_read / denom * 100.0) if denom > 0 else 0.0
@@ -2749,7 +2754,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 provider_id=pid,
                 policy=retry_policy,
                 stats=UPSTREAM_RETRY_STATS,
-                is_cancelled=lambda: is_client_disconnected(self.connection),
+                is_cancelled=self._is_client_disconnected,
                 log_fn=self.log_message,
             )
         except BrokenPipeError:
@@ -3006,7 +3011,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 provider_id=pid,
                 policy=retry_policy,
                 stats=UPSTREAM_RETRY_STATS,
-                is_cancelled=lambda: is_client_disconnected(self.connection),
+                is_cancelled=self._is_client_disconnected,
                 log_fn=self.log_message,
             )
         except BrokenPipeError:
@@ -3053,7 +3058,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 tap = AnthropicSSEUsageTap()
                 try:
                     for raw_line in upstream_resp:
-                        if is_client_disconnected(self.connection):
+                        if self._is_client_disconnected():
                             raise BrokenPipeError("Client disconnected")
                         self.send_chunk(raw_line)
                         tap.feed(raw_line)
