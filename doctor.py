@@ -544,6 +544,8 @@ def inspect_providers(
 
 def inspect_maintenance(
     *,
+    repo_dir: Path = REPO_DIR,
+    website_dir: Path | None | object = upgrade._UNSET,
     home_dir: Path | None = None,
     snapshot_dir: Path | None = None,
     auto_update_state_file: Path | None = None,
@@ -567,10 +569,22 @@ def inspect_maintenance(
     au_state = upgrade.read_auto_update_state(auto_update_state_file)
     plist_path = launch_agent_plist or upgrade.get_launch_agent_plist_path()
     failed_versions = sorted((au_state.get("failed_versions") or {}).keys())
+    drift: dict | None = None
+    if au_state.get("last_outcome") in ("upgraded", "up_to_date") and au_state.get("installed_version"):
+        drift = upgrade.detect_release_sync_drift(
+            au_state.get("installed_version"),
+            repo_dir=repo_dir,
+            website_dir=website_dir,
+        )
 
     issues: list[str] = []
     if failed_versions:
         issues.append(f"Auto-update previously rolled back Claude CLI version(s): {', '.join(failed_versions)}")
+    if drift:
+        issues.append(
+            f"Release sync drift: verified Claude CLI {drift['verified_version']} is ahead of "
+            f"{', '.join(drift['stale_targets'])}"
+        )
 
     return {
         "status": "warn" if issues else "ok",
@@ -582,6 +596,7 @@ def inspect_maintenance(
             "last_outcome": au_state.get("last_outcome"),
             "latest_npm_version": au_state.get("latest_npm_version"),
             "failed_versions": failed_versions,
+            "release_sync_drift": drift,
         },
         "issues": issues,
     }
@@ -594,6 +609,7 @@ def collect_doctor_report(
     port: int = DEFAULT_BRIDGE_PORT,
     check_bridge: bool = True,
     repo_dir: Path = REPO_DIR,
+    website_dir: Path | None | object = upgrade._UNSET,
     home_dir: Path | None = None,
     snapshot_dir: Path | None = None,
     auto_update_state_file: Path | None = None,
@@ -639,6 +655,8 @@ def collect_doctor_report(
     )
     providers = inspect_providers(repo_dir=repo_dir, home_dir=home_dir)
     maintenance = inspect_maintenance(
+        repo_dir=repo_dir,
+        website_dir=website_dir,
         home_dir=home_dir,
         snapshot_dir=snapshot_dir,
         auto_update_state_file=auto_update_state_file,
@@ -702,6 +720,12 @@ def collect_doctor_report(
         recommendations.append(warn)
     if maintenance["snapshot_count"] == 0:
         recommendations.append("Create a baseline config snapshot: clhub snapshot create --label baseline")
+    drift = (maintenance.get("auto_update") or {}).get("release_sync_drift")
+    if drift:
+        recommendations.append(
+            f"Sync compatibility.json & huanghao.ink release page to verified Claude CLI {drift['verified_version']}: "
+            "clhub auto-update sync-release"
+        )
 
     return {
         "schema_version": 1,

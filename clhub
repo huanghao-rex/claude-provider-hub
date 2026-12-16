@@ -295,7 +295,7 @@ print("  clhub compat [--json] [--refresh]             # Check clhub & Claude CL
 print("  clhub upgrade [--dry-run] [--claude-only]     # Upgrade clhub & verified Claude CLI")
 print("  clhub rollback <version>                      # Roll back Claude CLI to a prior version")
 print("  clhub snapshot <create|list|show|restore>     # Snapshot & roll back isolated configs")
-print("  clhub auto-update <install|status|run|uninstall> # Daily Claude CLI auto-update with rollback")
+print("  clhub auto-update <install|status|run|sync-release|uninstall> # Daily Claude CLI auto-update with rollback")
 print("  clhub version                                 # Show clhub & Claude CLI versions\n")
 EOF
 }

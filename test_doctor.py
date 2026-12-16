@@ -338,6 +338,79 @@ class TestDoctorDiagnostics(unittest.TestCase):
             self.assertTrue(any("chmod 600" in r and "budgets.json" in r for r in rep_warn["recommendations"]))
             self.assertTrue(any("clhub budget status" in r for r in rep_warn["recommendations"]))
 
+    def test_doctor_warns_on_release_sync_drift_and_clears_after_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            home = tmp_path / "home"
+            snap_dir = tmp_path / "snaps"
+            repo_dir = tmp_path / "repo"
+            website_dir = tmp_path / "website"
+            state_file = tmp_path / "au.json"
+            plist = tmp_path / "com.clhub.auto-update.plist"
+            self._setup_fake_home(home, link_ok=True, loose_key=False, loose_token=False)
+            repo_dir.mkdir(parents=True)
+            (repo_dir / "VERSION").write_text((ROOT / "VERSION").read_text(encoding="utf-8"), encoding="utf-8")
+            (repo_dir / "providers.json").write_text((ROOT / "providers.json").read_text(encoding="utf-8"), encoding="utf-8")
+            manifest = upgrade.load_local_manifest(ROOT)
+            manifest["claude_cli"]["recommended"] = "2.1.347"
+            (repo_dir / "compatibility.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+            (website_dir / "public" / "downloads" / "clhub").mkdir(parents=True)
+            (website_dir / "public" / "downloads" / "clhub" / "compatibility.json").write_text(
+                json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+            )
+            (website_dir / "components").mkdir(parents=True)
+            (website_dir / "components" / "ClhubDetailView.tsx").write_text(
+                "已验证兼容 Claude Code CLI 2.1.347。\n", encoding="utf-8"
+            )
+            config_snapshot.create_snapshot(label="baseline", repo_dir=repo_dir, home_dir=home, snapshot_dir=snap_dir)
+            upgrade.write_auto_update_state(
+                {
+                    "schema_version": 1,
+                    "last_checked_at": "2026-12-16T04:15:06-08:00",
+                    "last_outcome": "upgraded",
+                    "installed_version": "2.1.348",
+                    "latest_npm_version": "2.1.348",
+                    "failed_versions": {},
+                    "history": [],
+                },
+                state_file,
+            )
+            fp = doctor.compute_bridge_fingerprint(repo_dir)
+            with mock.patch.object(upgrade, "detect_claude_cli", return_value=self._ok_claude("2.1.348")), mock.patch.object(
+                doctor, "_fetch_bridge_health", return_value={"status": "ok", "fingerprint": fp, "active_requests": 0}
+            ):
+                rep_drift = doctor.collect_doctor_report(
+                    offline=True,
+                    repo_dir=repo_dir,
+                    website_dir=website_dir,
+                    home_dir=home,
+                    snapshot_dir=snap_dir,
+                    auto_update_state_file=state_file,
+                    launch_agent_plist=plist,
+                )
+            self.assertEqual(rep_drift["sections"]["maintenance"]["status"], "warn")
+            self.assertTrue(
+                any("Release sync drift" in msg for msg in rep_drift["sections"]["maintenance"]["issues"])
+            )
+            self.assertTrue(any("sync-release" in r for r in rep_drift["recommendations"]))
+
+            upgrade.sync_release_metadata("2.1.348", repo_dir=repo_dir, website_dir=website_dir, updated_at="2026-12-16")
+            with mock.patch.object(upgrade, "detect_claude_cli", return_value=self._ok_claude("2.1.348")), mock.patch.object(
+                doctor, "_fetch_bridge_health", return_value={"status": "ok", "fingerprint": fp, "active_requests": 0}
+            ):
+                rep_clean = doctor.collect_doctor_report(
+                    offline=True,
+                    repo_dir=repo_dir,
+                    website_dir=website_dir,
+                    home_dir=home,
+                    snapshot_dir=snap_dir,
+                    auto_update_state_file=state_file,
+                    launch_agent_plist=plist,
+                )
+            self.assertEqual(rep_clean["sections"]["maintenance"]["status"], "ok")
+            self.assertEqual(rep_clean["sections"]["compatibility"]["status"], "ok")
+            self.assertIsNone(rep_clean["sections"]["maintenance"]["auto_update"]["release_sync_drift"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1916,6 +1916,144 @@ def run_core_regression_tests(
     return False, checks
 
 
+_UNSET = object()
+CLI_COMPAT_TEXT_RE = re.compile(r"(Claude Code CLI )(\d+\.\d+\.\d+)")
+
+
+def _resolve_website_dir(repo_dir: Path = REPO_DIR, website_dir: Path | None | object = _UNSET) -> Path | None:
+    if website_dir is not _UNSET:
+        return website_dir  # type: ignore[return-value]
+    env_dir = os.environ.get("CLHUB_WEBSITE_DIR", "").strip()
+    if env_dir:
+        candidate = Path(env_dir).expanduser()
+        return candidate if candidate.is_dir() else None
+    sibling = repo_dir.parent / "codex-workspace" / "website"
+    return sibling if sibling.is_dir() else None
+
+
+def _atomic_write_text(path: Path, text: str, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        os.chmod(tmp_name, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            if text and not text.endswith("\n"):
+                f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+
+
+def detect_release_sync_drift(
+    verified_version: str | None,
+    *,
+    repo_dir: Path = REPO_DIR,
+    website_dir: Path | None | object = _UNSET,
+) -> dict | None:
+    """Return release-sync drift info if verified_version is ahead of manifests or huanghao.ink page."""
+    norm = normalize_semver(verified_version or "")
+    if not norm:
+        return None
+
+    stale_targets: list[str] = []
+    manifest_rec: str | None = None
+    web_rec: str | None = None
+
+    local_manifest = repo_dir / "compatibility.json"
+    if local_manifest.is_file():
+        try:
+            data = json.loads(local_manifest.read_text(encoding="utf-8"))
+            manifest_rec = normalize_semver(str((data.get("claude_cli") or {}).get("recommended", "")))
+            if manifest_rec and compare_semver(norm, manifest_rec) > 0:
+                stale_targets.append("compatibility.json")
+        except Exception:
+            pass
+
+    wdir = _resolve_website_dir(repo_dir, website_dir)
+    if wdir is not None:
+        web_manifest = wdir / "public" / "downloads" / "clhub" / "compatibility.json"
+        if web_manifest.is_file():
+            try:
+                wdata = json.loads(web_manifest.read_text(encoding="utf-8"))
+                web_rec = normalize_semver(str((wdata.get("claude_cli") or {}).get("recommended", "")))
+                if web_rec and compare_semver(norm, web_rec) > 0:
+                    stale_targets.append("website/compatibility.json")
+            except Exception:
+                pass
+        detail_view = wdir / "components" / "ClhubDetailView.tsx"
+        if detail_view.is_file():
+            try:
+                txt = detail_view.read_text(encoding="utf-8")
+                versions = [m.group(2) for m in CLI_COMPAT_TEXT_RE.finditer(txt)]
+                if any(compare_semver(norm, v) > 0 for v in versions):
+                    stale_targets.append("huanghao.ink/tools/clhub/")
+            except Exception:
+                pass
+
+    if not stale_targets:
+        return None
+    return {
+        "verified_version": norm,
+        "manifest_recommended": manifest_rec,
+        "website_recommended": web_rec,
+        "stale_targets": stale_targets,
+    }
+
+
+def sync_release_metadata(
+    target_version: str,
+    *,
+    repo_dir: Path = REPO_DIR,
+    website_dir: Path | None | object = _UNSET,
+    updated_at: str | None = None,
+    dry_run: bool = False,
+) -> dict:
+    """Update compatibility.json and local website release-page files to target_version (no git push/deploy)."""
+    norm = normalize_semver(target_version)
+    if not norm:
+        raise ValueError(f"Invalid Claude CLI version: {target_version!r}")
+    today_str = updated_at or datetime.now().astimezone().strftime("%Y-%m-%d")
+    updated_files: list[str] = []
+
+    manifest_paths = [repo_dir / "compatibility.json"]
+    wdir = _resolve_website_dir(repo_dir, website_dir)
+    if wdir is not None:
+        manifest_paths.append(wdir / "public" / "downloads" / "clhub" / "compatibility.json")
+
+    for mpath in manifest_paths:
+        if not mpath.is_file():
+            continue
+        data = json.loads(mpath.read_text(encoding="utf-8"))
+        cc = data.setdefault("claude_cli", {})
+        if cc.get("recommended") != norm or data.get("updated_at") != today_str:
+            data["updated_at"] = today_str
+            cc["recommended"] = norm
+            if not dry_run:
+                _atomic_write_text(mpath, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+            updated_files.append(str(mpath))
+
+    if wdir is not None:
+        detail_view = wdir / "components" / "ClhubDetailView.tsx"
+        if detail_view.is_file():
+            txt = detail_view.read_text(encoding="utf-8")
+            new_txt, count = CLI_COMPAT_TEXT_RE.subn(lambda m: f"{m.group(1)}{norm}", txt)
+            if count > 0 and new_txt != txt:
+                if not dry_run:
+                    _atomic_write_text(detail_view, new_txt)
+                updated_files.append(str(detail_view))
+
+    return {
+        "target_version": norm,
+        "updated_at": today_str,
+        "updated_files": updated_files,
+        "dry_run": dry_run,
+    }
+
+
 def _record_auto_update_event(state: dict, event: dict) -> None:
     history = list(state.get("history", []))
     history.append(event)
@@ -1935,6 +2073,7 @@ def run_auto_update(
     notify: bool = True,
     skip_tests: bool = False,
     repo_dir: Path = REPO_DIR,
+    website_dir: Path | None | object = _UNSET,
     state_file: Path | None = None,
     lock_file: Path | None = None,
 ) -> tuple[int, dict]:
@@ -2016,13 +2155,21 @@ def run_auto_update(
             return 0, event
 
         if previous_version and compare_semver(previous_version, latest_version) >= 0 and not force:
+            drift = detect_release_sync_drift(previous_version, repo_dir=repo_dir, website_dir=website_dir)
             event = {
                 "at": ts,
                 "outcome": "up_to_date",
                 "installed_version": previous_version,
                 "latest_npm_version": latest_version,
             }
+            if drift:
+                event["release_sync_drift"] = drift["stale_targets"]
             print(f"[{ts}] clhub auto-update: up to date (installed {previous_version}, npm latest {latest_version}).")
+            if drift:
+                print(
+                    f"[{ts}] clhub auto-update: release sync drift — verified {previous_version} is ahead of "
+                    f"{', '.join(drift['stale_targets'])}. Run 'clhub auto-update sync-release' when ready."
+                )
             if not dry_run:
                 _record_auto_update_event(state, event)
                 write_auto_update_state(state, state_file)
@@ -2112,6 +2259,7 @@ def run_auto_update(
 
         if ok_verify:
             state.get("failed_versions", {}).pop(latest_version, None)
+            drift = detect_release_sync_drift(latest_version, repo_dir=repo_dir, website_dir=website_dir)
             event = {
                 "at": ts,
                 "outcome": "upgraded",
@@ -2119,14 +2267,22 @@ def run_auto_update(
                 "installed_version": latest_version,
                 "latest_npm_version": latest_version,
             }
+            if drift:
+                event["release_sync_drift"] = drift["stale_targets"]
             _record_auto_update_event(state, event)
             write_auto_update_state(state, state_file)
             print(f"[{ts}] clhub auto-update: upgraded {previous_version or 'none'} -> {latest_version} (all checks passed).")
-            if notify:
-                _send_macos_notification(
-                    "clhub 自动更新完成",
-                    f"Claude CLI 已更新 {previous_version or '无'} -> {latest_version}（核心回归自检通过）",
+            if drift:
+                stale_list = ", ".join(drift["stale_targets"])
+                print(
+                    f"[{ts}] clhub auto-update: release sync drift — verified {latest_version} is ahead of "
+                    f"{stale_list}. Run 'clhub auto-update sync-release' when ready."
                 )
+            if notify:
+                msg = f"Claude CLI 已更新 {previous_version or '无'} -> {latest_version}（核心回归自检通过）"
+                if drift:
+                    msg += f"；待同步发布页：{', '.join(drift['stale_targets'])}"
+                _send_macos_notification("clhub 自动更新完成", msg)
             return 0, event
 
         fail_detail = "\n".join(checks)[-1200:]
@@ -2369,6 +2525,12 @@ def cmd_auto_update_status(args: argparse.Namespace) -> int:
     loaded = _is_launchd_loaded()
     state = read_auto_update_state()
     claude_info = detect_claude_cli(fast=True)
+    verified_ver = (
+        state.get("installed_version")
+        if state.get("last_outcome") in ("upgraded", "up_to_date") and state.get("installed_version")
+        else None
+    )
+    drift = detect_release_sync_drift(verified_ver) if verified_ver else None
     payload = {
         "label": AUTO_UPDATE_LABEL,
         "plist_path": str(plist_path),
@@ -2382,6 +2544,7 @@ def cmd_auto_update_status(args: argparse.Namespace) -> int:
         "last_outcome": state.get("last_outcome"),
         "latest_npm_version": state.get("latest_npm_version"),
         "failed_versions": sorted(state.get("failed_versions", {}).keys()),
+        "release_sync_drift": drift,
     }
     if args.json:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
@@ -2395,7 +2558,44 @@ def cmd_auto_update_status(args: argparse.Namespace) -> int:
     print(f"Last outcome    : {payload['last_outcome'] or 'none'} (npm latest: {payload['latest_npm_version'] or 'unknown'})")
     if payload["failed_versions"]:
         print(f"Skipped failed  : {', '.join(payload['failed_versions'])}")
+    if drift:
+        print(
+            f"Release sync    : DRIFT (verified {drift['verified_version']} ahead of "
+            f"{', '.join(drift['stale_targets'])}; run 'clhub auto-update sync-release')"
+        )
+    elif verified_ver:
+        print(f"Release sync    : in sync ({verified_ver})")
     print(f"Log file        : {payload['log_file']}")
+    return 0
+
+
+def cmd_auto_update_sync_release(args: argparse.Namespace) -> int:
+    target_ver = args.version
+    if not target_ver:
+        state = read_auto_update_state()
+        if state.get("last_outcome") in ("upgraded", "up_to_date") and state.get("installed_version"):
+            target_ver = state["installed_version"]
+        else:
+            target_ver = detect_claude_cli(fast=True).get("version")
+    if not target_ver:
+        print("clhub auto-update sync-release: unable to determine verified Claude CLI version; pass --version.", file=sys.stderr)
+        return 2
+    try:
+        result = sync_release_metadata(target_ver, dry_run=args.dry_run)
+    except ValueError as err:
+        print(f"clhub auto-update sync-release: {err}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0
+    if not result["updated_files"]:
+        print(f"Already in sync for Claude CLI {result['target_version']}.")
+        return 0
+    prefix = "[dry-run] Would update" if args.dry_run else "Updated"
+    for fpath in result["updated_files"]:
+        print(f"{prefix}: {fpath}")
+    if not args.dry_run:
+        print("Local files updated only (review diffs, run website check, and commit/push when ready).")
     return 0
 
 
@@ -2478,6 +2678,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto_status = auto_sub.add_parser("status", help="Show LaunchAgent schedule and last auto-update result")
     p_auto_status.add_argument("--json", action="store_true", help="Output machine-readable JSON")
     p_auto_status.set_defaults(func=cmd_auto_update_status)
+
+    p_auto_sync = auto_sub.add_parser("sync-release", help="Sync compatibility.json and local website release page to verified Claude CLI")
+    p_auto_sync.add_argument("--version", help="Verified Claude CLI version (defaults to last auto-updated version)")
+    p_auto_sync.add_argument("--dry-run", action="store_true", help="Show planned file updates without writing")
+    p_auto_sync.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    p_auto_sync.set_defaults(func=cmd_auto_update_sync_release)
 
     return parser
 

@@ -616,6 +616,90 @@ class TestAutoUpdate(unittest.TestCase):
         with self.assertRaises(ValueError):
             upgrade.build_launchd_plist(hour=4, minute=15, registry="http://evil.example.com")
 
+    def test_release_sync_drift_detection_and_sync_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo_dir = tmp_path / "clhub"
+            website_dir = tmp_path / "website"
+            (repo_dir).mkdir(parents=True)
+            (website_dir / "public" / "downloads" / "clhub").mkdir(parents=True)
+            (website_dir / "components").mkdir(parents=True)
+
+            manifest = _sample_manifest(claude_cli={"recommended": "2.1.347"})
+            (repo_dir / "compatibility.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+            (website_dir / "public" / "downloads" / "clhub" / "compatibility.json").write_text(
+                json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+            )
+            tsx = website_dir / "components" / "ClhubDetailView.tsx"
+            tsx.write_text(
+                'const zh = "已验证兼容 Claude Code CLI 2.1.347。";\n'
+                'const en = "verified on Claude Code CLI 2.1.347.";\n',
+                encoding="utf-8",
+            )
+
+            drift = upgrade.detect_release_sync_drift("2.1.348", repo_dir=repo_dir, website_dir=website_dir)
+            self.assertIsNotNone(drift)
+            assert drift is not None
+            self.assertEqual(
+                drift["stale_targets"],
+                ["compatibility.json", "website/compatibility.json", "huanghao.ink/tools/clhub/"],
+            )
+
+            dry = upgrade.sync_release_metadata(
+                "2.1.348", repo_dir=repo_dir, website_dir=website_dir, updated_at="2026-12-16", dry_run=True
+            )
+            self.assertEqual(len(dry["updated_files"]), 3)
+            self.assertIsNotNone(upgrade.detect_release_sync_drift("2.1.348", repo_dir=repo_dir, website_dir=website_dir))
+
+            applied = upgrade.sync_release_metadata(
+                "2.1.348", repo_dir=repo_dir, website_dir=website_dir, updated_at="2026-12-16"
+            )
+            self.assertEqual(len(applied["updated_files"]), 3)
+            self.assertIsNone(upgrade.detect_release_sync_drift("2.1.348", repo_dir=repo_dir, website_dir=website_dir))
+            self.assertEqual(tsx.read_text(encoding="utf-8").count("Claude Code CLI 2.1.348"), 2)
+            saved_manifest = json.loads((repo_dir / "compatibility.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved_manifest["updated_at"], "2026-12-16")
+            self.assertEqual(saved_manifest["claude_cli"]["recommended"], "2.1.348")
+
+    def test_auto_update_reports_release_sync_drift_after_upgrade(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo_dir = tmp_path / "repo"
+            website_dir = tmp_path / "website"
+            repo_dir.mkdir(parents=True)
+            (website_dir / "public" / "downloads" / "clhub").mkdir(parents=True)
+            manifest = _sample_manifest(claude_cli={"recommended": "2.1.347"})
+            (repo_dir / "compatibility.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+            (website_dir / "public" / "downloads" / "clhub" / "compatibility.json").write_text(
+                json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+            )
+            state_file = tmp_path / "state.json"
+            lock_file = tmp_path / "lock"
+            snap_dir = tmp_path / "snapshots"
+            env = {"CLHUB_OFFLINE": "1", "CLHUB_SNAPSHOT_DIR": str(snap_dir)}
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(
+                upgrade, "detect_claude_cli", return_value=self._fake_claude("2.1.347")
+            ), mock.patch.object(
+                upgrade, "query_npm_latest_version", return_value="2.1.348"
+            ), mock.patch.object(
+                upgrade, "_bridge_has_active_requests", return_value=0
+            ), mock.patch.object(
+                upgrade, "build_npm_install_cmd", return_value=["npm", "install", "-g", "@anthropic-ai/claude-code@2.1.348"]
+            ), mock.patch.object(
+                upgrade.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout="ok", stderr="")
+            ), mock.patch.object(
+                upgrade, "run_core_regression_tests", return_value=(True, ["[OK] all green"])
+            ), mock.patch.object(
+                upgrade, "_send_macos_notification"
+            ), redirect_stdout(out):
+                rc, event = upgrade.run_auto_update(
+                    repo_dir=repo_dir, website_dir=website_dir, state_file=state_file, lock_file=lock_file
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(event.get("release_sync_drift"), ["compatibility.json", "website/compatibility.json"])
+            self.assertIn("release sync drift", out.getvalue())
+
 
 class TestArchiveUpgrade(unittest.TestCase):
     def _package_files(self, version: str, *, extra_files: dict[str, bytes] | None = None, install_rc: int = 0) -> dict[str, bytes]:
