@@ -1246,7 +1246,7 @@ struct ProviderConfigCardView: View {
                         Text("去官网拿 Key")
                             .font(.system(size: 11.5, weight: .medium))
                         Image(systemName: "arrow.up.right")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.system(size: 10, weight: .medium))
                     }
                     .foregroundColor(Color(red: 0.96, green: 0.86, blue: 0.78))
                     .padding(.horizontal, 10)
