@@ -598,6 +598,12 @@ struct LivingClhubHubView: View {
 
 // MARK: - Main Frameless Left-Hub / Right-Arc Watch Aperture View (Scheme 2)
 
+private extension View {
+    func clhubMinTapTarget(square: Bool = false) -> some View {
+        self.frame(minWidth: square ? 28 : nil, minHeight: 28)
+    }
+}
+
 struct ClhubLivingDialView: View {
     @ObservedObject var vm: DialViewModel
     let onSuppressAutoDismiss: (Bool) -> Void
@@ -706,9 +712,10 @@ struct ClhubLivingDialView: View {
                         Text("滚轮 / 上滑切换")
                             .font(.system(size: 11, weight: .medium))
                     }
-                    .foregroundColor(Color(red: 0.96, green: 0.94, blue: 0.91).opacity(0.40))
+                    .foregroundColor(Color(red: 0.96, green: 0.94, blue: 0.91).opacity(0.72))
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4)
+                    .clhubMinTapTarget()
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -726,9 +733,10 @@ struct ClhubLivingDialView: View {
                     Text("\(readyCount)/\(vm.providers.count) 家已就绪 · ESC 收起")
                         .font(.system(size: 11, weight: .medium))
                 }
-                .foregroundColor(Color(red: 0.96, green: 0.94, blue: 0.91).opacity(0.42))
+                .foregroundColor(Color(red: 0.96, green: 0.94, blue: 0.91).opacity(0.72))
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
+                .clhubMinTapTarget()
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -800,6 +808,7 @@ struct ClhubLivingDialView: View {
             }
             .buttonStyle(.plain)
             .help("点击直接启动当前指针所指的模型")
+            .accessibilityLabel("启动当前选中的模型")
             .position(x: hubCenter.x, y: hubCenter.y)
             .zIndex(30)
             .allowsHitTesting(vm.configProvider == nil)
@@ -814,14 +823,17 @@ struct ClhubLivingDialView: View {
                         .foregroundColor(Color(red: 0.875, green: 0.392, blue: 0.294).opacity(0.88))
                     Text(vm.shortWorkingDirLabel)
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(Color(red: 0.96, green: 0.94, blue: 0.91).opacity(0.70))
+                        .foregroundColor(Color(red: 0.96, green: 0.94, blue: 0.91).opacity(0.76))
                         .lineLimit(1)
+                        .truncationMode(.middle)
                 }
                 .padding(.horizontal, 11)
                 .padding(.vertical, 5)
                 .background(Color.white.opacity(0.06))
                 .overlay(Capsule().stroke(Color.white.opacity(0.11), lineWidth: 1))
                 .clipShape(Capsule())
+                .clhubMinTapTarget()
+                .contentShape(Capsule())
             }
             .buttonStyle(.plain)
             .help("点击切换终端启动的工作文件夹")
@@ -984,8 +996,8 @@ struct ProviderArcRowView: View {
                                 Button(action: onOpenConfig) {
                                     Image(systemName: "gearshape.fill")
                                         .font(.system(size: 11))
-                                        .foregroundColor(Color.white.opacity(0.45))
-                                        .padding(3)
+                                        .foregroundColor(Color.white.opacity(0.60))
+                                        .clhubMinTapTarget(square: true)
                                         .contentShape(Circle())
                                 }
                                 .buttonStyle(.plain)
@@ -999,9 +1011,9 @@ struct ProviderArcRowView: View {
                         HStack(spacing: 5) {
                             Text(provider.tagline)
                                 .font(.system(size: 11.5))
-                                .foregroundColor(Color(red: 0.96, green: 0.94, blue: 0.91).opacity(0.58))
+                                .foregroundColor(Color(red: 0.96, green: 0.94, blue: 0.91).opacity(0.72))
                             Text("·")
-                                .foregroundColor(.white.opacity(0.32))
+                                .foregroundColor(.white.opacity(0.56))
                             switch provider.readiness {
                             case .ready:
                                 Text("点击直开 \(provider.commandName) ↗")
@@ -1097,10 +1109,12 @@ struct ProviderConfigCardView: View {
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 11))
-                        .foregroundColor(.white.opacity(0.55))
+                        .foregroundColor(.white.opacity(0.62))
                         .frame(width: 24, height: 24)
                         .background(Color.white.opacity(0.07))
                         .clipShape(Circle())
+                        .clhubMinTapTarget(square: true)
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .help("关闭")
@@ -1149,7 +1163,7 @@ struct ProviderConfigCardView: View {
             VStack(alignment: .leading, spacing: 5) {
                 Text("选择站点 / 套餐节点")
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(.white.opacity(0.55))
+                    .foregroundColor(.white.opacity(0.70))
 
                 HStack(spacing: 6) {
                     ForEach(provider.presets) { preset in
@@ -1159,7 +1173,7 @@ struct ProviderConfigCardView: View {
                         } label: {
                             Text(preset.shortLabel)
                                 .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
-                                .foregroundColor(selected ? .white : .white.opacity(0.70))
+                                .foregroundColor(selected ? .white : .white.opacity(0.72))
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5.5)
                                 .background(selected ? Color(red: 0.875, green: 0.392, blue: 0.294) : Color.white.opacity(0.07))
@@ -1168,6 +1182,8 @@ struct ProviderConfigCardView: View {
                                         .stroke(selected ? Color.clear : Color.white.opacity(0.12), lineWidth: 1)
                                 )
                                 .cornerRadius(8)
+                                .clhubMinTapTarget()
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                     }
@@ -1212,28 +1228,33 @@ struct ProviderConfigCardView: View {
                 } label: {
                     Text("粘贴")
                         .font(.system(size: 10.5, weight: .medium))
-                        .foregroundColor(Color(red: 0.96, green: 0.86, blue: 0.78).opacity(0.85))
+                        .foregroundColor(Color(red: 0.96, green: 0.86, blue: 0.78).opacity(0.88))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2.5)
                         .background(Color.white.opacity(0.08))
                         .cornerRadius(5)
+                        .clhubMinTapTarget()
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help("一键从剪贴板粘贴 API Key")
+                .accessibilityLabel("从剪贴板粘贴 API Key")
 
                 Button {
                     vm.showRawKey.toggle()
                 } label: {
                     Image(systemName: vm.showRawKey ? "eye.slash" : "eye")
                         .font(.system(size: 11))
-                        .foregroundColor(.white.opacity(0.45))
+                        .foregroundColor(.white.opacity(0.60))
+                        .clhubMinTapTarget(square: true)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help(vm.showRawKey ? "隐藏密钥" : "明文核对粘贴内容")
                 .accessibilityLabel(vm.showRawKey ? "隐藏密钥" : "显示密钥")
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 7.5)
+            .padding(.vertical, 3)
             .background(Color.white.opacity(0.08))
             .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.white.opacity(0.18), lineWidth: 1))
             .cornerRadius(9)
@@ -1264,7 +1285,7 @@ struct ProviderConfigCardView: View {
         if provider.envKeySet && !provider.keyEnv.isEmpty {
             Text("检测到终端环境变量 $\(provider.keyEnv)；保存后从本应用启动将自动优先使用这里的新密钥。")
                 .font(.system(size: 10.5))
-                .foregroundColor(Color(red: 0.80, green: 0.82, blue: 0.92).opacity(0.72))
+                .foregroundColor(Color(red: 0.80, green: 0.82, blue: 0.92).opacity(0.85))
         }
 
         // Inline auto-switch info / gentle prefix warning / verification errors
@@ -1307,6 +1328,8 @@ struct ProviderConfigCardView: View {
                                 .padding(.vertical, 5)
                                 .background(Color(red: 0.875, green: 0.392, blue: 0.294).opacity(0.85))
                                 .cornerRadius(7)
+                                .clhubMinTapTarget()
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                     }
@@ -1322,6 +1345,8 @@ struct ProviderConfigCardView: View {
                                 .padding(.vertical, 5)
                                 .background(Color.white.opacity(0.10))
                                 .cornerRadius(7)
+                                .clhubMinTapTarget()
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                     }
@@ -1346,7 +1371,7 @@ struct ProviderConfigCardView: View {
             } else {
                 Text("密钥仅存本机 0600 文件，不上传第三方")
                     .font(.system(size: 10.5))
-                    .foregroundColor(.white.opacity(0.42))
+                    .foregroundColor(.white.opacity(0.70))
             }
 
             Spacer()
@@ -1357,7 +1382,7 @@ struct ProviderConfigCardView: View {
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 11.5, weight: .medium))
-                .foregroundColor(.white.opacity(0.66))
+                .foregroundColor(.white.opacity(0.70))
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
                 .background(Color.white.opacity(0.08))
