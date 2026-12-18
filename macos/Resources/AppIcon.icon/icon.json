@@ -1,0 +1,46 @@
+{
+  "fill": {
+    "solid": "srgb:0.065,0.060,0.058,1.0"
+  },
+  "groups": [
+    {
+      "name": "Foreground",
+      "layers": [
+        {
+          "name": "clhub-emblem",
+          "image-name": "foreground.png",
+          "position": {
+            "scale": 1.0,
+            "translation-in-points": [0, 0]
+          }
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.45
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.35
+      }
+    },
+    {
+      "name": "Background",
+      "layers": [
+        {
+          "name": "obsidian-backdrop",
+          "image-name": "background.png",
+          "position": {
+            "scale": 1.0,
+            "translation-in-points": [0, 0]
+          }
+        }
+      ]
+    }
+  ],
+  "supported-platforms": {
+    "squares": [
+      "macos"
+    ]
+  }
+}

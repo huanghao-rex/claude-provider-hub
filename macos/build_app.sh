@@ -45,6 +45,9 @@ lipo -create \
   -output "$APP_BIN"
 
 cp "${MACOS_DIR}/Resources/AppIcon.icns" "${DIST_APP}/Contents/Resources/AppIcon.icns"
+if [[ -d "${MACOS_DIR}/Resources/AppIcon.icon" ]]; then
+  cp -R "${MACOS_DIR}/Resources/AppIcon.icon" "${DIST_APP}/Contents/Resources/AppIcon.icon"
+fi
 cp "${MACOS_DIR}/Resources/Providers/"*.png "${DIST_APP}/Contents/Resources/Providers/"
 cp "${REPO_ROOT}/providers.json" "${DIST_APP}/Contents/Resources/providers.json"
 

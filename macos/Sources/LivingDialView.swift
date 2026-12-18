@@ -1045,6 +1045,9 @@ struct ProviderConfigCardView: View {
     @ObservedObject var vm: DialViewModel
     let provider: ProviderGateway
 
+    /// Deepened brand vermilion (#C4462F) for solid white-text buttons: WCAG 4.92:1 & APCA -78.6.
+    private let primaryActionVermilion = Color(red: 0.769, green: 0.275, blue: 0.184)
+
     private var selectedPreset: EndpointPreset? {
         vm.activeSelectedPreset
     }
@@ -1176,7 +1179,7 @@ struct ProviderConfigCardView: View {
                                 .foregroundColor(selected ? .white : .white.opacity(0.72))
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5.5)
-                                .background(selected ? Color(red: 0.875, green: 0.392, blue: 0.294) : Color.white.opacity(0.07))
+                                .background(selected ? primaryActionVermilion : Color.white.opacity(0.07))
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 8)
                                         .stroke(selected ? Color.clear : Color.white.opacity(0.12), lineWidth: 1)
@@ -1326,7 +1329,7 @@ struct ProviderConfigCardView: View {
                                 .foregroundColor(.white)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
-                                .background(Color(red: 0.875, green: 0.392, blue: 0.294).opacity(0.85))
+                                .background(primaryActionVermilion)
                                 .cornerRadius(7)
                                 .clhubMinTapTarget()
                                 .contentShape(Rectangle())
@@ -1398,7 +1401,7 @@ struct ProviderConfigCardView: View {
                     .foregroundColor(.white)
                     .padding(.horizontal, 15)
                     .padding(.vertical, 7.5)
-                    .background(vm.isVerifyingKey ? Color.gray.opacity(0.45) : Color(red: 0.875, green: 0.392, blue: 0.294))
+                    .background(vm.isVerifyingKey ? Color.gray.opacity(0.45) : primaryActionVermilion)
                     .cornerRadius(9)
             }
             .buttonStyle(.plain)
@@ -1430,7 +1433,7 @@ struct ProviderConfigCardView: View {
                             .foregroundColor(.white)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 8)
-                            .background(Color(red: 0.875, green: 0.392, blue: 0.294))
+                            .background(primaryActionVermilion)
                             .cornerRadius(9)
                     }
                     .buttonStyle(.plain)
@@ -1492,7 +1495,7 @@ struct ProviderConfigCardView: View {
                     .foregroundColor(.white)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 7.5)
-                    .background(Color(red: 0.875, green: 0.392, blue: 0.294))
+                    .background(primaryActionVermilion)
                     .cornerRadius(9)
                 }
 
