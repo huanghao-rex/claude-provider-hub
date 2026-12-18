@@ -37,6 +37,10 @@ python3 -m unittest discover -s . -p 'test_*.py'
 
 # 端到端联调脚本（依赖真实本地桥与 Claude CLI，需宿主机环境）
 python3 test_hub.py
+
+# Faber 静态 HIG 棘轮审计（改 macos/ UI 后默认只审改动文件；全量体检加 --all）
+./scripts/faber-audit.sh
+./scripts/faber-audit.sh --all
 ```
 
 - 地图维护：增删核心入口、模块或配置真源时同步更新本文件；`CLAUDE.md` 保持指向 `AGENTS.md` 的软链，不另建副本。

@@ -990,6 +990,7 @@ struct ProviderArcRowView: View {
                                 }
                                 .buttonStyle(.plain)
                                 .help("切换站点 / 更换 API Key")
+                                .accessibilityLabel("切换站点或更换 API Key")
                             }
                         }
                     }
@@ -1095,13 +1096,15 @@ struct ProviderConfigCardView: View {
                     vm.closeConfigSheet()
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 11))
                         .foregroundColor(.white.opacity(0.55))
                         .frame(width: 24, height: 24)
                         .background(Color.white.opacity(0.07))
                         .clipShape(Circle())
                 }
                 .buttonStyle(.plain)
+                .help("关闭")
+                .accessibilityLabel("关闭")
             }
 
             // Anti-mistake 1-sentence guidance (prevents web-subscription confusion!)
@@ -1227,6 +1230,7 @@ struct ProviderConfigCardView: View {
                 }
                 .buttonStyle(.plain)
                 .help(vm.showRawKey ? "隐藏密钥" : "明文核对粘贴内容")
+                .accessibilityLabel(vm.showRawKey ? "隐藏密钥" : "显示密钥")
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 7.5)
