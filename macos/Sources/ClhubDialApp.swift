@@ -56,6 +56,12 @@ final class ClhubAppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let url = urls.first(where: { $0.scheme?.lowercased() == "clhub" }) else { return }
+        showDial()
+        viewModel.handleActivationURL(url)
+    }
+
     func applicationDidBecomeActive(_ notification: Notification) {
         if panel?.isVisible != true {
             showDial()

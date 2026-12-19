@@ -80,6 +80,19 @@ cat > "${DIST_APP}/Contents/Info.plist" <<EOF
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeRole</key>
+      <string>Editor</string>
+      <key>CFBundleURLName</key>
+      <string>com.huanghao.clhub-dial.url</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>clhub</string>
+      </array>
+    </dict>
+  </array>
   <key>NSAppleEventsUsageDescription</key>
   <string>选择模型后自动在终端中启动对应的 clhub 网关会话。</string>
 </dict>

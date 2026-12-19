@@ -540,7 +540,8 @@ class TestPackageRelease(unittest.TestCase):
                 breakers_snapshot={"open_providers": ["zai"]},
             )
             by_id = {p["id"]: p for p in snap["providers"]}
-            self.assertEqual(len(by_id), 11)
+            self.assertEqual(len(by_id), 12)
+            self.assertIn("wenyuan_pool", by_id)
             self.assertEqual(snap["providers"][0]["id"], "agy")
             self.assertEqual(by_id["agy"]["meter_kind"], "quota")
 

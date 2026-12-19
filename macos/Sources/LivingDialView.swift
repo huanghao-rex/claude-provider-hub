@@ -24,6 +24,7 @@ final class DialViewModel: ObservableObject {
     @Published var billingHintURL: String? = nil
     @Published var allowSkipVerifySave: Bool = false
     @Published var setupStatusMessage: String? = nil
+    @Published var activationBannerMessage: String? = nil
 
     /// Set to true when user clicks "去官网拿 Key ↗" so returning from browser keeps the card open!
     var openedExternalPortal: Bool = false
@@ -387,6 +388,64 @@ final class DialViewModel: ObservableObject {
         persistAndLaunch(providerId: provider.id, cleanedKey: sanitized.cleaned, preset: activeSelectedPreset)
     }
 
+    /// Handle `clhub://activate?key=<token>&provider=wenyuan_pool&preset=pool` one-click activation links.
+    func handleActivationURL(_ url: URL) {
+        guard url.scheme?.lowercased() == "clhub",
+              url.host?.lowercased() == "activate",
+              let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return
+        }
+        let items = comps.queryItems ?? []
+        let rawKey = items.first(where: { $0.name == "key" })?.value ?? ""
+        let providerId = items.first(where: { $0.name == "provider" })?.value ?? "wenyuan_pool"
+        let presetId = items.first(where: { $0.name == "preset" })?.value
+            ?? ClhubService.catalog[providerId]?.defaultPresetId
+            ?? "pool"
+
+        let sanitized = ClhubService.sanitizeApiKey(rawKey, for: providerId, currentPresetId: presetId)
+        if let err = sanitized.validationError {
+            showActivationBanner("激活失败：\(err)")
+            return
+        }
+
+        let resolvedPresetId = sanitized.autoSwitchPresetId ?? presetId
+        let preset = ClhubService.catalog[providerId]?.presets.first(where: { $0.id == resolvedPresetId })
+            ?? ClhubService.catalog[providerId]?.presets.first
+
+        do {
+            try ClhubService.saveApiKey(providerId: providerId, cleanedKey: sanitized.cleaned)
+            if let preset = preset {
+                try ClhubService.saveEndpointPreset(providerId: providerId, preset: preset)
+            }
+            closeConfigSheet()
+            reloadProviders()
+            if let idx = providers.firstIndex(where: { $0.id == providerId }) {
+                withAnimation(.interpolatingSpring(stiffness: 260, damping: 24)) {
+                    wheelPosition = Double(idx)
+                }
+                lastDetentIndex = idx
+            }
+            let displayName = ClhubService.catalog[providerId]?.displayName ?? providerId
+            let presetLabel = preset.map { "（\($0.shortLabel)）" } ?? ""
+            NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
+            showActivationBanner("已一键激活「\(displayName)」\(presetLabel)，点击即可启动")
+        } catch {
+            showActivationBanner("激活保存失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func showActivationBanner(_ message: String) {
+        withAnimation(.easeOut(duration: 0.2)) {
+            activationBannerMessage = message
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.5) { [weak self] in
+            guard let self = self, self.activationBannerMessage == message else { return }
+            withAnimation(.easeOut(duration: 0.25)) {
+                self.activationBannerMessage = nil
+            }
+        }
+    }
+
     private func persistAndLaunch(providerId: String, cleanedKey: String, preset: EndpointPreset?) {
         do {
             try ClhubService.saveApiKey(providerId: providerId, cleanedKey: cleanedKey)
@@ -675,8 +734,26 @@ struct ClhubLivingDialView: View {
             }
             .allowsHitTesting(false)
 
-            // Prerequisite warning pill (only appears if claude or clhub CLI is genuinely missing!)
-            if let missingMsg = vm.prerequisites.missingSummary {
+            // One-click activation confirmation pill (clhub://activate)
+            if let banner = vm.activationBannerMessage {
+                HStack(spacing: 6) {
+                    Image(systemName: banner.contains("失败") ? "exclamationmark.triangle.fill" : "checkmark.seal.fill")
+                        .font(.system(size: 11))
+                        .foregroundColor(banner.contains("失败") ? Color(red: 0.95, green: 0.72, blue: 0.30) : Color(red: 0.35, green: 0.84, blue: 0.60))
+                    Text(banner)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(Color(red: 0.98, green: 0.97, blue: 0.95))
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(Color(red: 0.12, green: 0.18, blue: 0.14).opacity(0.95))
+                .overlay(Capsule().stroke(Color(red: 0.35, green: 0.84, blue: 0.60).opacity(0.45), lineWidth: 1))
+                .clipShape(Capsule())
+                .position(x: canvasWidth / 2.0, y: 24)
+                .zIndex(40)
+                .transition(.opacity)
+            } else if let missingMsg = vm.prerequisites.missingSummary {
                 Button {
                     if !vm.prerequisites.claudeInstalled {
                         vm.performSetupAction(.installClaude)

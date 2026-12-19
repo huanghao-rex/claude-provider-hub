@@ -211,8 +211,18 @@ private struct OllamaTagsResponse: Decodable {
 // MARK: - ClhubService
 
 enum ClhubService {
+    private static func makeHTTPS(host: String, path: String, query: String? = nil, fragment: String? = nil) -> String {
+        var comps = URLComponents()
+        comps.scheme = "https"
+        comps.host = host
+        comps.path = path
+        comps.query = query
+        comps.fragment = fragment
+        return comps.string ?? ""
+    }
+
     static let preferredOrder: [String] = [
-        "claude", "agy", "codex", "deepseek", "kimi", "zai", "qwen", "gemini", "ollama", "grok", "minimax", "mimo"
+        "claude", "agy", "codex", "wenyuan_pool", "deepseek", "kimi", "zai", "qwen", "gemini", "ollama", "grok", "minimax", "mimo"
     ]
 
     static let catalog: [String: ProviderCatalogMeta] = [
@@ -281,6 +291,39 @@ enum ClhubService {
                 )
             ],
             supportsConfigSheet: false
+        ),
+        "wenyuan_pool": ProviderCatalogMeta(
+            displayName: "WenQuPool",
+            tagline: "问渠算力池 · 折扣多模型备用池",
+            accessModeLabel: "算力包 / 直连",
+            antiMistakeHint: "默认走问渠算力池一键激活（pool.huanghao.ink）；也可切换到 66opc 自有折扣账号直连节点，均支持国内直连与订阅耗尽兜底。",
+            needsLightBackdrop: false,
+            defaultPresetId: "pool",
+            presets: [
+                EndpointPreset(
+                    id: "pool",
+                    shortLabel: "WenQuPool",
+                    baseUrl: makeHTTPS(host: "pool.huanghao.ink", path: "/v1"),
+                    protocolType: "openai-chat",
+                    defaultModel: "claude-sonnet-4-5",
+                    portalURL: makeHTTPS(host: "pool.huanghao.ink", path: "/account", fragment: "keys"),
+                    billingURL: makeHTTPS(host: "pool.huanghao.ink", path: "/pricing", query: "utm_source=clhub&trigger=zero_balance"),
+                    networkTag: .cnDirect,
+                    keyPrefixHint: "wy-..."
+                ),
+                EndpointPreset(
+                    id: "direct_66opc",
+                    shortLabel: "66opc 直连",
+                    baseUrl: makeHTTPS(host: "66opc.com", path: "/v1"),
+                    protocolType: "openai-chat",
+                    defaultModel: "claude-sonnet-4-5",
+                    portalURL: makeHTTPS(host: "66opc.com", path: "/dashboard"),
+                    billingURL: makeHTTPS(host: "66opc.com", path: "/models"),
+                    networkTag: .cnDirect,
+                    keyPrefixHint: "sk-..."
+                ),
+            ],
+            supportsConfigSheet: true
         ),
         "deepseek": ProviderCatalogMeta(
             displayName: "DeepSeek",
@@ -962,6 +1005,14 @@ enum ClhubService {
                 infoNote = "检测到 sk-sp- 前缀，已自动切换至「Coding Plan 包月」协议"
             } else if text.hasPrefix("sk-") && !text.hasPrefix("sk-sp-") && (currentPresetId == "cn_coding" || currentPresetId == "intl_coding") {
                 warningNote = "普通 sk- 密钥通常是按量 API，如验证 401 请切回「国内按量」"
+            }
+        }
+
+        // Auto-route WenQuPool (`wy-`) vs direct 66opc (`sk-`)
+        if providerId == "wenyuan_pool" {
+            if text.hasPrefix("wy-") && currentPresetId != "pool" {
+                autoSwitch = "pool"
+                infoNote = "检测到 wy- 算力池密钥，已自动切换至「WenQuPool · 问渠算力池」节点"
             }
         }
 

@@ -230,6 +230,27 @@
       "profile": ".claude-gemini",
       "context": 1000000,
       "description": "Official Google Gemini API via OpenAI-compatible endpoint"
+    },
+    {
+      "id": "wenyuan_pool",
+      "name": "WenQuPool",
+      "alias": "clpool",
+      "protocol": "openai-chat",
+      "auth": "api",
+      "key_env": "WENYUAN_POOL_API_KEY",
+      "alt_env": "OPC66_API_KEY",
+      "base_url": "https://pool.huanghao.ink/v1",
+      "default_model": "claude-sonnet-4-5",
+      "models": [
+        "claude-sonnet-4-5",
+        "claude-opus-4-5",
+        "gpt-5",
+        "gemini-2.5-pro",
+        "deepseek-chat"
+      ],
+      "profile": ".claude-wenyuan-pool",
+      "context": 1000000,
+      "description": "问渠算力池聚合网关 (pool.huanghao.ink) 与 66opc 折扣 Token 直连通道"
     }
   ]
 }
