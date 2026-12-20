@@ -2539,7 +2539,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
                         else:
                             dp_prov = get_provider(dp)
                             if dp_prov and dp_prov.get("auth") == "local" and dp_prov.get("protocol") == "anthropic":
-                                allowed_dp, _, _ = get_circuit_breaker().try_acquire_probe(dp)
+                                allowed_dp, _, _, dp_probe_token = get_circuit_breaker().try_acquire_probe_with_token(dp)
                                 if allowed_dp:
                                     self.log_message(
                                         "BUDGET_DOWNGRADE from=%s to=%s task=%s (%s)",
@@ -2561,6 +2561,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
                                         dict(req_data, model=dp_prov.get("default_model")),
                                         fallback=True,
                                         scenario="budget_downgrade",
+                                        probe_token=dp_probe_token,
                                     )
                                     downgraded = True
                                     break
@@ -2702,7 +2703,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
             http_status=http_status,
         )
 
-    def handle_openai_chat(self, provider, req_data, raise_prestream=False, cross_provider=False, session_id=None, scenario="default", is_fallback_chain=False):
+    def handle_openai_chat(self, provider, req_data, raise_prestream=False, cross_provider=False, session_id=None, scenario="default", is_fallback_chain=False, probe_token=None):
         auth_header = self.headers.get("Authorization") or self.headers.get("x-api-key")
         api_key = get_provider_key(provider, auth_header)
         pid = provider.get("id", "openai")
@@ -2769,7 +2770,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
                     retry_after=err.retry_after,
                     should_retry=err.should_retry,
                 )
-            tripped, cd_sec = breaker.record_failure(pid, err.kind, retry_after=err.retry_after, reason=err.message[:160])
+            tripped, cd_sec = breaker.record_failure(pid, err.kind, retry_after=err.retry_after, reason=err.message[:160], probe_token=probe_token)
             if tripped:
                 emit_alert(
                     "breaker_open",
@@ -2839,7 +2840,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
                     paid_fallback=paid_fallback,
                 )
                 self._log_usage_summary(scenario, pid, target_model, in_tok or est_in, cache_read, 0, out_tok)
-            breaker.record_success(pid)
+            breaker.record_success(pid, probe_token=probe_token)
         else:
             resp_data = json.loads(upstream_resp.read().decode("utf-8"))
             resp_body = openai_response_to_anthropic(resp_data, msg_id, target_model)
@@ -2866,7 +2867,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 paid_fallback=paid_fallback,
             )
             self._log_usage_summary(scenario, pid, target_model, in_tok_only, cache_read, 0, out_tok)
-            breaker.record_success(pid)
+            breaker.record_success(pid, probe_token=probe_token)
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
             self.send_header('Connection', 'close')
@@ -2924,7 +2925,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
             breaker=get_circuit_breaker(),
         )
 
-    def handle_anthropic_proxy(self, provider, req_data, *, fallback=False, raise_prestream=False, ollama_num_ctx=None, session_id=None, scenario="default", is_fallback_chain=False):
+    def handle_anthropic_proxy(self, provider, req_data, *, fallback=False, raise_prestream=False, ollama_num_ctx=None, session_id=None, scenario="default", is_fallback_chain=False, probe_token=None):
         auth_header = self.headers.get("Authorization") or self.headers.get("x-api-key")
         api_key = get_provider_key(provider, auth_header)
         pid = provider.get("id", "anthropic")
@@ -2938,7 +2939,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
 
         breaker = get_circuit_breaker()
         if not fallback and not is_fallback_chain:
-            allowed, rem, b_reason = breaker.try_acquire_probe(pid)
+            allowed, rem, b_reason, probe_token = breaker.try_acquire_probe_with_token(pid)
             if not allowed:
                 msg = f"Provider '{pid}' circuit breaker is OPEN ({b_reason or 'cooldown'}, {rem}s remaining). Run 'clhub bridge breaker reset {pid}' after recovery."
                 self._record_ledger(
@@ -3026,7 +3027,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
                     retry_after=err.retry_after,
                     should_retry=err.should_retry,
                 )
-            tripped, cd_sec = breaker.record_failure(pid, err.kind, retry_after=err.retry_after, reason=err.message[:160])
+            tripped, cd_sec = breaker.record_failure(pid, err.kind, retry_after=err.retry_after, reason=err.message[:160], probe_token=probe_token)
             if tripped:
                 emit_alert(
                     "breaker_open",
@@ -3131,19 +3132,21 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(self._format_ingress_json_body(raw_body, model=target_model))
-        breaker.record_success(pid)
+        breaker.record_success(pid, probe_token=probe_token)
 
-    def dispatch_fallback(self, provider, req_data, *, raise_prestream=False, ollama_num_ctx=None, session_id=None, scenario="default", is_fallback_chain=False):
+    def dispatch_fallback(self, provider, req_data, *, raise_prestream=False, ollama_num_ctx=None, session_id=None, scenario="default", is_fallback_chain=False, probe_token=None):
         if provider.get("protocol") == "anthropic":
             self.handle_anthropic_proxy(
                 provider, req_data, fallback=True, raise_prestream=raise_prestream,
                 ollama_num_ctx=ollama_num_ctx, session_id=session_id,
                 scenario=scenario, is_fallback_chain=is_fallback_chain,
+                probe_token=probe_token,
             )
         else:
             self.handle_openai_chat(
                 provider, req_data, raise_prestream=raise_prestream, cross_provider=True,
                 session_id=session_id, scenario=scenario, is_fallback_chain=is_fallback_chain,
+                probe_token=probe_token,
             )
 
     def dispatch_fallback_chain(self, req_data, scenario, requested_model, *, session_id=None):
@@ -3159,7 +3162,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
         breaker = get_circuit_breaker()
         for cand in candidates:
             pid = cand.provider.get("id", "unknown")
-            allowed, rem, b_reason = breaker.try_acquire_probe(pid)
+            allowed, rem, b_reason, probe_token = breaker.try_acquire_probe_with_token(pid)
             if not allowed:
                 notes.append(f"{pid}:{b_reason or 'cooldown'}({rem}s)")
                 continue
@@ -3170,12 +3173,12 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 self.dispatch_fallback(
                     cand.provider, cand_req, raise_prestream=True,
                     ollama_num_ctx=cand.ollama_num_ctx, session_id=session_id,
-                    scenario=scenario, is_fallback_chain=True,
+                    scenario=scenario, is_fallback_chain=True, probe_token=probe_token,
                 )
                 return True, notes
             except PrestreamFailure as pf:
                 kind = classify_upstream_error(pf.status, pf.message)
-                tripped, cd_sec = breaker.record_failure(pid, kind, retry_after=pf.retry_after, reason=pf.message[:160])
+                tripped, cd_sec = breaker.record_failure(pid, kind, retry_after=pf.retry_after, reason=pf.message[:160], probe_token=probe_token)
                 if tripped:
                     emit_alert(
                         "breaker_open",
@@ -3216,7 +3219,7 @@ class ClagyHandler(BaseHTTPRequestHandler):
         if decision.overridden and decision.provider_id != "agy":
             routed_prov = pmap.get(decision.provider_id)
             breaker = get_circuit_breaker()
-            allowed, rem, _ = breaker.try_acquire_probe(decision.provider_id)
+            allowed, rem, _, probe_token = breaker.try_acquire_probe_with_token(decision.provider_id)
             if routed_prov and allowed:
                 self.log_message(
                     "Scenario route: scenario=%s model=%s -> provider=%s model=%s (est_tokens=%d)",
@@ -3225,12 +3228,12 @@ class ClagyHandler(BaseHTTPRequestHandler):
                 try:
                     self.dispatch_fallback(
                         routed_prov, req_data, raise_prestream=True, session_id=session_id,
-                        scenario=scenario, is_fallback_chain=False,
+                        scenario=scenario, is_fallback_chain=False, probe_token=probe_token,
                     )
                     return
                 except PrestreamFailure as pf:
                     kind = classify_upstream_error(pf.status, pf.message)
-                    tripped, cd_sec = breaker.record_failure(decision.provider_id, kind, retry_after=pf.retry_after, reason=pf.message[:160])
+                    tripped, cd_sec = breaker.record_failure(decision.provider_id, kind, retry_after=pf.retry_after, reason=pf.message[:160], probe_token=probe_token)
                     if tripped:
                         emit_alert(
                             "breaker_open",

@@ -144,6 +144,132 @@ class TestCircuitBreakerTLAInvariants(unittest.TestCase):
             self.assertEqual(reset_data["cleared"], ["gemini"])
             self.assertEqual(reset_data["breakers"]["providers"], {})
 
+    def test_bug_1a_stale_probe_success_cannot_close_active_probe_or_break_b2(self) -> None:
+        t0 = 1_000_000.0
+        self.breaker.record_failure("gemini", ErrorKind.QUOTA_EXHAUSTED, now=t0)
+        ok1, _, reason1, tok1 = self.breaker.try_acquire_probe_with_token("gemini", now=t0 + 301)
+        self.assertTrue(ok1)
+        self.assertEqual(reason1, "half-open")
+        self.assertIsNotNone(tok1)
+
+        # Lease expires (30s) -> worker 2 acquires a new half-open probe
+        ok2, _, reason2, tok2 = self.breaker.try_acquire_probe_with_token("gemini", now=t0 + 332)
+        self.assertTrue(ok2)
+        self.assertEqual(reason2, "half-open")
+        self.assertIsNotNone(tok2)
+        self.assertNotEqual(tok1, tok2)
+
+        # Stale worker 1 calls record_success() -> must NOT clear worker 2's active lease
+        self.breaker.record_success("gemini", probe_token=tok1)
+        ok3, rem3, reason3, tok3 = self.breaker.try_acquire_probe_with_token("gemini", now=t0 + 333)
+        self.assertFalse(ok3)
+        self.assertGreater(rem3, 0)
+        self.assertEqual(reason3, "half-open-probe-in-flight")
+        self.assertIsNone(tok3)
+
+        # Worker 2 fails with RETRYABLE -> B2 must still immediately re-open the breaker
+        tripped, cooldown = self.breaker.record_failure("gemini", ErrorKind.RETRYABLE, now=t0 + 334, probe_token=tok2)
+        self.assertTrue(tripped)
+        self.assertEqual(cooldown, 600)
+
+    def test_bug_1b_stale_probe_failure_cannot_double_escalate_backoff(self) -> None:
+        t0 = 1_000_000.0
+        self.breaker.record_failure("gemini", ErrorKind.QUOTA_EXHAUSTED, now=t0)
+        ok1, _, _, tok1 = self.breaker.try_acquire_probe_with_token("gemini", now=t0 + 301)
+        ok2, _, _, tok2 = self.breaker.try_acquire_probe_with_token("gemini", now=t0 + 332)
+        self.assertTrue(ok1 and ok2)
+        self.assertNotEqual(tok1, tok2)
+
+        # Active worker 2 fails with RETRYABLE -> re-opens with 600s backoff (step 2)
+        tripped1, cd1 = self.breaker.record_failure("gemini", ErrorKind.RETRYABLE, now=t0 + 333, probe_token=tok2)
+        self.assertTrue(tripped1)
+        self.assertEqual(cd1, 600)
+
+        # Stale worker 1 later fails with RETRYABLE -> must be ignored (no 600s -> 1200s escalation)
+        tripped2, cd2 = self.breaker.record_failure("gemini", ErrorKind.RETRYABLE, now=t0 + 334, probe_token=tok1)
+        self.assertFalse(tripped2)
+        self.assertEqual(cd2, 0)
+        snap = self.breaker.snapshot(now=t0 + 334)["providers"]["gemini"]
+        self.assertEqual(snap["backoff_step"], 2)
+        self.assertEqual(snap["remaining_seconds"], 599)
+
+    def test_bug_1c_stale_probe_success_cannot_erase_reopened_breaker(self) -> None:
+        t0 = 1_000_000.0
+        self.breaker.record_failure("gemini", ErrorKind.QUOTA_EXHAUSTED, now=t0)
+        ok1, _, _, tok1 = self.breaker.try_acquire_probe_with_token("gemini", now=t0 + 301)
+        ok2, _, _, tok2 = self.breaker.try_acquire_probe_with_token("gemini", now=t0 + 332)
+        self.assertTrue(ok1 and ok2)
+
+        # Active worker 2 fails and re-opens breaker for 600s
+        tripped, cd = self.breaker.record_failure("gemini", ErrorKind.RETRYABLE, now=t0 + 333, probe_token=tok2)
+        self.assertTrue(tripped)
+        self.assertEqual(cd, 600)
+
+        # Stale worker 1 reports success -> must NOT erase the re-opened breaker
+        self.breaker.record_success("gemini", probe_token=tok1)
+        allowed, rem, _ = self.breaker.evaluate("gemini", now=t0 + 334)
+        self.assertFalse(allowed)
+        self.assertGreater(rem, 500)
+
+    def test_bug_2b_reset_invalidates_in_flight_probe_completions(self) -> None:
+        t0 = 1_000_000.0
+
+        # Sub-case 1: late record_success() from pre-reset probe cannot clear post-reset OPEN breaker
+        self.breaker.record_failure("gemini", ErrorKind.QUOTA_EXHAUSTED, now=t0)
+        ok1, _, _, tok1 = self.breaker.try_acquire_probe_with_token("gemini", now=t0 + 301)
+        self.assertTrue(ok1)
+        self.breaker.reset("gemini")
+        self.breaker.record_failure("gemini", ErrorKind.QUOTA_EXHAUSTED, now=t0 + 302)
+        self.breaker.record_success("gemini", probe_token=tok1)
+        allowed, rem, _ = self.breaker.evaluate("gemini", now=t0 + 303)
+        self.assertFalse(allowed)
+        self.assertGreater(rem, 200)
+
+        # Sub-case 2: late RETRYABLE from pre-reset probe is ignored
+        self.breaker.reset("gemini")
+        self.breaker.record_failure("gemini", ErrorKind.QUOTA_EXHAUSTED, now=t0)
+        ok2, _, _, tok2 = self.breaker.try_acquire_probe_with_token("gemini", now=t0 + 301)
+        self.assertTrue(ok2)
+        self.breaker.reset("gemini")
+        tripped_r, cd_r = self.breaker.record_failure("gemini", ErrorKind.RETRYABLE, now=t0 + 302, probe_token=tok2)
+        self.assertFalse(tripped_r)
+        self.assertEqual(cd_r, 0)
+        self.assertNotIn("gemini", self.breaker.snapshot(now=t0 + 302)["providers"])
+
+        # Sub-case 3: late QUOTA_EXHAUSTED from pre-reset probe is ignored
+        self.breaker.reset("gemini")
+        self.breaker.record_failure("gemini", ErrorKind.QUOTA_EXHAUSTED, now=t0)
+        ok3, _, _, tok3 = self.breaker.try_acquire_probe_with_token("gemini", now=t0 + 301)
+        self.assertTrue(ok3)
+        self.breaker.reset("gemini")
+        tripped_q, cd_q = self.breaker.record_failure("gemini", ErrorKind.QUOTA_EXHAUSTED, now=t0 + 302, probe_token=tok3)
+        self.assertFalse(tripped_q)
+        self.assertEqual(cd_q, 0)
+        self.assertNotIn("gemini", self.breaker.snapshot(now=t0 + 302)["providers"])
+
+    def test_bugs_2a_2c_retry_after_zero_and_subsecond_policy(self) -> None:
+        t0 = 1_000_000.0
+        # Bug 2A: retry_after=0 is treated as absent and falls back to backoff schedule (300s)
+        tripped_0, cd_0 = self.breaker.record_failure("gemini", ErrorKind.QUOTA_EXHAUSTED, retry_after=0, now=t0)
+        self.assertTrue(tripped_0)
+        self.assertEqual(cd_0, 300)
+        snap_0 = self.breaker.snapshot(now=t0)["providers"]["gemini"]
+        self.assertEqual(snap_0["state"], "OPEN")
+        self.assertEqual(snap_0["backoff_step"], 1)
+        self.assertEqual(snap_0["remaining_seconds"], 300)
+
+        # Bug 2C: sub-second retry_after (0 < retry_after < 1) rounds up via math.ceil -> 1s
+        self.breaker.reset("gemini")
+        tripped_sub, cd_sub = self.breaker.record_failure("gemini", ErrorKind.QUOTA_EXHAUSTED, retry_after=0.5, now=t0)
+        self.assertTrue(tripped_sub)
+        self.assertEqual(cd_sub, 1)
+        snap_sub = self.breaker.snapshot(now=t0)["providers"]["gemini"]
+        self.assertEqual(snap_sub["state"], "OPEN")
+        self.assertEqual(snap_sub["remaining_seconds"], 1)
+        allowed_sub, rem_sub, _ = self.breaker.evaluate("gemini", now=t0 + 0.5)
+        self.assertFalse(allowed_sub)
+        self.assertEqual(rem_sub, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

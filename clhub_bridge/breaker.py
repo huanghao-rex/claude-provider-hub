@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
 import shutil
 import tempfile
@@ -119,6 +120,50 @@ class CircuitBreaker:
             finally:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
+    def _evaluate_with_token(
+        self,
+        provider_id: str,
+        now: Optional[float] = None,
+        *,
+        acquire_probe: bool = False,
+    ) -> Tuple[bool, int, str, Optional[str]]:
+        """Internal locked evaluation returning (allowed, remaining, reason, probe_token)."""
+        ts = time.time() if now is None else now
+
+        def _op(doc: Dict[str, Any]) -> Tuple[bool, int, str, Optional[str]]:
+            providers = doc.setdefault("providers", {})
+            entry = providers.get(provider_id)
+            if not isinstance(entry, dict):
+                return True, 0, "", None
+            cooldown_until = entry.get("cooldown_until", 0)
+            if not isinstance(cooldown_until, (int, float)) or cooldown_until <= 0:
+                return True, 0, "", None
+            if ts < cooldown_until:
+                rem = max(1, int(cooldown_until - ts))
+                return False, rem, str(entry.get("reason") or "cooldown"), None
+
+            # Cooldown elapsed -> HALF_OPEN_READY or HALF_OPEN_PROBING
+            probe_until = entry.get("half_open_probe_until", 0)
+            if isinstance(probe_until, (int, float)) and ts < probe_until:
+                rem = max(1, int(probe_until - ts))
+                return False, rem, "half-open-probe-in-flight", None
+
+            probe_token: Optional[str] = None
+            if acquire_probe:
+                epochs = doc.setdefault("epochs", {})
+                next_epoch = int(epochs.get(provider_id) or entry.get("epoch") or 0) + 1
+                epochs[provider_id] = next_epoch
+                probe_token = f"{provider_id}:{next_epoch}"
+                updated = dict(entry)
+                updated["half_open_probe_until"] = ts + self.probe_lease_seconds
+                updated["epoch"] = next_epoch
+                updated["probe_token"] = probe_token
+                providers[provider_id] = updated
+                self._write_doc(doc)
+            return True, 0, "half-open", probe_token
+
+        return self._with_lock(_op)
+
     def evaluate(
         self,
         provider_id: str,
@@ -133,42 +178,39 @@ class CircuitBreaker:
           (False, remaining_lease, 'half-open-probe-in-flight') (TLA+ AtMostOneHalfOpenProbe).
         - If acquire_probe=True, atomically claims the single half-open probe lease.
         """
-        ts = time.time() if now is None else now
+        allowed, rem, reason, _ = self._evaluate_with_token(provider_id, now=now, acquire_probe=acquire_probe)
+        return allowed, rem, reason
 
-        def _op(doc: Dict[str, Any]) -> Tuple[bool, int, str]:
-            providers = doc.setdefault("providers", {})
-            entry = providers.get(provider_id)
-            if not isinstance(entry, dict):
-                return True, 0, ""
-            cooldown_until = entry.get("cooldown_until", 0)
-            if not isinstance(cooldown_until, (int, float)) or cooldown_until <= 0:
-                return True, 0, ""
-            if ts < cooldown_until:
-                rem = max(1, int(cooldown_until - ts))
-                return False, rem, str(entry.get("reason") or "cooldown")
+    def try_acquire_probe_with_token(
+        self,
+        provider_id: str,
+        now: Optional[float] = None,
+    ) -> Tuple[bool, int, str, Optional[str]]:
+        """Atomically evaluate and claim the single half-open probe slot, returning a fencing token.
 
-            # Cooldown elapsed -> HALF_OPEN_READY or HALF_OPEN_PROBING
-            probe_until = entry.get("half_open_probe_until", 0)
-            if isinstance(probe_until, (int, float)) and ts < probe_until:
-                rem = max(1, int(probe_until - ts))
-                return False, rem, "half-open-probe-in-flight"
-
-            if acquire_probe:
-                updated = dict(entry)
-                updated["half_open_probe_until"] = ts + self.probe_lease_seconds
-                providers[provider_id] = updated
-                self._write_doc(doc)
-            return True, 0, "half-open"
-
-        return self._with_lock(_op)
+        Returns (allowed, remaining_cooldown_seconds, reason, probe_token).
+        When the breaker is CLOSED, returns (True, 0, '', None).
+        When a half-open probe lease is granted, returns (True, 0, 'half-open', '<provider>:<epoch>').
+        """
+        return self._evaluate_with_token(provider_id, now=now, acquire_probe=True)
 
     def try_acquire_probe(self, provider_id: str, now: Optional[float] = None) -> Tuple[bool, int, str]:
         """Atomically evaluate and claim the single half-open probe slot if in HALF_OPEN_READY."""
-        return self.evaluate(provider_id, now=now, acquire_probe=True)
+        allowed, rem, reason, _ = self.try_acquire_probe_with_token(provider_id, now=now)
+        return allowed, rem, reason
 
-    def record_success(self, provider_id: str) -> None:
+    def record_success(self, provider_id: str, probe_token: Optional[str] = None) -> None:
+        """Close the breaker for provider_id.
+
+        When probe_token is supplied, the completion is ignored if the provider was
+        reset, re-opened, or superseded by a newer half-open probe lease.
+        """
         def _op(doc: Dict[str, Any]) -> None:
             providers = doc.setdefault("providers", {})
+            if probe_token is not None:
+                entry = providers.get(provider_id)
+                if not isinstance(entry, dict) or entry.get("probe_token") != probe_token:
+                    return
             if provider_id in providers:
                 del providers[provider_id]
                 self._write_doc(doc)
@@ -180,15 +222,27 @@ class CircuitBreaker:
         provider_id: str,
         kind: str,
         *,
-        retry_after: Optional[int] = None,
+        retry_after: Optional[float] = None,
         reason: str = "",
         now: Optional[float] = None,
+        probe_token: Optional[str] = None,
     ) -> Tuple[bool, int]:
         """Record upstream failure. Returns (tripped_now, cooldown_seconds).
 
         NON_RETRYABLE client errors are ignored and never poison the breaker.
         Any failure while in HALF_OPEN (cooldown previously tripped and elapsed)
         immediately re-opens the breaker (TLA+ B2 fix).
+
+        Fencing policy:
+        - When probe_token is supplied and does not match the current active
+          half-open probe lease/epoch (or the provider was reset), the stale
+          failure is ignored and (False, 0) is returned without mutating state.
+
+        Retry-After policy (QUOTA_EXHAUSTED):
+        - Sub-second positive values (0 < retry_after < 1) round up via math.ceil
+          so e.g. 0.5 becomes a 1s cooldown instead of truncating to 0.
+        - retry_after == 0 (or negative/non-finite) is treated as absent and falls
+          back to BACKOFF_SCHEDULE_SECONDS to prevent immediate retry storms.
         """
         if kind == ErrorKind.NON_RETRYABLE:
             return False, 0
@@ -197,7 +251,11 @@ class CircuitBreaker:
 
         def _op(doc: Dict[str, Any]) -> Tuple[bool, int]:
             providers = doc.setdefault("providers", {})
-            entry = dict(providers.get(provider_id) or {})
+            existing = providers.get(provider_id)
+            if probe_token is not None:
+                if not isinstance(existing, dict) or existing.get("probe_token") != probe_token:
+                    return False, 0
+            entry = dict(existing or {})
             consecutive = int(entry.get("consecutive") or 0) + 1
             backoff_step = int(entry.get("backoff_step") or 0)
 
@@ -212,8 +270,8 @@ class CircuitBreaker:
             tripped = False
             if kind == ErrorKind.QUOTA_EXHAUSTED:
                 tripped = True
-                if isinstance(retry_after, (int, float)) and retry_after > 0:
-                    cooldown = int(retry_after)
+                if isinstance(retry_after, (int, float)) and math.isfinite(retry_after) and retry_after > 0:
+                    cooldown = max(1, int(math.ceil(retry_after)))
                 else:
                     cooldown = BACKOFF_SCHEDULE_SECONDS[min(backoff_step, len(BACKOFF_SCHEDULE_SECONDS) - 1)]
                     backoff_step += 1
@@ -235,6 +293,7 @@ class CircuitBreaker:
                 "reason": reason or kind,
                 "cooldown_until": ts + cooldown if tripped else float(prev_cooldown_until or 0),
                 "half_open_probe_until": 0,
+                "probe_token": None,
             })
             providers[provider_id] = entry
             self._write_doc(doc)
@@ -296,17 +355,27 @@ class CircuitBreaker:
     def reset(self, provider_id: Optional[str] = None) -> List[str]:
         """Clear breaker state for one provider (or all when provider_id is None).
 
+        Increments the monotonic epoch for each cleared provider so any in-flight
+        half-open probe tokens issued prior to the reset are invalidated.
         Returns sorted list of cleared provider IDs.
         """
         def _op(doc: Dict[str, Any]) -> List[str]:
             providers = doc.setdefault("providers", {})
+            epochs = doc.setdefault("epochs", {})
             if provider_id is None:
                 cleared = sorted(providers.keys())
                 if cleared:
+                    for pid in cleared:
+                        entry = providers.get(pid) or {}
+                        prev = int(epochs.get(pid) or entry.get("epoch") or 0)
+                        epochs[pid] = prev + 1
                     providers.clear()
                     self._write_doc(doc)
                 return cleared
             if provider_id in providers:
+                entry = providers.get(provider_id) or {}
+                prev = int(epochs.get(provider_id) or entry.get("epoch") or 0)
+                epochs[provider_id] = prev + 1
                 del providers[provider_id]
                 self._write_doc(doc)
                 return [provider_id]
