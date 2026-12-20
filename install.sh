@@ -39,6 +39,32 @@ else
   echo "  [INFO] Independent clcd bridge not found. (Install separately if using ChatGPT subscription)"
 fi
 
+# Sync macOS launcher app bundle to /Applications/clhub.app when present
+if [ "$(uname -s)" = "Darwin" ] && [ "${CLHUB_SKIP_APP_SYNC:-0}" != "1" ]; then
+  APP_SRC="$DIR/dist/clhub.app"
+  APP_DST="/Applications/clhub.app"
+  if [ -d "$APP_SRC" ]; then
+    if [ -w "/Applications" ] && ( [ ! -e "$APP_DST" ] || [ -w "$APP_DST" ] ); then
+      APP_WAS_RUNNING=0
+      if pgrep -x clhub-dial >/dev/null 2>&1; then
+        APP_WAS_RUNNING=1
+        pkill -x clhub-dial >/dev/null 2>&1 || true
+        sleep 0.3
+      fi
+      rm -rf "$APP_DST"
+      ditto "$APP_SRC" "$APP_DST"
+      echo "  [OK] Synced macOS launcher: $APP_DST"
+      if [ "$APP_WAS_RUNNING" -eq 1 ]; then
+        open "$APP_DST" >/dev/null 2>&1 || true
+        echo "  [OK] Restarted running clhub.app"
+      fi
+    else
+      echo "  [WARN] /Applications is not writable; skipping clhub.app sync."
+      echo "         Run manually: pkill -x clhub-dial; rm -rf \"$APP_DST\" && ditto \"$APP_SRC\" \"$APP_DST\" && open \"$APP_DST\""
+    fi
+  fi
+fi
+
 echo ""
 echo "=== claude-provider-hub (clhub) installed successfully ==="
 echo ""
