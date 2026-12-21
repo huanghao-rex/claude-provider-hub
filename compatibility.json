@@ -1,13 +1,13 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-16",
+  "updated_at": "2026-12-21",
   "clhub": {
-    "latest": "0.14.0",
+    "latest": "0.14.1",
     "min_supported": "0.4.0",
     "repo_url": "https://github.com/huangzigen666/claude-provider-hub.git",
     "branch": "main",
     "release_url": "https://www.huanghao.ink/tools/clhub/",
-    "release_notes": "v0.14.0 Full-Module Doctor, Bridge Log Rotation, Provider Reliability (P50/P95) & Redacted Diagnostic Bundles: extended clhub doctor with pricing/router/alerts JSON & 0600 checks, bridge.log >20MiB warnings, and one-click 0600 redacted diagnostic bundles (--bundle); added atomic clhub bridge logs --rotate; added clhub ledger reliability (success rate, P50/P95 latency, retries, HTTP error codes) and a bilingual Provider Reliability card in /dashboard."
+    "release_notes": "v0.14.1 Launcher Isolation, Half-Open Breaker Fencing & Installer Auto-Sync: strip stale routing headers from ANTHROPIC_CUSTOM_HEADERS and ignore cross-provider model env overrides on clagy; fence half-open probe leases with epoch tokens and tighten retry_after; auto-sync dist/clhub.app to /Applications/clhub.app on install; includes WenQuPool gateway and macOS 26 layered AppIcon."
   },
   "claude_cli": {
     "package": "@anthropic-ai/claude-code",

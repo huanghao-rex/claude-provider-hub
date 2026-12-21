@@ -2,6 +2,24 @@
 
 All notable changes to `claude-provider-hub` (`clhub`) are documented in this file.
 
+## [0.14.1] - 2026-12-21
+
+### Fixed
+- **Launcher Isolation Guards (`clhub`)**:
+  - Strip stale `x-target-provider`, `x-clhub-provider`, and `x-clagy-provider` routing headers from `ANTHROPIC_CUSTOM_HEADERS` before launching Claude Code, unsetting the variable if empty (`63c4c17`).
+  - Warn and ignore cross-provider model overrides (`deepseek-*`, `glm-*`, `qwen*`, `kimi-*`, `moonshot-*`, `grok-*`, `minimax-*`, `mimo-*`, `ollama/*`) when launching `clagy` (`local-process`) (`63c4c17`).
+- **Circuit Breaker Probe Fencing & `retry_after` (`clhub_bridge/breaker.py`, `bridge.py`)**:
+  - Fence half-open probe leases with epoch tokens and tighten `retry_after` policy (`b8df631`), restoring executable bit on `bridge.py` (`a362a21`).
+
+### Changed
+- **Installer Auto-Sync (`install.sh`)**:
+  - Automatically sync `dist/clhub.app` to `/Applications/clhub.app` and restart running `clhub-dial` on install (`6933f7c`).
+
+### Added
+- **WenQuPool Gateway & macOS AppIcon (`0ce3a27`, `170a388`, `c06a6c8`, `c34a4e6`)**:
+  - Added WenQuPool (`wenyuan_pool`) gateway, icon, and `clhub://activate` protocol support.
+  - Added macOS 26 layered `AppIcon.icon`, WCAG 4.5:1 button contrast, dark-glass secondary contrast, 28pt hit targets, and accessibility labels.
+
 ## [0.14.0] - 2026-12-09
 
 ### Added
