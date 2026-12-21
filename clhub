@@ -1048,6 +1048,9 @@ run_claude() {
   local wt_tag custom_hdrs
   wt_tag="$(detect_clhub_worktree)"
   custom_hdrs="${ANTHROPIC_CUSTOM_HEADERS:-}"
+  if [ -n "$custom_hdrs" ]; then
+    custom_hdrs="$(printf '%s\n' "$custom_hdrs" | grep -viE '^[[:space:]]*(x-target-provider|x-clhub-provider|x-clagy-provider)[[:space:]]*:' || true)"
+  fi
   if [ -n "${CLHUB_TASK_ID:-}" ] && [[ "$custom_hdrs" != *"X-Clhub-Task-Id:"* ]]; then
     custom_hdrs="${custom_hdrs:+${custom_hdrs}$'\n'}X-Clhub-Task-Id: ${CLHUB_TASK_ID}"
   fi
@@ -1056,6 +1059,8 @@ run_claude() {
   fi
   if [ -n "$custom_hdrs" ]; then
     export ANTHROPIC_CUSTOM_HEADERS="$custom_hdrs"
+  else
+    unset ANTHROPIC_CUSTOM_HEADERS
   fi
   # Current Claude --bare deliberately ignores AUTH_TOKEN/keychain auth and settings.json.
   for arg in "$@"; do
@@ -1106,6 +1111,12 @@ if [ "$ID" = "codex" ] && [ "$AUTH_TYPE" = "subscription" ]; then
 elif [ "$PROTOCOL" = "local-process" ]; then
   # Local Google Antigravity bridge
   ensure_bridge
+  case "$(printf '%s' "$EXPLICIT_MODEL" | tr '[:upper:]' '[:lower:]')" in
+    deepseek-*|glm-*|qwen*|kimi-*|moonshot-*|grok-*|minimax-*|mimo-*|ollama/*)
+      echo "clhub warning: ignoring cross-provider model '$EXPLICIT_MODEL' for provider '$ID'." >&2
+      EXPLICIT_MODEL=""
+      ;;
+  esac
   MAIN_MODEL="${DEFAULT_MODEL:-gemini-4-hydrogen-medium}"
   SONNET_MODEL="${CLHUB_AGY_SONNET_MODEL:-gemini-4-carbon-medium}"
   OPUS_MODEL="${CLHUB_AGY_OPUS_MODEL:-gemini-4-hydrogen-high}"
