@@ -53,6 +53,8 @@ class TestModelSync(unittest.TestCase):
             agy_bin=fake_agy,
         )
         self.assertIsNotNone(entry)
+        self.assertEqual(entry["verification"], "unverified")
+        self.assertEqual(entry["selection_basis"], "model-list-sync-only")
         ids = [m["id"] for m in entry["models"]]
         self.assertEqual(ids, ["gemini-3.8-flash-high", "gemini-5-new-xhigh"])
 
@@ -68,6 +70,8 @@ class TestModelSync(unittest.TestCase):
         picker = model_sync.build_model_picker(
             "agy", registry_path=self.registry_file, cache_path=self.cache_file
         )
+        self.assertNotIn("verification", picker)
+        self.assertNotIn("selection_basis", picker)
         picker_ids = [opt["model"] for opt in picker["options"]]
         self.assertEqual(picker_ids, ["gemini-3.8-flash-high", "gemini-5-new-xhigh"])
 

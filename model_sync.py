@@ -304,6 +304,8 @@ def sync_provider(provider_id, force=False, registry_path=None, cache_path=None,
             "synced_at": now,
             "source": source,
             "models": fetched,
+            "verification": "unverified",
+            "selection_basis": "model-list-sync-only",
         }
         cache["providers"][pid] = entry
         _atomic_write_json(get_cache_file(cache_path), cache)
@@ -433,14 +435,16 @@ def main(argv=None):
             if not args.quiet:
                 for pid, entry in results.items():
                     if entry and entry.get("models"):
-                        print(f"  [SYNCED] {pid:<10} {len(entry['models']):>3} models (source: {entry.get('source')})")
+                        ver = entry.get("verification", "unverified")
+                        print(f"  [SYNCED] {pid:<10} {len(entry['models']):>3} models (source: {entry.get('source')}, verification: {ver})")
                     else:
                         print(f"  [SKIP]   {pid:<10} using providers.json fallback")
         else:
             entry = sync_provider(args.target, force=args.force)
             if not args.quiet:
                 if entry and entry.get("models"):
-                    print(f"  [SYNCED] {args.target:<10} {len(entry['models']):>3} models (source: {entry.get('source')})")
+                    ver = entry.get("verification", "unverified")
+                    print(f"  [SYNCED] {args.target:<10} {len(entry['models']):>3} models (source: {entry.get('source')}, verification: {ver})")
                 else:
                     print(f"  [SKIP]   {args.target:<10} using providers.json fallback")
     elif args.cmd == "picker":
