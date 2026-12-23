@@ -498,7 +498,7 @@ class TestP04AgyUsageProbe(unittest.TestCase):
         self.assertIn("gem5h=60%", summary)
         self.assertIn("3pWk=0%", summary)
 
-    def test_probe_account_usage_forces_file_storage_only_for_isolated_home(self):
+    def test_probe_account_usage_always_forces_file_storage(self):
         from clhub_bridge.agy_usage import probe_account_usage
         seen_envs = []
         def fake_run(cmd, env=None, **kwargs):
@@ -510,7 +510,7 @@ class TestP04AgyUsageProbe(unittest.TestCase):
                 os.environ.pop("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", None)
                 probe_account_usage("agy", orig_home)
                 probe_account_usage("agy", "/tmp/isolated-agy-account2")
-        self.assertNotIn("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", seen_envs[0])
+        self.assertEqual(seen_envs[0].get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"), "1")
         self.assertEqual(seen_envs[1].get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"), "1")
 
     def test_clear_quota_failure_scopes_by_account_and_usage_group(self):

@@ -549,14 +549,11 @@ def get_agy_accounts():
 
 
 def build_agy_env(account):
-    home = account.get("home") if account else None
-    if not home:
-        return None
     env = os.environ.copy()
-    env["HOME"] = home
-    orig_home = os.environ.get("HOME", "")
-    if not orig_home or os.path.realpath(home) != os.path.realpath(orig_home):
-        env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
+    env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
+    home = account.get("home") if account else None
+    if home:
+        env["HOME"] = home
     return env
 
 
