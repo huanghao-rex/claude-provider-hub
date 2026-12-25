@@ -115,6 +115,7 @@ final class ClhubAppDelegate: NSObject, NSApplicationDelegate {
                 self?.suppressResignDismiss = suppress
             }
         )
+        // faber-allow: chrome-native Borderless transparent floating radial dial NSPanel requires NSHostingView
         let hosting = NSHostingView(rootView: rootView)
         hosting.frame = NSRect(x: 0, y: 0, width: 650, height: 500)
 
