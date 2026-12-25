@@ -513,6 +513,85 @@ class TestP04AgyUsageProbe(unittest.TestCase):
         self.assertEqual(seen_envs[0].get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"), "1")
         self.assertEqual(seen_envs[1].get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"), "1")
 
+    def test_probe_account_usage_surfaces_needs_auth(self):
+        from clhub_bridge.agy_usage import probe_account_usage
+        from clhub_bridge.agy_rotation import build_account_snapshot_entry
+        import sidecar_server
+
+        def fake_auth_run(cmd, env=None, **kwargs):
+            return type(
+                "P",
+                (),
+                {
+                    "stdout": "Authentication required. Please visit the URL to log in:\nhttps://accounts.google.com/o/oauth2/auth?client_id=test",
+                    "stderr": "",
+                    "returncode": 1,
+                },
+            )()
+
+        with patch("clhub_bridge.agy_usage.subprocess.run", side_effect=fake_auth_run):
+            res = probe_account_usage("agy", "/tmp/isolated-agy")
+
+        self.assertIsInstance(res, dict)
+        self.assertEqual(res.get("status"), "needs_auth")
+        self.assertEqual(res.get("buckets"), {})
+        self.assertEqual(res.get("error"), "Authentication required")
+
+        entry = build_account_snapshot_entry(
+            {"id": "default", "initialized": True, "preferred": True},
+            res,
+            {},
+            now=2000.0,
+        )
+        self.assertEqual(entry["status"], "needs_auth")
+        self.assertEqual(entry["error"], "Authentication required")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            snap_file = state_dir / "usage-snapshot.json"
+            snap_file.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "written_at": 2000,
+                        "source": "agy-usage-probe",
+                        "preferred": "default",
+                        "accounts": {
+                            "default": entry,
+                            "account2": {
+                                "id": "account2",
+                                "preferred": False,
+                                "disabled": False,
+                                "note": "",
+                                "status": "ok",
+                                "fetched_at": 1995,
+                                "buckets": {
+                                    "gemini-5h": {
+                                        "group": "Gemini Models",
+                                        "window": "5h",
+                                        "remaining_fraction": 0.5,
+                                        "disabled": False,
+                                        "reset_epoch": 5000,
+                                    }
+                                },
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("CLHUB_AGY_SNAPSHOT_FILE", None)
+                os.environ.pop("CLHUB_AGY_PREFERRED_FILE", None)
+                provider = sidecar_server._collect_agy_provider(state_dir)
+
+        self.assertEqual(provider["status"], "NEEDS_AUTH")
+        self.assertEqual(provider["refresh_issue"], "default 需重新登录")
+        self.assertEqual(provider["observed_at"], 1995.0)
+        by_id = {a["id"]: a for a in provider["agy"]["accounts"]}
+        self.assertEqual(by_id["default"]["status"], "NEEDS_AUTH")
+        self.assertEqual(by_id["account2"]["status"], "LIVE")
+
     def test_clear_quota_failure_scopes_by_account_and_usage_group(self):
         with tempfile.TemporaryDirectory() as tmp:
             qpath = os.path.join(tmp, "quota.json")

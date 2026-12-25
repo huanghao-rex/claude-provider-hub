@@ -93,7 +93,9 @@ def _collect_agy_provider(state_dir: Path) -> Dict[str, Any]:
     accounts_out: List[Dict[str, Any]] = []
     active_windows: List[Dict[str, Any]] = []
     active_observed: Optional[float] = None
+    latest_live_observed: Optional[float] = None
     active_status = "NOT_CONNECTED"
+    refresh_issue: Optional[str] = None
 
     for aid, raw in sorted(snap["accounts"].items()):
         if not isinstance(raw, dict):
@@ -124,7 +126,19 @@ def _collect_agy_provider(state_dir: Path) -> Dict[str, Any]:
                     }
                 )
         raw_status = str(raw.get("status") or "unavailable").lower()
-        norm_status = "LIVE" if raw_status == "ok" and windows else ("ERROR" if raw_status == "error" else "NOT_CONNECTED")
+        if raw_status == "ok" and windows:
+            norm_status = "LIVE"
+        elif raw_status == "needs_auth":
+            norm_status = "NEEDS_AUTH"
+        elif raw_status == "error":
+            norm_status = "ERROR"
+        else:
+            norm_status = "NOT_CONNECTED"
+        fetched = raw.get("fetched_at")
+        fetched_num = float(fetched) if isinstance(fetched, (int, float)) else None
+        if norm_status == "LIVE" and fetched_num is not None:
+            if latest_live_observed is None or fetched_num > latest_live_observed:
+                latest_live_observed = fetched_num
         is_active = aid == preferred
         acct_entry = {
             "id": str(aid),
@@ -139,21 +153,28 @@ def _collect_agy_provider(state_dir: Path) -> Dict[str, Any]:
         if is_active:
             active_windows = windows
             active_status = norm_status
-            fetched = raw.get("fetched_at")
-            if isinstance(fetched, (int, float)):
-                active_observed = float(fetched)
+            if fetched_num is not None:
+                active_observed = fetched_num
+            if norm_status == "NEEDS_AUTH":
+                refresh_issue = f"{aid} 需重新登录"
+
+    observed_at = (
+        active_observed
+        if active_status == "LIVE" and active_observed is not None
+        else (latest_live_observed if latest_live_observed is not None else active_observed)
+    )
 
     return {
         "id": "agy",
         "name": "Antigravity",
         "status": active_status,
         "source": f"sidecar:{snap.get('source', 'agy-snapshot')}",
-        "observed_at": active_observed,
+        "observed_at": observed_at,
         "primary_window_id": None,
         "balance": None,
         "currency": None,
         "spend_rate_per_day": None,
-        "refresh_issue": None,
+        "refresh_issue": refresh_issue,
         "windows": active_windows,
         "agy": {
             "active_account": preferred,

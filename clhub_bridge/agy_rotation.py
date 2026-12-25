@@ -163,6 +163,9 @@ def build_account_snapshot_entry(
     error: Optional[str] = None,
 ) -> Dict[str, Any]:
     buckets = (usage.get("buckets") or {}) if isinstance(usage, dict) else {}
+    usage_status = str(usage.get("status") or "").lower() if isinstance(usage, dict) else ""
+    usage_error = str(usage.get("error") or "").strip() if isinstance(usage, dict) else ""
+    effective_error = error or usage_error or None
     fetched_at = (
         float(usage.get("fetched_at", now))
         if isinstance(usage, dict) and isinstance(usage.get("fetched_at"), (int, float))
@@ -172,7 +175,11 @@ def build_account_snapshot_entry(
         status = "not_initialized"
     elif buckets:
         status = "ok"
-    elif error:
+    elif usage_status == "needs_auth":
+        status = "needs_auth"
+        if not effective_error:
+            effective_error = "Authentication required"
+    elif effective_error:
         status = "error"
     else:
         status = "unavailable"
@@ -192,7 +199,7 @@ def build_account_snapshot_entry(
         "3p_5h_pct": _bucket_pct(buckets, "3p-5h"),
         "3p_weekly_pct": _bucket_pct(buckets, "3p-weekly"),
         "cooldowns": cooldowns,
-        **({"error": error} if error else {}),
+        **({"error": effective_error} if effective_error else {}),
     }
 
 
@@ -230,7 +237,12 @@ def upsert_snapshot_account(
     )
     cds = read_quota_cooldowns().get(account_id) or {}
     accounts_map[account_id] = build_account_snapshot_entry(
-        acc, usage, cds, now=now, ttl_secs=ttl_secs
+        acc,
+        usage,
+        cds,
+        now=now,
+        ttl_secs=ttl_secs,
+        error=(usage.get("error") if isinstance(usage, dict) else None),
     )
     out = {
         "schema_version": SNAPSHOT_SCHEMA_VERSION,

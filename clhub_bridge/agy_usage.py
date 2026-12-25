@@ -74,6 +74,15 @@ def parse_usage_json(raw_stdout: str) -> Optional[Dict[str, Any]]:
     return {"fetched_at": time.time(), "buckets": buckets} if buckets else None
 
 
+def _is_auth_required(stdout: str, stderr: str) -> bool:
+    combined = f"{stdout or ''}\n{stderr or ''}".lower()
+    return (
+        "authentication required" in combined
+        or "please visit the url to log in" in combined
+        or "accounts.google.com/o/oauth2/auth" in combined
+    )
+
+
 def probe_account_usage(
     agy_bin: str,
     account_home: Optional[str] = None,
@@ -100,7 +109,17 @@ def probe_account_usage(
         )
     except Exception:
         return None
-    return parse_usage_json(proc.stdout)
+    parsed = parse_usage_json(proc.stdout)
+    if parsed is not None:
+        return parsed
+    if _is_auth_required(proc.stdout, getattr(proc, "stderr", "")):
+        return {
+            "fetched_at": time.time(),
+            "buckets": {},
+            "status": "needs_auth",
+            "error": "Authentication required",
+        }
+    return None
 
 
 def _usage_cache_path(cache_path: Optional[str] = None) -> str:
