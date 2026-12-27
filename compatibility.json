@@ -1,17 +1,17 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-21",
+  "updated_at": "2026-12-27",
   "clhub": {
-    "latest": "0.14.1",
+    "latest": "0.14.2",
     "min_supported": "0.4.0",
     "repo_url": "https://github.com/huangzigen666/claude-provider-hub.git",
     "branch": "main",
     "release_url": "https://www.huanghao.ink/tools/clhub/",
-    "release_notes": "v0.14.1 Launcher Isolation, Half-Open Breaker Fencing & Installer Auto-Sync: strip stale routing headers from ANTHROPIC_CUSTOM_HEADERS and ignore cross-provider model env overrides on clagy; fence half-open probe leases with epoch tokens and tighten retry_after; auto-sync dist/clhub.app to /Applications/clhub.app on install; includes WenQuPool gateway and macOS 26 layered AppIcon."
+    "release_notes": "v0.14.2 AGY Auth Surfacing, Forced File Token Storage, Sidecar Timestamp Isolation & Model-Sync Provenance: always force AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1; surface needs_auth across agy_usage/agy_rotation/sidecar; restore sidecar_server.py +x bit, reject bool timestamps, and split observed_at vs agy.latest_live_observed_at; record unverified status in model_sync cache and CLI."
   },
   "claude_cli": {
     "package": "@anthropic-ai/claude-code",
-    "recommended": "2.1.348",
+    "recommended": "2.1.358",
     "min_supported": "2.1.200",
     "blocked": [],
     "blocked_reasons": {}

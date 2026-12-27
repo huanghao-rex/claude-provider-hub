@@ -2,6 +2,19 @@
 
 All notable changes to `claude-provider-hub` (`clhub`) are documented in this file.
 
+## [0.14.2] - 2026-12-27
+
+### Fixed
+- **AGY File Token Storage & Auth Status (`c5115e3`, `b952b8a`, `ce17c94`)**:
+  - Always set `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` in `bridge.build_agy_env()` and `clhub_bridge.agy_usage.probe_account_usage()`, aligning stale assertion in `test_launcher.py`.
+  - Surface `needs_auth` status and `"Authentication required"` error from OAuth login prompts in `agy_usage` and `agy_rotation`.
+  - Restore executable bit (`100755`) on `sidecar_server.py`, reject `bool` values as `fetched_at` timestamps, and split top-level active `observed_at` from `agy.latest_live_observed_at` (with per-account `observed_at` fields).
+
+### Changed
+- **Model Sync Provenance (`b66d7e8`) & Faber Annotation (`e6442c8`)**:
+  - Record `verification: "unverified"` and `selection_basis: "model-list-sync-only"` in `model_sync` cache and CLI output without polluting Claude Code picker options.
+  - Annotate justified native `NSPanel` hosting view in `macos/Sources/ClhubDialApp.swift`.
+
 ## [0.14.1] - 2026-12-21
 
 ### Fixed
