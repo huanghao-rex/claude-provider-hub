@@ -631,7 +631,7 @@ sys.exit(1)
 
                 calls = log_file.read_text().strip().splitlines()
                 self.assertEqual(len(calls), 3)  # call1(default fail), call1(account2 ok), call2(account2 ok)
-                self.assertTrue(calls[0].endswith('|'))
+                self.assertTrue(calls[0].endswith('|1'))
                 self.assertIn('account2', calls[1])
                 self.assertTrue(calls[1].endswith('|1'))
                 self.assertIn('account2', calls[2])

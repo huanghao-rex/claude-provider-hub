@@ -74,6 +74,7 @@ def _collect_agy_provider(state_dir: Path) -> Dict[str, Any]:
             "agy": {
                 "active_account": None,
                 "configured_model": None,
+                "latest_live_observed_at": None,
                 "accounts": [],
                 "rotation": None,
             },
@@ -135,7 +136,11 @@ def _collect_agy_provider(state_dir: Path) -> Dict[str, Any]:
         else:
             norm_status = "NOT_CONNECTED"
         fetched = raw.get("fetched_at")
-        fetched_num = float(fetched) if isinstance(fetched, (int, float)) else None
+        fetched_num = (
+            float(fetched)
+            if isinstance(fetched, (int, float)) and not isinstance(fetched, bool)
+            else None
+        )
         if norm_status == "LIVE" and fetched_num is not None:
             if latest_live_observed is None or fetched_num > latest_live_observed:
                 latest_live_observed = fetched_num
@@ -144,6 +149,7 @@ def _collect_agy_provider(state_dir: Path) -> Dict[str, Any]:
             "id": str(aid),
             "status": norm_status,
             "is_active": is_active,
+            "observed_at": fetched_num,
             "disabled": bool(raw.get("disabled", False)),
             "note": str(raw.get("note") or ""),
             "cooling_models": raw.get("cooldowns") if isinstance(raw.get("cooldowns"), dict) else {},
@@ -158,18 +164,12 @@ def _collect_agy_provider(state_dir: Path) -> Dict[str, Any]:
             if norm_status == "NEEDS_AUTH":
                 refresh_issue = f"{aid} 需重新登录"
 
-    observed_at = (
-        active_observed
-        if active_status == "LIVE" and active_observed is not None
-        else (latest_live_observed if latest_live_observed is not None else active_observed)
-    )
-
     return {
         "id": "agy",
         "name": "Antigravity",
         "status": active_status,
         "source": f"sidecar:{snap.get('source', 'agy-snapshot')}",
-        "observed_at": observed_at,
+        "observed_at": active_observed,
         "primary_window_id": None,
         "balance": None,
         "currency": None,
@@ -179,6 +179,7 @@ def _collect_agy_provider(state_dir: Path) -> Dict[str, Any]:
         "agy": {
             "active_account": preferred,
             "configured_model": None,
+            "latest_live_observed_at": latest_live_observed,
             "accounts": accounts_out,
             "rotation": None,
         },

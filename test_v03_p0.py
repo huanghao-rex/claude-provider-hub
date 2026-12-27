@@ -587,10 +587,13 @@ class TestP04AgyUsageProbe(unittest.TestCase):
 
         self.assertEqual(provider["status"], "NEEDS_AUTH")
         self.assertEqual(provider["refresh_issue"], "default 需重新登录")
-        self.assertEqual(provider["observed_at"], 1995.0)
+        self.assertEqual(provider["observed_at"], entry["fetched_at"])
+        self.assertEqual(provider["agy"]["latest_live_observed_at"], 1995.0)
         by_id = {a["id"]: a for a in provider["agy"]["accounts"]}
         self.assertEqual(by_id["default"]["status"], "NEEDS_AUTH")
+        self.assertEqual(by_id["default"]["observed_at"], entry["fetched_at"])
         self.assertEqual(by_id["account2"]["status"], "LIVE")
+        self.assertEqual(by_id["account2"]["observed_at"], 1995.0)
 
     def test_clear_quota_failure_scopes_by_account_and_usage_group(self):
         with tempfile.TemporaryDirectory() as tmp:
