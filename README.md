@@ -79,7 +79,7 @@ All providers support direct execution via dedicated command aliases or via `clh
 Clone the repository and run the installer:
 
 ```bash
-git clone git@github.com:huangzigen666/claude-provider-hub.git
+git clone git@github.com:huanghao-rex/claude-provider-hub.git
 cd claude-provider-hub
 ./install.sh
 ```
@@ -184,7 +184,7 @@ clhub agy-rotate audit
 
 ### 4. Compatibility Check & Safe Upgrades (`clhub` + Claude CLI)
 
-`clhub` tracks verified Claude Code CLI versions in `compatibility.json` and pulls official `@anthropic-ai/claude-code` packages directly from npm (never redistributing Anthropic binaries). Remote manifest lookup checks `https://www.huanghao.ink/downloads/clhub/compatibility.json` first and automatically falls back to the GitHub raw manifest (`https://raw.githubusercontent.com/huangzigen666/claude-provider-hub/main/compatibility.json`), then to the local cache or bundled `compatibility.json`.
+`clhub` tracks verified Claude Code CLI versions in `compatibility.json` and pulls official `@anthropic-ai/claude-code` packages directly from npm (never redistributing Anthropic binaries). Remote manifest lookup checks `https://www.huanghao.ink/downloads/clhub/compatibility.json` first and automatically falls back to the GitHub raw manifest (`https://raw.githubusercontent.com/huanghao-rex/claude-provider-hub/main/compatibility.json`), then to the local cache or bundled `compatibility.json`.
 
 ```bash
 # Show local clhub and Claude Code CLI versions

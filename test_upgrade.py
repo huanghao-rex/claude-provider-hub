@@ -31,9 +31,9 @@ def _sample_manifest(**overrides) -> dict:
         "clhub": {
             "latest": "1.1.0",
             "min_supported": "1.0.0",
-            "repo_url": "https://github.com/huangzigen666/claude-provider-hub.git",
+            "repo_url": "https://github.com/huanghao-rex/claude-provider-hub.git",
             "branch": "main",
-            "release_url": "https://github.com/huangzigen666/claude-provider-hub/releases",
+            "release_url": "https://github.com/huanghao-rex/claude-provider-hub/releases",
             "release_notes": "Test release",
         },
         "claude_cli": {
@@ -216,7 +216,7 @@ class TestManifestCacheAndRemoteFetch(unittest.TestCase):
         gh_url = upgrade.GITHUB_FALLBACK_MANIFEST_URL
         self.assertEqual(
             upgrade._parse_raw_github_url(gh_url),
-            ("huangzigen666", "claude-provider-hub", "main", "compatibility.json"),
+            ("huanghao-rex", "claude-provider-hub", "main", "compatibility.json"),
         )
         self.assertIsNone(upgrade._parse_raw_github_url(upgrade.DEFAULT_MANIFEST_URL))
         self.assertIsNone(

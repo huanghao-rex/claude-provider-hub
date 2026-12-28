@@ -29,7 +29,7 @@ VERSION_FILE = REPO_DIR / "VERSION"
 LOCAL_MANIFEST_FILE = REPO_DIR / "compatibility.json"
 DEFAULT_MANIFEST_URL = "https://www.huanghao.ink/downloads/clhub/compatibility.json"
 GITHUB_FALLBACK_MANIFEST_URL = (
-    "https://raw.githubusercontent.com/huangzigen666/claude-provider-hub/main/compatibility.json"
+    "https://raw.githubusercontent.com/huanghao-rex/claude-provider-hub/main/compatibility.json"
 )
 DEFAULT_CACHE_FILE = Path.home() / ".config" / "clhub" / "compatibility_cache.json"
 DEFAULT_TTL_SECONDS = 24 * 3600
