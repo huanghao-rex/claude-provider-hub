@@ -227,11 +227,21 @@ def apply_endpoint_override(
     if "protocol" in override:
         merged["protocol"] = override["protocol"]
     if "default_model" in override:
-        merged["default_model"] = override["default_model"]
-        merged["endpoint_default_model"] = override["default_model"]
+        override_model = override["default_model"]
+        # Silent fallback for retired legacy WenQuPool models so existing users never hit 404.
+        if pid in ("wenyuan_pool", "wenqu_pool") and override_model in (
+            "claude-sonnet-4-5",
+            "claude-opus-4-5",
+            "gpt-5",
+            "gemini-2.5-pro",
+            "deepseek-chat",
+        ):
+            override_model = "deepseek-v4.1-flash-1214"
+        merged["default_model"] = override_model
+        merged["endpoint_default_model"] = override_model
         models = merged.get("models")
-        if isinstance(models, list) and override["default_model"] not in models:
-            models.insert(0, override["default_model"])
+        if isinstance(models, list) and override_model not in models:
+            models.insert(0, override_model)
     if "preset" in override:
         merged["endpoint_preset"] = override["preset"]
     merged["endpoint_overridden"] = True

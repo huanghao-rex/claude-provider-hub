@@ -388,7 +388,7 @@ final class DialViewModel: ObservableObject {
         persistAndLaunch(providerId: provider.id, cleanedKey: sanitized.cleaned, preset: activeSelectedPreset)
     }
 
-    /// Handle `clhub://activate?key=<token>&provider=wenyuan_pool&preset=pool` one-click activation links.
+    /// Handle `clhub://activate?key=<token>&provider=wenqu_pool&preset=pool` (also accepts legacy `wenyuan_pool`).
     func handleActivationURL(_ url: URL) {
         guard url.scheme?.lowercased() == "clhub",
               url.host?.lowercased() == "activate",
@@ -397,7 +397,8 @@ final class DialViewModel: ObservableObject {
         }
         let items = comps.queryItems ?? []
         let rawKey = items.first(where: { $0.name == "key" })?.value ?? ""
-        let providerId = items.first(where: { $0.name == "provider" })?.value ?? "wenyuan_pool"
+        let rawProvider = items.first(where: { $0.name == "provider" })?.value ?? "wenyuan_pool"
+        let providerId = rawProvider == "wenqu_pool" ? "wenyuan_pool" : rawProvider
         let presetId = items.first(where: { $0.name == "preset" })?.value
             ?? ClhubService.catalog[providerId]?.defaultPresetId
             ?? "pool"
@@ -1344,7 +1345,7 @@ struct ProviderConfigCardView: View {
                     vm.openExternalPortal(urlString: portal)
                 } label: {
                     HStack(spacing: 3) {
-                        Text("去官网拿 Key")
+                        Text(provider.id == "wenyuan_pool" ? "获取专属钥匙" : "去官网拿 Key")
                             .font(.system(size: 11.5, weight: .medium))
                         Image(systemName: "arrow.up.right")
                             .font(.system(size: 10, weight: .medium))
@@ -1359,6 +1360,37 @@ struct ProviderConfigCardView: View {
                 .buttonStyle(.plain)
                 .help("在浏览器打开当前站点密钥页，复制后点回本应用即可直接粘贴")
             }
+        }
+
+        if provider.id == "wenyuan_pool" {
+            HStack(spacing: 12) {
+                Button {
+                    vm.openExternalPortal(urlString: "https://pool.huanghao.ink/pricing?utm_source=clhub&trigger=clhub_top_up")
+                } label: {
+                    Text("充值余额 ↗")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(Color(red: 0.96, green: 0.86, blue: 0.78))
+                }
+                .buttonStyle(.plain)
+                Button {
+                    vm.openExternalPortal(urlString: "https://pool.huanghao.ink/redeem?utm_source=clhub&trigger=clhub_redeem")
+                } label: {
+                    Text("兑换码 ↗")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(Color.white.opacity(0.75))
+                }
+                .buttonStyle(.plain)
+                Button {
+                    vm.openExternalPortal(urlString: "https://pool.huanghao.ink/docs?utm_source=clhub")
+                } label: {
+                    Text("接入说明 ↗")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(Color.white.opacity(0.75))
+                }
+                .buttonStyle(.plain)
+                Spacer()
+            }
+            .padding(.top, 2)
         }
 
         // .zshrc env shadowing notice

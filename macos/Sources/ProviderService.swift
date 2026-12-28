@@ -293,10 +293,10 @@ enum ClhubService {
             supportsConfigSheet: false
         ),
         "wenyuan_pool": ProviderCatalogMeta(
-            displayName: "WenQuPool",
-            tagline: "问渠算力池 · 折扣多模型备用池",
-            accessModeLabel: "算力包 / 直连",
-            antiMistakeHint: "默认走问渠算力池一键激活（pool.huanghao.ink）；也可切换到 66opc 自有折扣账号直连节点，均支持国内直连与订阅耗尽兜底。",
+            displayName: "问渠算力池（WenQuPool）",
+            tagline: "三款国产主力模型 · 人民币直充不过期",
+            accessModeLabel: "人民币按量余额",
+            antiMistakeHint: "粘贴问渠账户页生成的专属钥匙（wy- 开头）即可使用 DeepSeek、GLM、Kimi。人民币直充永久有效，白天高峰低至官网 3.1 折，调用报错自动退回余额。",
             needsLightBackdrop: false,
             defaultPresetId: "pool",
             presets: [
@@ -305,22 +305,11 @@ enum ClhubService {
                     shortLabel: "WenQuPool",
                     baseUrl: makeHTTPS(host: "pool.huanghao.ink", path: "/v1"),
                     protocolType: "openai-chat",
-                    defaultModel: "claude-sonnet-4-5",
-                    portalURL: makeHTTPS(host: "pool.huanghao.ink", path: "/account", fragment: "keys"),
-                    billingURL: makeHTTPS(host: "pool.huanghao.ink", path: "/pricing", query: "utm_source=clhub&trigger=zero_balance"),
+                    defaultModel: "deepseek-v4.1-flash-1214",
+                    portalURL: makeHTTPS(host: "pool.huanghao.ink", path: "/account", query: "utm_source=clhub", fragment: "keys"),
+                    billingURL: makeHTTPS(host: "pool.huanghao.ink", path: "/pricing", query: "utm_source=clhub&trigger=clhub_top_up"),
                     networkTag: .cnDirect,
                     keyPrefixHint: "wy-..."
-                ),
-                EndpointPreset(
-                    id: "direct_66opc",
-                    shortLabel: "66opc 直连",
-                    baseUrl: makeHTTPS(host: "66opc.com", path: "/v1"),
-                    protocolType: "openai-chat",
-                    defaultModel: "claude-sonnet-4-5",
-                    portalURL: makeHTTPS(host: "66opc.com", path: "/dashboard"),
-                    billingURL: makeHTTPS(host: "66opc.com", path: "/models"),
-                    networkTag: .cnDirect,
-                    keyPrefixHint: "sk-..."
                 ),
             ],
             supportsConfigSheet: true
@@ -1008,11 +997,11 @@ enum ClhubService {
             }
         }
 
-        // Auto-route WenQuPool (`wy-`) vs direct 66opc (`sk-`)
+        // Auto-route WenQuPool (`wy-`) keys to canonical pool preset
         if providerId == "wenyuan_pool" {
             if text.hasPrefix("wy-") && currentPresetId != "pool" {
                 autoSwitch = "pool"
-                infoNote = "检测到 wy- 算力池密钥，已自动切换至「WenQuPool · 问渠算力池」节点"
+                infoNote = "检测到 wy- 专属钥匙，已自动切换至「问渠算力池（WenQuPool）」节点"
             }
         }
 

@@ -831,8 +831,11 @@ validate_account_id(sys.argv[1])
           exit $? ;;
         doctor) shift; python3 "$DIR/doctor.py" "$@"; exit $? ;;
         run) shift; TARGET_PROVIDER="${1:-agy}"; shift ;;
-        agy|codex|deepseek|grok|zai|qwen|kimi|mimo|minimax|ollama|gemini|wenyuan_pool|clpool)
+        agy|codex|deepseek|grok|zai|qwen|kimi|mimo|minimax|ollama|gemini)
           TARGET_PROVIDER="$1"
+          shift ;;
+        wenyuan_pool|wenqu_pool|clpool)
+          TARGET_PROVIDER="wenyuan_pool"
           shift ;;
         *) TARGET_PROVIDER="agy" ;;
       esac
