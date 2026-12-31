@@ -39,7 +39,7 @@ All providers support direct execution via dedicated command aliases or via `clh
 
 | Provider | ID | Alias | Protocol | Auth Type | Default Model | Key Env Variable | Key Config Command |
 |---|---|---|---|---|---|---|---|
-| **Google Antigravity** | `agy` | `clagy` | `local-process` | Google Subscription | `gemini-4-hydrogen-medium` | Built-in via local `agy` | Auto-detected |
+| **Google Antigravity** | `agy` | `clagy` | `local-process` | Google Subscription | `gemini-helium-high` | Built-in via local `agy` | Auto-detected |
 | **Google Gemini API** | `gemini` | `clge` | `openai-chat` | API Key | `gemini-4-hydrogen` | `$GEMINI_API_KEY` | `clhub key set gemini` |
 | **OpenAI Codex** | `codex` | `clcd` | `subscription` | OpenAI Subscription | `gpt-6.1-sol` | Built-in via `clcd` | Auto-detected |
 | **DeepSeek** | `deepseek` | `clds` | `anthropic` | API Key | `deepseek-chat` | `$DEEPSEEK_API_KEY` | `clhub key set deepseek` |

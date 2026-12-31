@@ -114,7 +114,7 @@ def get_circuit_breaker():
     )
 
 DEFAULT_PORT = 58488
-DEFAULT_MODEL = "gemini-4-hydrogen-medium"
+DEFAULT_MODEL = "gemini-helium-high"
 DEEPSEEK_CONTEXT = 1_000_000
 DEEPSEEK_CONTEXT_RESERVE = 32_768
 OMITTED_TOOL_OUTPUT = "[Historical tool output omitted by clhub to fit the fallback context window.]"
@@ -255,6 +255,11 @@ AGY_MODEL_MAP = {
     "gemini-4-carbon-high": "gemini-4-carbon-high",
     "gemini-4-carbon-medium": "gemini-4-carbon-medium",
     "gemini-4-carbon-low": "gemini-4-carbon-low",
+    "gemini-helium": "gemini-helium-high",
+    "gemini-helium-xhigh": "gemini-helium-xhigh",
+    "gemini-helium-high": "gemini-helium-high",
+    "gemini-helium-medium": "gemini-helium-medium",
+    "gemini-helium-low": "gemini-helium-low",
     "gemini-4-hydrogen": "gemini-4-hydrogen-high",
     "gemini-4-hydrogen-high": "gemini-4-hydrogen-high",
     "gemini-4-hydrogen-medium": "gemini-4-hydrogen-medium",
@@ -284,10 +289,10 @@ AGY_MODEL_MAP = {
     "claude-3-7-sonnet": "gemini-4-carbon-medium",
     "claude-3-5-sonnet": "gemini-3.8-flash-high",
     "claude-3-5-sonnet-20241022": "gemini-3.8-flash-high",
-    "claude-opus-4-6": "gemini-4-hydrogen-high",
-    "claude-opus-4-6-thinking": "gemini-4-hydrogen-high",
-    "claude-3-opus": "gemini-4-hydrogen-high",
-    "claude-3-opus-20240229": "gemini-4-hydrogen-high",
+    "claude-opus-4-6": "gemini-helium-high",
+    "claude-opus-4-6-thinking": "gemini-helium-high",
+    "claude-3-opus": "gemini-helium-high",
+    "claude-3-opus-20240229": "gemini-helium-high",
     "claude-haiku-4-5": "gemini-3.8-flash-medium",
     "claude-haiku-4-5-20251001": "gemini-3.8-flash-medium",
     "claude-3-haiku-20240307": "gemini-3.8-flash-medium",

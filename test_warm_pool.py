@@ -244,16 +244,16 @@ for line in sys.stdin:
             self.assertIsNone(exported["DISABLE_PROMPT_CACHING"])
             self.assertIsNone(exported["ANTHROPIC_MODEL"])
             self.assertEqual(exported["ANTHROPIC_DEFAULT_SONNET_MODEL"], "gemini-4-carbon-medium")
-            self.assertEqual(exported["ANTHROPIC_DEFAULT_OPUS_MODEL"], "gemini-4-hydrogen-high")
+            self.assertEqual(exported["ANTHROPIC_DEFAULT_OPUS_MODEL"], "gemini-helium-high")
             self.assertEqual(exported["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "gemini-3.8-flash-medium")
             self.assertEqual(exported["CLAUDE_CODE_SUBAGENT_MODEL"], "gemini-3.8-flash-high")
             settings = json.loads((self.root / ".claude-agy" / "settings.json").read_text())
-            self.assertEqual(settings["model"], "gemini-4-hydrogen-medium")
+            self.assertEqual(settings["model"], "gemini-helium-high")
 
             # --bare ignores settings.json so clhub must fall back to ANTHROPIC_MODEL
             res_bare = subprocess.run([str(clhub_copy), "agy", "--bare"], env=env, capture_output=True, text=True, check=True)
             exported_bare = json.loads(res_bare.stdout)
-            self.assertEqual(exported_bare["ANTHROPIC_MODEL"], "gemini-4-hydrogen-medium")
+            self.assertEqual(exported_bare["ANTHROPIC_MODEL"], "gemini-helium-high")
 
             # Explicit CLHUB_MODEL still overrides via ANTHROPIC_MODEL
             res_override = subprocess.run(

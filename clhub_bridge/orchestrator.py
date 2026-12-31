@@ -188,7 +188,7 @@ def build_export_spec(
     if proto == "local-process":
         anthropic_base_url = f"http://127.0.0.1:{port}"
         sonnet_model = env_src.get("CLHUB_AGY_SONNET_MODEL") or "gemini-4-carbon-medium"
-        opus_model = env_src.get("CLHUB_AGY_OPUS_MODEL") or "gemini-4-hydrogen-high"
+        opus_model = env_src.get("CLHUB_AGY_OPUS_MODEL") or "gemini-helium-high"
         fast_model = env_src.get("CLHUB_AGY_FAST_MODEL") or "gemini-3.8-flash-high"
         haiku_model = env_src.get("CLHUB_AGY_HAIKU_MODEL") or "gemini-3.8-flash-medium"
         subagent_model = env_src.get("CLHUB_SUBAGENT_MODEL") or fast_model

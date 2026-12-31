@@ -26,6 +26,10 @@ EXPECTED_AGY_SPECS = [
     ("gemini-4-carbon-high", "Gemini 4 Carbon (High)"),
     ("gemini-4-carbon-medium", "Gemini 4 Carbon (Medium)"),
     ("gemini-4-carbon-low", "Gemini 4 Carbon (Low)"),
+    ("gemini-helium-xhigh", "Gemini Helium (XHigh)"),
+    ("gemini-helium-high", "Gemini Helium (High)"),
+    ("gemini-helium-medium", "Gemini Helium (Medium)"),
+    ("gemini-helium-low", "Gemini Helium (Low)"),
     ("gemini-4-hydrogen-xhigh", "Gemini 4 Hydrogen (XHigh)"),
     ("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"),
     ("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)"),
@@ -52,7 +56,7 @@ class TestAgyModelsSync(unittest.TestCase):
             providers = json.load(f)["providers"]
         agy = next(p for p in providers if p["id"] == "agy")
         expected_ids = [model_id for model_id, _ in EXPECTED_AGY_SPECS]
-        self.assertEqual(agy["default_model"], "gemini-4-hydrogen-medium")
+        self.assertEqual(agy["default_model"], "gemini-helium-high")
         self.assertEqual(agy["context"], 52000)
         self.assertEqual(agy["models"], expected_ids)
         self.assertEqual(len(agy["models"]), len(set(agy["models"])))
@@ -125,6 +129,7 @@ class TestAgyModelsSync(unittest.TestCase):
             "gemini-3.8-flash": "gemini-3.8-flash-high",
             "gemini-4-neon": "gemini-4-neon-high",
             "gemini-4-carbon": "gemini-4-carbon-medium",
+            "gemini-helium": "gemini-helium-high",
             "gemini-4-hydrogen": "gemini-4-hydrogen-high",
             "gemini-4-argon": "gemini-4-argon-high",
             "gemini-pro-orchestrator": "gemini-pro-orchestrator",
@@ -244,6 +249,7 @@ class TestBridgeAgyDispatch(unittest.TestCase):
             ("gemini-pro-orchestrator-argon", "gemini-pro-orchestrator-argon", False),
             ("gemini-4-carbon-medium", "gemini-4-carbon-medium", False),
             ("gemini-4-neon-xhigh", "gemini-4-neon-xhigh", False),
+            ("gemini-helium-high", "gemini-helium-high", False),
             ("gemini-4-hydrogen-xhigh", "gemini-4-hydrogen-xhigh", False),
             ("claude-opus-5-5-high", "claude-opus-5-5-high", False),
             ("claude-sonnet-5-5-medium", "claude-sonnet-5-5-medium", False),
